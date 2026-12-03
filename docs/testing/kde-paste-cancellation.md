@@ -82,9 +82,9 @@ fixture failure.
 In each cancellation case, the fake service records the selected barrier
 and holds the reply or signal. The client sends `notifications/cancelled`
 for the original numeric request ID, then sends `ping` on the same stream.
-The pinned rmcp 3.9.0 stdio reader processes one newline-delimited message
-at a time, and its service loop applies cancellation before handling the
-next message. A successful pong while the reply remains held establishes
+The pinned rmcp 3.12.0 stdio reader processes one newline-delimited message
+at a time, and its [service loop](https://github.com/modelcontextprotocol/rust-sdk/blob/e81f92432dd8411ee5f021707e998c4a08e68b12/crates/rmcp/src/service.rs#L1700-L1728)
+applies cancellation before handling the next message. A successful pong while the reply remains held establishes
 the ordering for this version. The transport drops a cancelled request’s
 response, so the fixture observes cleanup and serialization through the service
 trace and subsequent input request. Recheck these properties if the MCP
