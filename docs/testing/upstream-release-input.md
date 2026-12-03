@@ -25,8 +25,13 @@ point digests. An existing path causes the write to fail. A different latest
 release needs a new output path.
 
 Retain the record, its SHA-256, the source revision, this procedure's digest,
-the command, and its original exit and diagnostics. GitHub and Git do not
-provide one atomic snapshot across these observations.
+the command, and its original exit and diagnostics. Use the record only when
+the invocation exited successfully. A failed or interrupted invocation can
+leave a complete-looking file at the destination. Preserve that file and the
+available status and diagnostics as evidence, but do not use it as a verified
+observation. To retry, select a different fresh path and retain the new
+invocation and its result separately; do not overwrite the earlier file. GitHub
+and Git do not provide one atomic snapshot across these observations.
 
 The ordinary drift invocation uses the same resolved commit for its ancestry
 comparison. Both modes require GNU `base64`; record mode also requires Python

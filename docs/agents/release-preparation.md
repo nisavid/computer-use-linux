@@ -20,9 +20,11 @@ source-resolution results as historical evidence.
 2. Keep latest discovery separate from incorporation. A retained
    `computer-use-linux/upstream-release-input/v1` record from
    `docs/testing/upstream-release-input.md` is an observation of latest stable
-   upstream when it was obtained. Verify its digest and recorded identities
-   before using it for comparison. Refreshing latest needs a new record; it
-   does not change the candidate's baseline.
+   upstream when it was obtained. Require the original successful resolver exit
+   and verify its digest and recorded identities before using it for comparison.
+   If that exit failed or is unknown, preserve the record as evidence and obtain
+   a fresh observation at a different path as described in that procedure.
+   Refreshing latest needs a new record; it does not change the candidate's baseline.
 3. Establish a separately verified incorporated-baseline record. Bind the
    upstream repository, stable version and release ID, tag ref/object/type,
    peeled commit, Cargo version/blob digest, release notes digest, observation
