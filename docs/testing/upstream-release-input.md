@@ -35,7 +35,9 @@ and Git do not provide one atomic snapshot across these observations.
 
 The ordinary drift invocation uses the same resolved commit for its ancestry
 comparison. Both modes require GNU `base64`; record mode also requires Python
-3.11 or newer. Run the offline entry-point control from the checkout root:
+3.11 or newer. The offline control below requires `python3` 3.11 or newer as resolved by
+`PATH=/usr/bin:/bin`, even if a newer Python is installed elsewhere. Verify
+that prerequisite, then run the control from the checkout root:
 
 ```sh
 env -i PATH=/usr/bin:/bin LANG=C.UTF-8 bash scripts/upstream_release_input_test.sh

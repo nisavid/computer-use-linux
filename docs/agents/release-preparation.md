@@ -115,10 +115,13 @@ Let the incorporated stable version be `M.m.U`. Preserve its major/minor line.
 5. Use plain `M.m.U` only when the selected number equals `U` and affirmative
    evidence establishes equality eligibility: sequence advancement,
    availability/ownership at all intended identities, and applicable prior
-   exposure comparisons. Modified fork source alone does not disqualify
-   equality. A verified change to exposed bytes requires a new higher numeric
-   identity; metadata alone cannot supply that increment. Otherwise use
-   `M.m.P+from.M.m.U`. Recheck all bindings before returning a proposal.
+   exposure comparisons and consumer-update checks. Modified fork source alone
+   does not disqualify equality. If equality is known to be ineligible, skip U
+   and continue enumeration at the next available patch. If eligibility is
+   unknown, refuse until it is established. A verified change to exposed bytes
+   requires a new higher numeric identity; metadata alone cannot supply that
+   increment. For a selected P greater than U, use `M.m.P+from.M.m.U`.
+   Recheck all bindings before returning a proposal.
 
 Record why this is an unchanged retry, eligible equality, or a new numeric
 identity; bind the baseline record, candidate, inventory, chosen number,
