@@ -169,25 +169,37 @@ the account ZIP's root and the catalog's `plugins/computer-use-linux/`.
   `./bin/computer-use-linux mcp` from `.` and names host variables to pass
   through, with no fixed values.
 - **Marketplace.** No top-level keys besides `metadata` (holding only
-  `description`), `name`, `owner`, and `plugins`. `plugins` is one entry with
-  exactly `category`, `description`, `name` (`computer-use-linux`), `source`
-  (`./plugins/computer-use-linux`), and `version` (the full version).
+  `description`), `name` (`computer-use-linux`), `owner`, and `plugins`.
+  `plugins` is one entry with exactly `category`, `description`, `name`
+  (`computer-use-linux`), `source` (`./plugins/computer-use-linux`), and
+  `version` (the full version).
 - **Skills.** Every file under `skills/` holds only printable ASCII (bytes
   0x20 to 0x7E) and newlines (0x0A), and no `!` anywhere. That refuses carriage
   returns, tabs, other control characters, and all non-ASCII text, including
   U+FEFF and the Unicode line separators, so no line break or whitespace reads
   differently to a host. With no `!`, no shell-command directive can appear:
-  not `` !`cmd` ``, not ```` ```! ````, and no `!` that an argument could
-  complete into one. The policy covers package content; a directive supplied
-  whole in a skill's invocation arguments is host input outside it. A skill
-  file that opens with a `---` front matter block has no front matter keys
-  besides `name`, `description`, `author`, `license`, `platforms`, and
-  `compatibility`. The block is read without YAML: top-level keys are
-  unindented `key:` lines up to the closing `---`, indented lines continue the
-  key above, and a block that cannot be read that way is refused.
+  not `` !`cmd` `` and not ```` ```! ````. Skill files also hold no host
+  substitution site: no `$ARGUMENTS`, no `$` before a digit (even in prose,
+  such as `$5`), and no `${`. Named placeholders need an `arguments` front
+  matter key, which the allowlist excludes. So no invocation input and no host
+  value is spliced inside package text; the `${CLAUDE_*}` values include the
+  skill directory, whose path contains the marketplace name. Claude Code
+  appends invocation input after all skill text as an `ARGUMENTS:` line, and a
+  directive in that line is host input outside the policy. These rules follow
+  the host's documented substitutions (Claude Code skills documentation,
+  "Available string substitutions", code.claude.com/docs/en/skills), with the
+  substitution and directive syntax observed in Claude Code 2.1.336. The
+  guarantee is relative to that syntax; a new host transform is outside what
+  the builder can check. A skill file that opens with a `---` front matter
+  block has no front matter keys besides `name`, `description`, `author`,
+  `license`, `platforms`, and `compatibility`. The block is read without YAML:
+  top-level keys are unindented `key:` lines up to the closing `---`, indented
+  lines continue the key above, and a block that cannot be read that way is
+  refused.
 
-A new component location, manifest key, or skill directive is refused until the
-builder's allowlists add it.
+A new component location or manifest key is refused until the builder's
+allowlists add it. Skill directives and placeholders are excluded by the skill
+character and placeholder rules.
 
 `validate` exits 2 on any refusal, unreadable or malformed input included; an
 unexpected error is reported as a refusal that names its exception. With

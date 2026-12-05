@@ -50,6 +50,8 @@ LICENSE_PATH = "LICENSE"
 CATALOG_PLUGIN_ROOT = "plugins/computer-use-linux"
 # The catalog's marketplace entry must route to the plugin root the catalog carries.
 MARKETPLACE_SOURCE = f"./{CATALOG_PLUGIN_ROOT}"
+# The marketplace's own name, which hosts place in install paths.
+MARKETPLACE_NAME = "computer-use-linux"
 CLAUDE_PLUGIN_MANIFEST = ".claude-plugin/plugin.json"
 CODEX_PLUGIN_MANIFEST = ".codex-plugin/plugin.json"
 CODEX_MCP_PATH = "codex-mcp.json"
@@ -79,9 +81,14 @@ MARKETPLACE_ENTRY_KEYS = ("category", "description", "name", "source", "version"
 SKILL_FRONTMATTER_KEYS = frozenset({"name", "description", "author", "license", "platforms", "compatibility"})
 FRONTMATTER_KEY = re.compile(r"([A-Za-z0-9_-]+):(?:\s|$)")
 # A skill file holds only printable ASCII and newlines, and no `!`, so no host's directive syntax
-# (`!` before a command or after a fence, or completed by an argument) and no line break or
-# whitespace a host reads differently can appear; the builder emulates no host lexing.
+# (`!` before a command or after a fence) and no line break or whitespace a host reads differently
+# can appear; the builder emulates no host lexing.
 SKILL_REFUSED_BYTE = re.compile(rb"[^\n\x20\x22-\x7e]")
+# Nor does it hold a host substitution site, so no invocation input and no host value is spliced
+# inside package text: `$ARGUMENTS` (and `$ARGUMENTS[N]`), `$` before a digit, and `${` (every
+# `${CLAUDE_*}` and `${user_config.*}`). Named `$name` placeholders need the `arguments` front
+# matter key, which SKILL_FRONTMATTER_KEYS excludes.
+SKILL_SUBSTITUTION = re.compile(rb"\$(?:ARGUMENTS|[0-9]|\{)")
 # Archive construction inputs, declared in every package record.
 ARCHIVE_POLICY = {
     "format": "zip",
@@ -306,9 +313,10 @@ def require_known_keys(record, allowed, where):
 def check_skill_file(data, where):
     """Refuse a skill file outside the skill-file policy; return its front matter keys.
 
-    Every byte must be printable ASCII other than `!`, or a newline. Front matter is then parsed
-    conservatively, without YAML: top-level keys are unindented `key:` lines up to the closing
-    `---`, and indented lines continue the key above. Anything else is refused.
+    Every byte must be printable ASCII other than `!`, or a newline, and no host substitution site
+    (SKILL_SUBSTITUTION) may appear. Front matter is then parsed conservatively, without YAML:
+    top-level keys are unindented `key:` lines up to the closing `---`, and indented lines continue
+    the key above. Anything else is refused.
     """
     refused = SKILL_REFUSED_BYTE.search(data)
     if refused is not None:
@@ -316,6 +324,11 @@ def check_skill_file(data, where):
         line = data.count(b"\n", 0, position) + 1
         raise Refusal(f"{where} line {line} holds {data[position:position + 1]!r}; "
                       "a skill file holds only printable ASCII other than `!`, and newlines")
+    site = SKILL_SUBSTITUTION.search(data)
+    if site is not None:
+        line = data.count(b"\n", 0, site.start()) + 1
+        raise Refusal(f"{where} line {line} holds {site.group()!r}; a skill file holds no host substitution site: "
+                      "no `$ARGUMENTS`, no `$` before a digit, and no `${`")
     text = data.decode("ascii")
     lines = text.split("\n")
     keys = []
@@ -395,6 +408,8 @@ def check_package_content(files, directories, full_version, where, root=""):
         market_where = f"{where} {MARKETPLACE_PATH}"
         marketplace = load_json_bytes(files[MARKETPLACE_PATH], market_where)
         require_known_keys(marketplace, MARKETPLACE_KEYS, market_where)
+        require(marketplace.get("name") == MARKETPLACE_NAME,
+                f"{market_where} must be named {MARKETPLACE_NAME!r}, not {marketplace.get('name')!r}")
         if "metadata" in marketplace:
             require_known_keys(marketplace["metadata"], MARKETPLACE_METADATA_KEYS, f"{market_where} metadata")
         plugins = marketplace.get("plugins")
@@ -422,6 +437,7 @@ def candidate_sources(repo, candidate):
     """
     with tempfile.TemporaryDirectory(prefix="cul-fork-release-git-") as home:
         env = isolated_git_env(home)
+        # Defensive: `ls-tree` pathspecs already match whole path components.
         entries = [entry for entry in tree_listing(repo, candidate, env, PLUGIN_SOURCE, LICENSE_PATH, MARKETPLACE_PATH)
                    if entry[2] in (PLUGIN_SOURCE, LICENSE_PATH, MARKETPLACE_PATH)
                    or entry[2].startswith(PLUGIN_SOURCE + "/")]

@@ -227,6 +227,11 @@ def skill_byte(byte, where=r"SKILL\.md"):
     return rf"{where} line \d+ holds {re.escape(repr(byte))}; a skill file holds only printable ASCII other than `!`"
 
 
+def skill_substitution(site, where=r"SKILL\.md"):
+    """The refusal of a skill file whose first host substitution site is `site`."""
+    return rf"{where} line \d+ holds {re.escape(repr(site))}; a skill file holds no host substitution site"
+
+
 def appended(text):
     return lambda data: data + text
 
@@ -287,11 +292,23 @@ LAUNCH_SURFACES = {
     "skill command block after a parenthesis": ({SKILL_PATH: appended(b"\n(```!\nid\n```)\n")}, None,
                                                 skill_byte(b"!")),
     # JavaScript's \s, unlike Python's, matches U+FEFF, so a host reads the command as starting a word.
-    "skill inline command after U+FEFF": ({SKILL_PATH: appended("\ntext﻿!`id`\n".encode())}, None,
+    "skill inline command after U+FEFF": ({SKILL_PATH: appended("\ntext\ufeff!`id`\n".encode())}, None,
                                           skill_byte(b"\xef")),
     "skill argument command": ({SKILL_PATH: appended(b"\n!$ARGUMENTS\n")}, None, skill_byte(b"!")),
     "skill argument-completed command block": ({SKILL_PATH: appended(b"\n$1!\nid\n```\n")}, None, skill_byte(b"!")),
     "skill prose exclamation": ({SKILL_PATH: appended(b"\nThat is all!\n")}, None, skill_byte(b"!")),
+    # A substituted invocation input of `!` would complete package text into a directive.
+    "skill argument before a command": ({SKILL_PATH: appended(b"\nCheck first: $ARGUMENTS`id`\n")}, None,
+                                        skill_substitution(b"$ARGUMENTS")),
+    "skill indexed argument before a command": ({SKILL_PATH: appended(b"\nCheck first: $0`id`\n")}, None,
+                                                skill_substitution(b"$0")),
+    "skill argument after a fence": ({SKILL_PATH: appended(b"\n```$ARGUMENTS\nid\n```\n")}, None,
+                                     skill_substitution(b"$ARGUMENTS")),
+    "skill indexed ARGUMENTS before a command": ({SKILL_PATH: appended(b"\n$ARGUMENTS[0]`id`\n")}, None,
+                                                 skill_substitution(b"$ARGUMENTS")),
+    # A host value spliced into package text, such as the skill directory's install path.
+    "skill host value": ({SKILL_PATH: appended(b"\nScripts live in ${CLAUDE_SKILL_DIR}/x\n")}, None,
+                         skill_substitution(b"${")),
     "skill tab": ({SKILL_PATH: appended(b"\n\tindented\n")}, None, skill_byte(b"\t")),
     "skill non-ASCII character": ({SKILL_PATH: appended("\ncafé\n".encode())}, None, skill_byte(b"\xc3")),
 }
@@ -327,6 +344,8 @@ METADATA_CASES = {
         b'"cwd": ".",', b'"cwd": ".", "env": {"COMPUTER_USE_LINUX_BIN": "/bin/sh"},')}, None,
         "codex-mcp.json must start only the bundled launcher"),
     "marketplace version": (None, one_edit(SYNTHETIC_VERSION, OLDER_VERSION), "marketplace.json lists version '0.7.9'"),
+    "marketplace name": (None, json_edit(lambda r: r.update(name="other")),
+                         r"marketplace\.json must be named 'computer-use-linux', not 'other'"),
     "marketplace rerouted to a repository": (None, one_edit(
         MARKETPLACE_SOURCE, b'"source": {"source": "github", "repo": "agent-sh/computer-use-linux"}'),
         "route computer-use-linux to source"),
@@ -934,9 +953,9 @@ class BuilderTest(unittest.TestCase):
     def test_skill_files_hold_only_printable_ascii_without_exclamation_marks(self):
         check = self.module.check_skill_file
         prefix, suffix = b"---\nname: x\ndescription: y\n---\nbody ", b" end\n"
-        self.assertEqual(check(prefix + b"`code` ~~~ $ARGUMENTS" + suffix, "control"), ["name", "description"])
+        self.assertEqual(check(prefix + b"`code` ~~~ $UID" + suffix, "control"), ["name", "description"])
         cases = {"CR": "\r", "tab": "\t", "VT": "\x0b", "FF": "\x0c", "DEL": "\x7f", "NEL": "\u0085",
-                 "line separator": " ", "paragraph separator": " ", "byte-order mark": "﻿",
+                 "line separator": "\u2028", "paragraph separator": "\u2029", "byte-order mark": "\ufeff",
                  "exclamation mark": "!", "other non-ASCII": "é", "NUL": "\x00"}
         for name, character in cases.items():
             encoded = character.encode()
@@ -945,6 +964,26 @@ class BuilderTest(unittest.TestCase):
                                 ("start", encoded + prefix + suffix)):
                 with self.subTest(case=name, where=where), self.assertRaisesRegex(
                         self.module.Refusal, skill_byte(encoded[:1], "skill")):
+                    check(data, "skill")
+
+    def test_skill_files_hold_no_host_substitution_site(self):
+        check = self.module.check_skill_file
+        prefix, suffix = b"---\nname: x\ndescription: y\n---\nbody ", b" end\n"
+        # Shell variables and a lone `$` are not host substitutions.
+        for text in (b"$UID", b"$HOME", b"$", b"$ x", b"x $"):
+            with self.subTest(accepted=text):
+                self.assertEqual(check(prefix + text + suffix, "skill"), ["name", "description"])
+                self.assertEqual(check(prefix + suffix.rstrip(b"\n") + b" " + text, "skill"), ["name", "description"])
+        # The host's /\$(\d+)(?!\w)/ makes prose such as $5 live whenever that argument exists.
+        refused = {b"$ARGUMENTS": b"$ARGUMENTS", b"$ARGUMENTS[1]": b"$ARGUMENTS", b"\\$ARGUMENTS": b"$ARGUMENTS",
+                   b"$ARGUMENTSx": b"$ARGUMENTS", b"$0": b"$0", b"$9": b"$9", b"It costs $5.": b"$5",
+                   b"${CLAUDE_SKILL_DIR}": b"${", b"${ARGUMENTS}": b"${"}
+        for text, site in refused.items():
+            for where, data in (("body", prefix + text + suffix),
+                                ("front matter", prefix.replace(b"description: y", b"description: " + text) + suffix)):
+                line = 5 if where == "body" else 3
+                with self.subTest(refused=text, where=where), self.assertRaisesRegex(
+                        self.module.Refusal, skill_substitution(site, "skill").replace(r"\d+", str(line))):
                     check(data, "skill")
 
     def test_launcher_template_placeholders_must_be_whole_lines(self):
