@@ -3061,6 +3061,17 @@ impl ComputerUseLinux {
         if let Err(message) = validate_type_text(&params.text) {
             return Json(typing_error(message));
         }
+        // An empty KDE clipboard write may leave the previous clipboard in
+        // place for the paste chord, so empty text reaches no input route.
+        if params.text.is_empty() {
+            return Json(ActionOutput {
+                ok: true,
+                implemented: true,
+                action: "type_text".to_string(),
+                message: "No text to type. No input was sent.".to_string(),
+                received: Some(serde_json::json!(params)),
+            });
+        }
         let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         let deadline = Instant::now() + TYPE_TEXT_TIMEOUT;
         let server = self.clone();
@@ -5750,10 +5761,7 @@ async fn run_kde_clipboard_paste_text(
     let paste_result = match chord {
         Ok(false) => return Err(KdeClipboardPasteError::cancelled()),
         Ok(true) => Ok(()),
-        Err(error) if committed => Err(format!(
-            "{error:#}. Some or all paste input may have landed. Inspect the target before retrying."
-        )),
-        Err(error) => Err(format!("{error:#}")),
+        Err(error) => Err(kde_chord_error_message(&format!("{error:#}"), committed)),
     };
 
     // Restoring while the chord is still held could paste the restored text.
@@ -5783,6 +5791,18 @@ async fn run_kde_clipboard_paste_text(
         (Err(error), Err(restore_error)) => Err(KdeClipboardPasteError::portal_chord_error(
             format!("{error}; previous KDE clipboard contents could not be restored: {restore_error}"),
         )),
+    }
+}
+
+/// A chord that failed before its dispatch commit sent no key; after the
+/// commit, some keys may have reached the target.
+fn kde_chord_error_message(error: &str, committed: bool) -> String {
+    if committed {
+        format!(
+            "{error}. Some or all paste input may have landed. Inspect the target before retrying."
+        )
+    } else {
+        format!("{error}. No input was sent.")
     }
 }
 
@@ -8893,6 +8913,16 @@ mod tests {
         assert!(!result.ok);
         assert!(result.received.is_none());
         assert!(result.message.contains("limit"));
+    }
+
+    #[test]
+    fn kde_chord_error_reports_dispatch_by_commit() {
+        let before = kde_chord_error_message("portal session is no longer valid", false);
+        assert!(before.ends_with("No input was sent."));
+        assert!(!before.contains("may have landed"));
+        let after = kde_chord_error_message("NotifyKeyboardKeysym timed out", true);
+        assert!(after.contains("Some or all paste input may have landed"));
+        assert!(!after.contains("No input was sent"));
     }
 
     #[tokio::test]

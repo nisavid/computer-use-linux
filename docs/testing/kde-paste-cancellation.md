@@ -32,6 +32,8 @@ creates a fresh evidence directory.
   the write took effect although it reported an error.
 - `start-denied` denies the first portal `Start`; the follow-up Escape
   obtains a new session.
+- `empty-text` types empty text while fake Klipper ignores empty writes, so
+  a paste chord would insert the previous clipboard.
 
 Use a fresh private evidence directory. Set `CANDIDATE_BINARY` to the
 absolute path of the admitted build to check. The command below assumes a
@@ -133,6 +135,12 @@ the request, an unchanged field, and the expected clipboard writes: none for
 restored original for `write-error`. Exit `1` with
 `unsupported_literal_fallback_attempted` means the server launched a raw
 typing helper after the KDE route failed.
+
+For `empty-text`, exit `0` requires a successful result containing
+`No input was sent`, with no clipboard read or write, no portal session, no
+keyboard notifications, and an unchanged field before the follow-up Escape.
+Exit `1` with `empty_text_reached_input_route` names the events that the
+request caused.
 
 In every case, exit `1` with `paste_chord_not_layout_independent` means the
 uncancelled control sent a chord that does not paste under the remapped

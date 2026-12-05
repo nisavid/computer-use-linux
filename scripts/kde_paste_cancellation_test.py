@@ -46,6 +46,8 @@ START_CASES = {"cancel-start-success", "cancel-start-denied"}
 CANCELLATION_CASES = START_CASES | {"cancel-read", "cancel-prepared", "cancel-dispatched"}
 PASTE_REPLY_TIMEOUT = "paste-reply-timeout"
 CLIPBOARD_CHANGED = "clipboard-changed"
+# Fake Klipper ignores an empty write, leaving the previous clipboard in place.
+EMPTY_TEXT = "empty-text"
 # Each refusal case must end without keyboard input or raw-helper launches.
 REFUSAL_CASES = {"read-error", "write-error", "start-denied"}
 
@@ -259,6 +261,10 @@ class Klipper(dbus.service.Object):
         CLIPBOARD, in_signature="s", out_signature="", async_callbacks=("reply", "error"),
     )
     def setClipboardContents(self, value, reply, error):
+        if self.state.mode == EMPTY_TEXT and not value:
+            self.state.record("clipboard_write", value="", ignored=True)
+            reply()
+            return
         self.state.clipboard = str(value)
         if self.state.mode == "cancel-prepared" and value == PREPARED:
             self.state.hold_reply("prepared_reply", reply, value=str(value))
@@ -560,7 +566,7 @@ def scenario(binary, output, mode):
                     initialized = client.receive(1, time.monotonic() + 5)
                     require(initialized.get("result", {}).get("protocolVersion"), "initialize failed")
                     client.send(method="notifications/initialized")
-                    client.tool(2, "type_text", text=PREPARED)
+                    client.tool(2, "type_text", text="" if mode == EMPTY_TEXT else PREPARED)
                     if mode in CANCELLATION_CASES:
                         cancel_at_barrier(client, control, output, mode)
                     # A cancelled request may have no response; observe cleanup and
@@ -572,6 +578,7 @@ def scenario(binary, output, mode):
                         5, "prepared clipboard text was not cleaned up",
                     )
                     before_probe = snapshot(output)
+                    before_probe_events = fixture_events(output)
                     require(not before_probe["pending"], "fixture reply still pending")
                     if mode == "cancel-dispatched":
                         # The queued probe may have run by the time we read the typing reply.
@@ -619,6 +626,18 @@ def scenario(binary, output, mode):
         if writes != [PREPARED] or after_probe["clipboard"] != EXTERNAL:
             print(f"RED: external_clipboard_change_overwritten {writes}", file=sys.stderr)
             return 1
+        return 0
+    if mode == EMPTY_TEXT:
+        touched = sorted({
+            event["event"] for event in before_probe_events
+            if event["event"] in {"clipboard_read", "clipboard_write", "create_session", "keyboard"}
+        })
+        if touched or before_probe["field"] != INITIAL_FIELD:
+            print(f"RED: empty_text_reached_input_route {touched} {before_probe['field']}", file=sys.stderr)
+            return 1
+        action = action_payload(typing)
+        require(isinstance(action, dict) and action.get("ok") is True, "expected a no-op success")
+        require("No input was sent" in action.get("message", ""), "no-op omitted its outcome")
         return 0
     if mode in REFUSAL_CASES:
         events = fixture_events(output)
@@ -683,7 +702,7 @@ def main():
     require(len(selection) <= 1, "select one paste case")
     mode = selection[0] if selection else "cancel-prepared"
     require(
-        mode in CANCELLATION_CASES | REFUSAL_CASES | {PASTE_REPLY_TIMEOUT, CLIPBOARD_CHANGED},
+        mode in CANCELLATION_CASES | REFUSAL_CASES | {PASTE_REPLY_TIMEOUT, CLIPBOARD_CHANGED, EMPTY_TEXT},
         f"unknown paste case {mode}",
     )
     for kind, host in [("mnt", host_mount), ("pid", host_pid), ("net", host_net)]:

@@ -18,8 +18,9 @@ The fork carries these runtime behavior changes:
   before its first paste key submission, restores the previous clipboard text
   only while Klipper still holds the pasted text and after the chord's keys are
   released, and treats every KDE failure, including an ambiguous clipboard
-  write, as terminal. The constructed public-MCP regression is
-  `scripts/kde_paste_cancellation_test.py`.
+  write, as terminal. Empty text reaches no input route, so an ignored empty
+  clipboard write cannot paste the previous clipboard. The constructed
+  public-MCP regression is `scripts/kde_paste_cancellation_test.py`.
 - Literal `type_text` never falls back to raw ydotool typing on its own; with
   no layout-safe route it refuses before input. Non-KDE Wayland sessions prefer
   portal keysyms even when ydotool is available, and targeted input verifies
