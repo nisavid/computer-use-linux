@@ -65,7 +65,7 @@ for libpath in /lib /lib64; do
     exit 2
   fi
 done
-timeout --kill-after=3s 35s bwrap \
+timeout --kill-after=3s 60s bwrap \
   --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --unshare-ipc \
   --unshare-uts --die-with-parent --new-session --clearenv \
   --setenv PATH /usr/bin --setenv LANG C.UTF-8 \

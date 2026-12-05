@@ -94,7 +94,8 @@ def stop(name, process):
             process.terminate()
             action = "terminated"
             try:
-                process.wait(timeout=1)
+                # A cold KWin start once needed more than 1 s to exit after SIGTERM.
+                process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
                 action = "killed"

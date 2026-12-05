@@ -250,7 +250,7 @@ def main():
                 command, stdin=input_fd, stdout=out, stderr=err, env=environment,
                 start_new_session=True)
             try:
-                code = process.wait(timeout=40)
+                code = process.wait(timeout=70)
             except subprocess.TimeoutExpired:
                 code = 124
             finally:
