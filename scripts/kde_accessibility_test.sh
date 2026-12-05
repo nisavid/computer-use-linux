@@ -12,45 +12,26 @@ for tool in bwrap timeout python3; do command -v "$tool" >/dev/null; done
 out=$(realpath -m -- "$2")
 umask 077
 mkdir -m 700 -- "$out"
+# The executable writes only to $out/session (bound as /out). Everything the
+# host writes stays in $out, where the sandbox cannot reach it.
+mkdir -m 700 -- "$out/session"
 reaped=false
+signal=
 finish() {
   status=$?
   trap - EXIT
-  # The executable can write to $out, so it may have left links, FIFOs, or
-  # directories at these names. Remove each entry and create a new file
-  # without following links; if that fails, report it and fail.
-  python3 -I -B - "$out" "$status" "$reaped" <<'PY' || status=$((status ? status : 1))
-import json
-import os
-import sys
-
-out, status, reaped = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "true"
-records = {
-    "exit": "%d\n" % status,
-    "cleanup.json": json.dumps({"sandbox_command_reaped": reaped, "exit": status}) + "\n",
-}
-directory = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
-failed = False
-for name, text in records.items():
-    try:
-        try:
-            os.unlink(name, dir_fd=directory)
-        except FileNotFoundError:
-            pass
-        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600, dir_fd=directory)
-        with os.fdopen(fd, "w") as record:
-            record.write(text)
-    except OSError as error:
-        print("cannot write " + name + ": " + str(error), file=sys.stderr)
-        failed = True
-sys.exit(1 if failed else 0)
-PY
+  # A run whose sandbox command was not reaped is never recorded as a pass.
+  [[ $reaped == true ]] || status=$((status ? status : 1))
+  printf '%s\n' "$status" >"$out/exit"
+  printf '{"sandbox_command_reaped":%s,"exit":%d}\n' "$reaped" "$status" >"$out/cleanup.json"
   exit "$status"
 }
 trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# Bash runs these handlers only after the foreground command returns, so a
+# terminating signal is acted on once the sandbox command has ended.
+for spec in HUP:129 INT:130 USR1:138 USR2:140 PIPE:141 ALRM:142 TERM:143; do
+  trap "signal=${spec#*:}" "${spec%%:*}"
+done
 python3 -I -B - "$binary" "$helper" "$out" "$(realpath -- "$0")" <<'PY'
 import hashlib
 import json
@@ -93,6 +74,7 @@ for libpath in /lib /lib64; do
     exit 2
   fi
 done
+[[ -z $signal ]] || exit "$signal"
 timeout --kill-after=3s 60s bwrap \
   --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --unshare-ipc \
   --unshare-uts --die-with-parent --new-session --clearenv \
@@ -100,12 +82,10 @@ timeout --kill-after=3s 60s bwrap \
   --ro-bind /usr /usr --symlink usr/bin /bin "${aliases[@]}" \
   --proc /proc --dev /dev --tmpfs /tmp --dir /run --dir /etc \
   --ro-bind "$out/passwd" /etc/passwd --ro-bind "$out/group" /etc/group \
-  --bind "$out" /out \
-  --ro-bind "$out/executable" /out/executable \
-  --ro-bind "$out/runner.py" /out/runner.py \
-  --ro-bind "$out/invoke.sh" /out/invoke.sh \
+  --bind "$out/session" /out --ro-bind "$out/invocation.json" /invocation.json \
   --ro-bind "$out/executable" /cul --ro-bind "$out/runner.py" /runner.py \
   --chdir /tmp /usr/bin/python3 -I -B /runner.py \
   </dev/null >"$out/run.log" 2>&1 || status=$?
 reaped=true
+[[ -z $signal ]] || exit "$signal"
 exit "$status"

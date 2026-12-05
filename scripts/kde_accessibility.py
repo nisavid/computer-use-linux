@@ -16,9 +16,11 @@ from urllib.parse import unquote
 OUT = Path("/out")
 PAIRS = (("CulTarget", "TARGET_FIELD"), ("CulDecoy", "DECOY_FIELD"))
 # Exit statuses that count as a clean shutdown. The server and the Qt fixtures
-# exit 0 or die by SIGTERM's default action (-15); KWin handles SIGTERM itself
-# and exits with status 15. Any other status, such as a crash, is unclean.
+# exit 0 or die by SIGTERM's default action (-15). KWin handles SIGTERM itself
+# and exits with status 15, so it may exit 0, 15 or -15. Any other status,
+# such as a crash, is unclean.
 CLEAN_EXIT = {"kwin": (0, 15, -15)}
+DEFAULT_CLEAN_EXIT = (0, -15)
 
 
 def require(condition, message):
@@ -58,7 +60,7 @@ def standard_input_identity():
 
 def isolation():
     standard_input = standard_input_identity()
-    invocation = json.loads((OUT / "invocation.json").read_text())
+    invocation = json.loads(Path("/invocation.json").read_text())
     namespaces = {}
     for name, host in invocation["host_namespaces"].items():
         namespaces[name] = os.readlink("/proc/self/ns/" + name)
@@ -316,7 +318,7 @@ def session():
                     cleanup.append({"name": name, "reaped": False, "error": str(error)})
             unclean = [item["name"] for item in cleanup
                        if not item["reaped"] or item.get("action") == "killed"
-                       or item.get("returncode") not in CLEAN_EXIT.get(item["name"], (0, -15))]
+                       or item.get("returncode") not in CLEAN_EXIT.get(item["name"], DEFAULT_CLEAN_EXIT)]
             if unclean:
                 verdict.update(status="fail",
                                cleanup_error="child shutdown incomplete: " + ", ".join(unclean))

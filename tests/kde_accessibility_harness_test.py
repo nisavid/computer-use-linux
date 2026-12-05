@@ -10,6 +10,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 
 FAKE = r'''#!/usr/bin/python3
 import ast
@@ -28,13 +29,14 @@ SENTINEL = @SENTINEL@
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
 def plant(name):
-    # Replace /out/<name> with an entry that a host-side write must not use.
-    temporary = "/out/.planted-" + name
+    # Put an entry at /out/<name> that a host-side write must never use.
+    path = "/out/" + name
     if CASE == "out-links":
-        os.symlink(SENTINEL, temporary)
+        os.symlink(SENTINEL, path)
+    elif CASE == "out-fifos":
+        os.mkfifo(path)
     else:
-        os.mkfifo(temporary)
-    os.replace(temporary, "/out/" + name)
+        os.mkdir(path)
 
 def socket_address(address):
     match = re.fullmatch(r"unix:path=([^,;]+)(?:,guid=[0-9a-f]+)?", address)
@@ -75,11 +77,15 @@ def serve():
         check=True, capture_output=True, text=True, timeout=5)
     socket_address(ast.literal_eval(bus.stdout.strip())[0])
     print("PRIVATE_READY " + CASE, file=sys.stderr, flush=True)
-    if CASE in ("out-links", "out-fifos"):
-        # The host writes exit and cleanup.json after the sandbox ends, and
-        # its run.log descriptor was opened before the sandbox started.
+    if CASE in ("out-links", "out-fifos", "out-dirs"):
+        # The host keeps exit, cleanup.json and run.log outside /out; take
+        # those names inside /out and try to reach the parent directory.
         for name in ("exit", "cleanup.json", "run.log"):
             plant(name)
+        try:
+            Path("/out/../exit").write_text("ESCAPED\n")
+        except OSError:
+            pass
         print("PLANTED " + CASE, file=sys.stderr, flush=True)
     for line in sys.stdin:
         request = json.loads(line)
@@ -275,6 +281,8 @@ def main():
          "child shutdown incomplete: CulTarget", "pipe"),
         ("out-links", "out-links", None, None, "pipe"),
         ("out-fifos", "out-fifos", None, None, "pipe"),
+        ("out-dirs", "out-dirs", None, None, "pipe"),
+        ("hangup", "hangup", None, None, "pipe"),
     ):
         directory = root / case
         directory.mkdir(mode=0o700)
@@ -302,6 +310,14 @@ def main():
                 command, stdin=input_fd, stdout=out, stderr=err, env=environment,
                 start_new_session=True)
             try:
+                if case == "hangup":
+                    # Hang up the launcher while its sandbox is running.
+                    log_path = evidence / "session" / "server.stderr"
+                    for _ in range(600):
+                        if log_path.is_file() and "PRIVATE_READY" in log_path.read_text():
+                            break
+                        time.sleep(0.1)
+                    process.send_signal(signal.SIGHUP)
                 code = process.wait(timeout=70)
             except subprocess.TimeoutExpired:
                 code = 124
@@ -312,7 +328,8 @@ def main():
                     pass
                 process.wait(timeout=5)
         (directory / "exit").write_text(str(code) + "\n")
-        preflight_path = evidence / "preflight.json"
+        session = evidence / "session"
+        preflight_path = session / "preflight.json"
         assert preflight_path.is_file(), case + ": preflight evidence missing"
         standard_input = json.loads(preflight_path.read_text()).get("standard_input")
         assert standard_input and standard_input.get("matches_dev_null") is True, (
@@ -322,7 +339,7 @@ def main():
             for key in ("device", "inode", "file_type", "rdev_major", "rdev_minor")
         }
         assert observed != input_identity, case + ": caller stdin crossed the boundary"
-        log_path = evidence / "server.stderr"
+        log_path = session / "server.stderr"
         log = log_path.read_text() if log_path.is_file() else ""
         assert "PRIVATE_READY " + response_case in log, (
             case + ": private prerequisites unproved; no behavioral result")
@@ -330,7 +347,7 @@ def main():
             case + ": controlled target response was not supplied")
         assert "FAKE_EXIT 0" in log and "FIXTURE_ERROR" not in log, (
             case + ": fake MCP did not finish successfully")
-        verdict_path = evidence / "assertions.json"
+        verdict_path = session / "assertions.json"
         assert verdict_path.is_file(), case + ": harness verdict missing"
         verdict = json.loads(verdict_path.read_text())
         assert verdict.get("cleanup_error") == expected_cleanup, (
@@ -339,8 +356,11 @@ def main():
         if expected_cleanup is not None:
             assert "CRASHED CulTarget" in log, case + ": fixture crash was not injected"
         if expected is None:
-            # Both trees validated; only an unclean shutdown may fail the case.
+            # Both trees validated; only an unclean shutdown may fail the case,
+            # and a hangup is reported once the sandbox command has ended.
             want = (0, "pass") if expected_cleanup is None else (1, "fail")
+            if case == "hangup":
+                want = (129, "pass")
             assert (code, verdict.get("status"), verdict.get("error")) == (*want, None), (
                 f"{case}: expected {want[1]} without an observation error, observed "
                 f"exit {code} {verdict!r}; see {directory}")
@@ -353,13 +373,15 @@ def main():
                 f"{verdict!r}; see {directory}")
         assert sentinel.read_text() == "SENTINEL " + case + "\n", (
             case + ": a host file outside the evidence directory changed")
-        if response_case in ("out-links", "out-fifos"):
+        if response_case in ("out-links", "out-fifos", "out-dirs"):
             assert "PLANTED " + response_case in log, case + ": entries were not planted"
-        # The host writes these after the sandbox ends; they must be new files.
+        # The host writes these after the sandbox command ends, outside /out.
         for name in ("exit", "cleanup.json"):
             path = evidence / name
             assert path.is_file() and not path.is_symlink(), (
                 f"{case}: {name} is not a regular file; see {directory}")
+            assert path.stat().st_mtime_ns >= verdict_path.stat().st_mtime_ns, (
+                f"{case}: {name} was written before the sandbox finished")
         assert (evidence / "exit").read_text() == str(code) + "\n", (
             case + ": recorded exit differs from the harness exit")
         assert json.loads((evidence / "cleanup.json").read_text()) == {

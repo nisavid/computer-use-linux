@@ -29,19 +29,30 @@ bash scripts/kde_accessibility_test.sh /absolute/path/to/computer-use-linux /abs
 The harness snapshots its inputs, creates private runtime and bus endpoints,
 replaces the caller's standard input with `/dev/null`, verifies that identity
 before starting the private session, and runs the executable only inside the
-namespace. The checked descriptor identity remains in `preflight.json`.
+namespace. The checked descriptor identity remains in `session/preflight.json`.
 Preserve the output directory, the checkout revision, and the executable
 digest with the result. An existing output directory is an error.
 
 A pass requires two scoped, untruncated accessibility trees. Each must contain
-its own fixture field, reachable from the application root, and exclude the
-other fixture's field; each text copy of the result must match its structured
-state. The output directory holds:
+its own fixture field, reachable from a checked application root, and exclude
+the other fixture's field; each text copy of the result must match its
+structured state.
 
+The harness writes these files in the output directory, which the executable
+cannot reach:
+
+- `exit`: the harness exit status, written after the sandbox command ends.
+- `cleanup.json`: the same status and whether the sandbox command was reaped.
+  A run whose sandbox command was not reaped is never recorded as a pass.
 - `invocation.json`: arguments, input digests, and host namespace identities.
 - `executable`, `runner.py` (from `scripts/kde_accessibility.py`), `invoke.sh`
   (from `scripts/kde_accessibility_test.sh`), `passwd`, and `group`: the input
   snapshots.
+- `run.log`: the sandbox's standard output and error.
+
+The runner writes the rest in its `session` subdirectory, the only place the
+executable can write:
+
 - `preflight.json`: private namespaces, standard input, bus, Wayland, and
   accessibility sockets, and the environment-specific inputs above.
 - `mcp.stdin`, `mcp.stdout`, `initialize.json`, `result.json`, and
@@ -51,25 +62,21 @@ state. The output directory holds:
   `error` or a `cleanup_error` naming the children that did not. A clean
   shutdown means the child was reaped without SIGKILL and exited with its
   expected status: the executable and the Qt fixtures exit 0 or die by SIGTERM
-  (return code -15), and KWin, which handles SIGTERM itself, exits with status
-  15. A crash or any other status during shutdown fails the run.
-- `children-cleanup.json`, `session-exit.json`, `cleanup.json`, and `exit`:
-  process cleanup and exit status. The harness writes `cleanup.json` and
-  `exit` after the sandbox ends, as new files: it removes whatever entry the
-  executable left at those names and never follows a link there.
-- `run.log`, the `a11y-*` bus call replies, and per-process `.stdout` and
-  `.stderr` logs.
+  (return code -15), and KWin, which handles SIGTERM itself, exits 0, 15, or
+  -15. A crash or any other status during shutdown fails the run.
+- `children-cleanup.json`: each owned child's stop action and return code.
+- `session-exit.json`: the private session's exit status.
+- the `a11y-*` bus call replies and per-process `.stdout` and `.stderr` logs.
 
-The harness exits 0 only on a pass. A process exit or readiness flag alone
-does not prove that the expected trees were returned; check `assertions.json`.
-If the executable, the runner, `bwrap`, `timeout`, or `python3` is missing, the
-harness exits 1 before it creates the output directory. The sandbox is stopped
-after 60 seconds; a passing run takes a few seconds.
-
-The executable can write to the output directory while it runs, so apart from
-`cleanup.json` and `exit` its files are only as trustworthy as the executable:
-the verdict is decided from the responses in memory, not from these files.
-Read the directory without following links in it.
+The harness exits 0 only on a pass; the exit status and `exit` are the
+verdict. The executable could alter the `session` files while it runs, so they
+explain the verdict but do not prove it: the runner decides from the responses
+in memory. Read `session` without following links or opening special files in
+it. If the executable, the runner, `bwrap`, `timeout`, or `python3` is missing,
+the harness exits 1 before it creates the output directory. The sandbox is
+stopped after 60 seconds; a passing run takes a few seconds. A terminating
+signal sent to the harness takes effect once the sandbox command ends, so
+cancelling can take up to about a minute.
 
 Run the controlled response checks from the same checkout using another new
 output directory:
@@ -85,19 +92,22 @@ the session spawn hook; that case is judged from its `stderr` and recorded in
 `completion.json`. The session cases check a scoped pair, an extraction
 failure, a wrong target, a foreign field, a field detached from the
 application root, a text copy that differs from the structured state, a target
-fixture that dies during shutdown, and an executable that leaves links or FIFOs
-at `exit`, `cleanup.json`, and `run.log`; the foreign field is the negative
-control that proves a cross-target result fails. Each failing session case
-must fail in the harness's `assertions.json` with its own error, or, for the
-shutdown case, with a `cleanup_error` naming only `CulTarget`; a failure for
-any other reason fails the control. In every case a host file outside the
+fixture that dies during shutdown, an executable that leaves links, FIFOs, or
+directories at `exit`, `cleanup.json`, and `run.log` in `session`, and a
+hangup sent to the harness while the sandbox runs; the foreign field is the
+negative control that proves a cross-target result fails. Each failing session
+case must fail in the harness's `assertions.json` with its own error, or, for
+the shutdown case, with a `cleanup_error` naming only `CulTarget`; a failure
+for any other reason fails the control. In every case a host file outside the
 output directory must stay unchanged, and `exit` and `cleanup.json` must be
-regular files recording the harness exit. Each session case may take up to 70
+regular files, written after the runner's verdict, that record the harness
+exit; the hangup case must exit 129. Each session case may take up to 70
 seconds. A missing prerequisite or an unanswered fake is not a behavioral
 pass. The control passed only when it exits 0, prints its `PASS` line, and
 leaves `completion.json` with `status` `pass` and each case's observed result;
-that file is written after every case's assertions. A case's `exit` file is written before its assertions and
-does not prove completion. This control does not replace an observation using
+that file is written after every case's assertions. A case's `exit` file in
+the control directory is written before its assertions and does not prove
+completion. This control does not replace an observation using
 the candidate executable.
 
 Both live requests set `include_screenshot` to `false`. A null screenshot in
