@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 
@@ -129,16 +130,26 @@ def baseline_record(directory, repo, candidate, name="baseline.json", **override
 
 
 def stub_builder(module, runtime=STUB_RUNTIME, reported=None):
+    """Replace the cargo build, version probe, and ELF reader with complete stub records."""
     def build_runtime(source, scratch, inputs, commit_time):
         path = scratch / "stub-runtime"
         path.write_bytes(runtime)
         path.chmod(0o755)
-        record = {"toolchain": {"channel": inputs["rust_toolchain"], "target": inputs["target"], "stub": True},
-                  "reproduction": {"stub": "unit-test runtime fixture"}}
+        channel, target = inputs["rust_toolchain"], inputs["target"]
+        tool = {"version": "stub tool (unit-test fixture)", "sha256": "0" * 64}
+        record = {
+            "toolchain": {"channel": channel, "rustc": f"rustc {channel} (stub 2026-01-01)", "rustc_commit": "stub",
+                          "llvm": "stub", "cargo": f"cargo {channel} (stub 2026-01-01)", "cargo_commit": "stub",
+                          "host": target, "target": target},
+            "reproduction": {"commands": [["stub"]], "environment": {"stub": "unit-test runtime fixture"},
+                             "source": "unit-test runtime fixture", "host_tools": {"cc": tool, "ld": tool},
+                             "equivalence": "unit-test runtime fixture"},
+        }
         return path, record
     module.BUILD_RUNTIME = build_runtime
     module.MCP_SERVER_VERSION = lambda command, env: reported(command) if reported else None
-    module.ELF_RUNTIME_INPUTS = lambda path: {"stub": True}
+    module.ELF_RUNTIME_INPUTS = lambda path: {"elf_interpreter": "/lib64/ld-linux-x86-64.so.2",
+                                              "needed_libraries": ["libc.so.6"], "minimum_glibc": "GLIBC_2.34"}
 
 
 def construct(module, repo, candidate, version, baseline, output, *extra):
@@ -399,9 +410,13 @@ class BuilderTest(unittest.TestCase):
         output = self.tmp / "again"
         self.assertEqual(construct(self.module, self.unit.repo, self.unit.candidates[SYNTHETIC], SYNTHETIC,
                                    self.unit.baseline, output, "--synthetic"), 0)
-        first = {p.name: p.read_bytes() for p in self.unit.output.iterdir() if not p.name.endswith(".bundle")}
-        second = {p.name: p.read_bytes() for p in output.iterdir() if not p.name.endswith(".bundle")}
-        self.assertEqual(first, second)
+        # Every output, the catalog bundle included, as release-unit.md's reproduction procedure compares them.
+        first = {p.name: p.read_bytes() for p in self.unit.output.iterdir()}
+        second = {p.name: p.read_bytes() for p in output.iterdir()}
+        self.assertEqual(sorted(first), sorted(second))
+        self.assertTrue(any(name.endswith(".bundle") for name in first))
+        for name in first:
+            self.assertEqual(first[name], second[name], f"{name} differs between equivalent constructions")
 
     def test_validate_cli_accepts_outputs_and_reports_the_digest(self):
         result = sh(sys.executable, str(self.unit.repo / ".agents/fork-release/build.py"), "validate",
@@ -461,6 +476,128 @@ class BuilderTest(unittest.TestCase):
                          "--synthetic", pattern="builder files differ")
         finally:
             launcher.write_bytes(original)
+
+    def test_builder_edits_hidden_from_git_status_refuse(self):
+        relative = ".agents/fork-release/launcher.sh"
+        launcher = self.unit.repo / relative
+        original = launcher.read_bytes()
+        for flag in ("skip-worktree", "assume-unchanged"):
+            with self.subTest(flag=flag):
+                sh("git", "-C", self.unit.repo, "update-index", f"--{flag}", relative)
+                launcher.write_bytes(original.replace(b'exec "$binary" "$@"', b'exec /bin/echo UNPINNED "$@"'))
+                try:
+                    self.refused(self.unit.candidates[SYNTHETIC], SYNTHETIC, self.unit.baseline, self.tmp / flag,
+                                 "--synthetic", pattern="builder files differ")
+                finally:
+                    launcher.write_bytes(original)
+                    sh("git", "-C", self.unit.repo, "update-index", f"--no-{flag}", relative)
+
+    def test_from_suffix_requires_a_newer_numeric_version(self):
+        receipt = self.tmp / "receipt.json"
+        receipt.write_text("{}")
+        for version, mode in (("0.7.10+from.0.7.10", ("--allocation-receipt", str(receipt))),
+                              ("0.7.10-synthetic.x+from.0.7.10", ("--synthetic",))):
+            with self.subTest(version=version):
+                self.refused(self.unit.candidates[SYNTHETIC], version, self.unit.baseline, self.tmp / "out", *mode,
+                             pattern=r"above its \+from\. version")
+        for version in (SYNTHETIC, REAL, "0.7.12-synthetic.1+from.0.7.10", BASE_VERSION):
+            self.module.parse_version(version)
+
+    def test_candidate_export_ignores_ambient_attributes_and_filters(self):
+        candidate = self.unit.candidates[SYNTHETIC]
+        clone = self.tmp / "attributed"
+        sh("git", "clone", "--quiet", "--shared", "--no-checkout", str(self.unit.repo), str(clone))
+        # A smudge filter in the repository's own config and attributes, and a global
+        # attributes file asking for CRLF line endings.
+        (clone / ".git/info").mkdir(exist_ok=True)
+        (clone / ".git/info/attributes").write_text("*.rs filter=evil\n*.md filter=evil\n")
+        sh("git", "-C", clone, "config", "filter.evil.smudge", "sed s/^/EVIL/", env=git_env())
+        (self.tmp / "crlf.attributes").write_text("*.json text eol=crlf\n*.toml text eol=crlf\n")
+        (self.tmp / "global.gitconfig").write_text(f"[core]\n\tattributesFile = {self.tmp / 'crlf.attributes'}\n")
+        ambient = {"GIT_CONFIG_GLOBAL": str(self.tmp / "global.gitconfig")}
+        listing = sh("git", "-C", clone, "ls-tree", "-r", "-z", candidate, env=git_env()).stdout
+        entries = []
+        for record in filter(None, listing.split(b"\0")):
+            meta, path = record.split(b"\t", 1)
+            mode, _, oid = meta.decode().split()
+            entries.append((mode, oid, path.decode()))
+
+        def mismatches(root):
+            files = [e for e in entries if e[0] != "120000"]
+            hashed = sh("git", "-C", clone, "hash-object", "--no-filters", "--",
+                        *[str(root / path) for _, _, path in files], env=git_env()).stdout.decode().split()
+            wrong = [path for (_, oid, path), found in zip(files, hashed) if found != oid]
+            wrong += [path for mode, _, path in files
+                      if bool((root / path).stat().st_mode & 0o100) != (mode == "100755")]
+            for mode, oid, path in entries:
+                if mode == "120000":
+                    target = sh("git", "-C", clone, "cat-file", "blob", oid, env=git_env()).stdout
+                    if not (root / path).is_symlink() or os.fsencode(os.readlink(root / path)) != target:
+                        wrong.append(path)
+            return wrong
+
+        with unittest.mock.patch.dict(os.environ, ambient):
+            # The seeds are live: an ordinary checkout under this environment alters files.
+            naive = self.tmp / "naive"
+            index = {**os.environ, "GIT_INDEX_FILE": str(self.tmp / "naive-index")}
+            sh("git", "-C", clone, "read-tree", candidate, env=index)
+            sh("git", "-C", clone, "checkout-index", "-a", f"--prefix={naive}/", env=index)
+            self.assertTrue(mismatches(naive), "the attribute and filter seeds had no effect")
+            exported = self.tmp / "exported"
+            (self.tmp / "export-scratch").mkdir()
+            self.module.export_candidate(clone, candidate, exported, self.tmp / "export-scratch")
+        self.assertEqual(mismatches(exported), [])
+        exported_paths = {p.relative_to(exported).as_posix() for p in exported.rglob("*")
+                          if p.is_symlink() or not p.is_dir()}
+        self.assertEqual(exported_paths, {path for _, _, path in entries})
+
+    def test_candidate_export_refuses_gitlinks(self):
+        repo = self.tmp / "gitlink.git"
+        sh("git", "init", "--quiet", "--bare", str(repo), env=git_env())
+        blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"x\n", env=git_env(),
+                              stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+        listing = f"100644 blob {blob}\tfile\n160000 commit {'1' * 40}\tsubmodule\n".encode()
+        tree = subprocess.run(["git", "-C", str(repo), "mktree"], input=listing, env=git_env(),
+                              stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+        commit = subprocess.run(["git", "-C", str(repo), "commit-tree", tree], input=b"gitlink\n", env=git_env(),
+                                stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+        (self.tmp / "scratch").mkdir()
+        with self.assertRaisesRegex(self.module.Refusal, "submodule"):
+            self.module.export_candidate(repo, commit, self.tmp / "exported", self.tmp / "scratch")
+
+    def test_real_receipt_route_shape_refuses_before_building(self):
+        candidate = self.unit.candidates[REAL]
+        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
+        identity = f"computer-use-linux@{REAL}"
+        good = {"rule": "fixture", "identity": identity, "result": "free"}
+        cases = {
+            "identity": {**good, "identity": "computer-use-linux@0.7.11"},
+            "extra key": {**good, "note": "x"},
+            "missing key": {"rule": "fixture", "identity": identity},
+            "synthetic result": {**good, "result": "synthetic-unallocated"},
+        }
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: REAL)
+        built = []
+        module.BUILD_RUNTIME = lambda *args: built.append(args)
+        self.module = module
+        for name, route in cases.items():
+            with self.subTest(case=name):
+                receipt = {
+                    "schema": "computer-use-linux/release-receipt/v1", "kind": "allocation", "status": "pass",
+                    "manifest_sha256": None,
+                    "identities": {
+                        "candidate_commit": candidate,
+                        "incorporated_baseline_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
+                        "numeric_version": "0.7.11", "full_version": REAL, "inventory_sha256": "a" * 64,
+                        "routes": {"account_zip": good, "catalog": route},
+                    },
+                }
+                path = self.tmp / "allocation.json"
+                path.write_text(json.dumps(receipt))
+                self.refused(candidate, REAL, baseline, self.tmp / "real", "--allocation-receipt", str(path),
+                             pattern="route catalog")
+        self.assertEqual(built, [], "the runtime was built before the receipt routes were checked")
 
     def test_real_construction_consumes_a_matching_allocation_receipt(self):
         candidate = self.unit.candidates[REAL]
@@ -555,6 +692,83 @@ class ManifestValidationTest(unittest.TestCase):
         self.assertInvalid(lambda m: m["allocation"]["routes"].pop("catalog"), "both routes")
         self.assertInvalid(lambda m: m["allocation"]["routes"]["catalog"].update(identity="computer-use-linux@0.7.10"),
                            "identity")
+
+    def test_binding_refusals(self):
+        self.module.validate_manifest(copy.deepcopy(self.unit.manifest))
+        self.assertInvalid(lambda m: m.update(procedure_revision="0" * 40), "procedure_revision differs")
+        self.assertInvalid(lambda m: m["allocation"]["routes"]["catalog"].update(result="allocated"),
+                           "must be synthetic-unallocated")
+
+        def real_with_synthetic_routes(m):
+            m["allocation"].update(full_version=REAL, numeric_version="0.7.11", synthetic=False,
+                                   allocation_receipt_sha256="b" * 64, inventory_sha256="c" * 64)
+            for route in m["allocation"]["routes"].values():
+                route["identity"] = f"computer-use-linux@{REAL}"
+        self.assertInvalid(real_with_synthetic_routes, "not a real allocation result")
+        self.assertInvalid(lambda m: m["publication"].update(release_id=5), "synthetic manifest has no tag object")
+        self.assertInvalid(lambda m: m["publication"].update(tag_object="a" * 40, tag_object_type="tag"),
+                           "synthetic manifest has no tag object")
+
+    def test_build_record_completeness_refusals(self):
+        def toolchain(**changes):
+            return lambda m: m["build"]["toolchain"].update(changes)
+        cases = [
+            (lambda m: m["build"].update(toolchain={"target": "x86_64-unknown-linux-gnu"}), "toolchain is missing"),
+            (toolchain(extra="x"), "toolchain has unexpected"),
+            (toolchain(rustc_commit=None), "toolchain values must be strings"),
+            (toolchain(target="aarch64-unknown-linux-gnu"), "x86_64 target"),
+            (toolchain(channel="9.9.9"), "channel disagrees with the rustc release"),
+            (lambda m: m["build"].update(runtime_inputs={}), "runtime_inputs is missing"),
+            (lambda m: m["build"]["runtime_inputs"].update(extra=1), "runtime_inputs has unexpected"),
+            (lambda m: m["build"]["runtime_inputs"].update(elf_interpreter=None), "elf_interpreter"),
+            (lambda m: m["build"]["runtime_inputs"].update(needed_libraries="libc.so.6"), "needed_libraries"),
+            (lambda m: m["build"]["runtime_inputs"].update(needed_libraries=[1]), "needed_libraries"),
+            (lambda m: m["build"]["runtime_inputs"].update(minimum_glibc=5), "minimum_glibc"),
+            (lambda m: m["build"].update(reproduction={}), "reproduction is missing"),
+            (lambda m: m["build"]["reproduction"].update(extra=1), "reproduction has unexpected"),
+            (lambda m: m["build"]["reproduction"]["host_tools"].pop("ld"), "host_tools is missing"),
+            (lambda m: m["build"]["reproduction"]["host_tools"].update(
+                cc={"version": "cc", "sha256": "0" * 63}), "host tool cc"),
+            (lambda m: m["build"]["reproduction"]["host_tools"].update(
+                ld={"version": None, "sha256": "0" * 64}), "host tool ld"),
+            (lambda m: m["build"]["reproduction"]["host_tools"].update(ld={"sha256": "0" * 64}), "host tool ld"),
+        ]
+        for key in ("claims", "limits"):
+            for value in (7, None, [], [""], ["ok", 3], "native observation"):
+                cases.append((lambda m, k=key, v=value: m["profile"].update({k: v}),
+                              f"profile {key} must be a non-empty list of non-empty strings"))
+        for mutate, pattern in cases:
+            with self.subTest(pattern=pattern):
+                self.assertInvalid(mutate, pattern)
+
+    def test_wrong_value_types_refuse_without_crashing(self):
+        self.assertInvalid(lambda m: m["assets"][0].update(role=["runtime"]), "asset role")
+
+        def locations(value, path=()):
+            yield path
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    yield from locations(child, path + (key,))
+            elif isinstance(value, list):
+                # A few elements suffice; long inventories repeat one shape.
+                for index, child in enumerate(value[:3]):
+                    yield from locations(child, path + (index,))
+
+        for path in locations(self.unit.manifest):
+            if not path:
+                continue
+            for replacement in ([], {}, 7, None, ["x"], {"x": 1}):
+                manifest = copy.deepcopy(self.unit.manifest)
+                parent = manifest
+                for key in path[:-1]:
+                    parent = parent[key]
+                parent[path[-1]] = replacement
+                try:
+                    self.module.validate_manifest(manifest)
+                except self.module.Refusal:
+                    pass
+                except Exception as error:  # pragma: no cover - the failure being guarded against
+                    self.fail(f"{'/'.join(map(str, path))} = {replacement!r} raised {error!r}")
 
     def test_identity_refusals(self):
         self.assertInvalid(lambda m: m["publication"].update(tag_ref="refs/tags/v0.7.11"), "tag_ref")
@@ -661,6 +875,48 @@ class OutputVerificationTest(unittest.TestCase):
     def test_missing_bundle_is_rejected(self):
         (self.copy / f"computer-use-linux-{SYNTHETIC}-catalog.bundle").unlink()
         self.assertRejected("catalog bundle")
+
+    def replace_archive(self, role, tampered):
+        """Write tampered archive bytes and a manifest whose digests describe them."""
+        manifest = copy.deepcopy(self.unit.manifest)
+        name = manifest["packages"][role]["asset"]
+        (self.copy / name).write_bytes(tampered)
+        digest = hashlib.sha256(tampered).hexdigest()
+        for asset in manifest["assets"]:
+            if asset["name"] == name:
+                asset.update(size=len(tampered), sha256=digest)
+        manifest["packages"][role]["sha256"] = digest
+        self.module.validate_manifest(manifest)
+        return manifest
+
+    def test_shadow_local_header_is_rejected(self):
+        # A local entry outside the central directory: zipfile ignores it, a streaming reader does not.
+        original = (self.copy / self.unit.manifest["packages"]["account_zip"]["asset"]).read_bytes()
+        shadow = io.BytesIO()
+        with zipfile.ZipFile(shadow, "w") as archive:
+            archive.writestr("bin/computer-use-linux", b"#!/bin/sh\necho SHADOW\n")
+        local_only = shadow.getvalue()[:shadow.getvalue().index(b"PK\x01\x02")]
+        manifest = self.replace_archive("account_zip", local_only + original)
+        with self.assertRaisesRegex(self.module.Refusal, "not the canonical archive"):
+            self.module.verify_outputs(manifest, self.copy)
+
+    def test_appended_zip_comment_is_rejected(self):
+        original = (self.copy / self.unit.manifest["packages"]["catalog"]["asset"]).read_bytes()
+        self.assertEqual(original[-22:-18], b"PK\x05\x06")
+        comment = b"appended"
+        manifest = self.replace_archive("catalog", original[:-2] + len(comment).to_bytes(2, "little") + comment)
+        with zipfile.ZipFile(self.copy / manifest["packages"]["catalog"]["asset"]) as archive:
+            self.assertEqual(archive.comment, comment)
+        with self.assertRaisesRegex(self.module.Refusal, "not the canonical archive"):
+            self.module.verify_outputs(manifest, self.copy)
+
+    def test_relative_outputs_path_is_accepted(self):
+        result = subprocess.run(
+            [sys.executable, str(self.unit.repo / ".agents/fork-release/build.py"), "validate",
+             "out/release-manifest.json", "--outputs", "out"],
+            cwd=self.copy.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertTrue(json.loads(result.stdout)["outputs_verified"])
 
 
 # --------------------------------------------------------------------------
@@ -1007,18 +1263,23 @@ class RealBuildTest(unittest.TestCase):
             cls.temporary.cleanup()
 
     def test_equivalent_frozen_inputs_reproduce_every_output(self):
+        # The documented reproduction procedure: every output, bundle included, then validate both.
         first, second = self.directory / "first", self.directory / "second"
-        names = sorted(p.name for p in first.iterdir() if not p.name.endswith(".bundle"))
-        self.assertEqual(names, sorted(p.name for p in second.iterdir() if not p.name.endswith(".bundle")))
+        names = sorted(p.name for p in first.iterdir())
+        self.assertEqual(names, sorted(p.name for p in second.iterdir()))
         digests = {}
         for name in names:
             a, b = (first / name).read_bytes(), (second / name).read_bytes()
             self.assertEqual(a, b, f"{name} differs between equivalent constructions")
             digests[name] = hashlib.sha256(a).hexdigest()
         self.records["reproduced_sha256"] = digests
-        validation = json.loads(sh(sys.executable, str(self.builder), "validate",
-                                   str(second / "release-manifest.json"), "--outputs", str(second)).stdout)
-        self.records["validation"] = validation
+        self.records["validation"] = {}
+        for name, output in (("first", first), ("second", second)):
+            validation = json.loads(sh(sys.executable, str(self.builder), "validate",
+                                       str(output / "release-manifest.json"), "--outputs", str(output)).stdout)
+            self.assertEqual(validation["status"], "valid")
+            self.assertTrue(validation["outputs_verified"])
+            self.records["validation"][name] = validation
         self.assertEqual(self.manifest["runtime"]["reported_version"], SYNTHETIC)
         self.assertEqual(self.manifest["build"]["runtime_inputs"]["elf_interpreter"], "/lib64/ld-linux-x86-64.so.2")
 

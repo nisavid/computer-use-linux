@@ -65,6 +65,12 @@ ARCHIVE_POLICY = {
     "permissions": "0755 for directories and listed executables; 0644 otherwise",
 }
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+SYNTHETIC_ROUTE_RESULT = "synthetic-unallocated"
+TARGET = "x86_64-unknown-linux-gnu"
+# Exact key sets of the build sub-records that construct writes and validate requires.
+TOOLCHAIN_KEYS = ("channel", "rustc", "rustc_commit", "llvm", "cargo", "cargo_commit", "host", "target")
+RUNTIME_INPUT_KEYS = ("elf_interpreter", "needed_libraries", "minimum_glibc")
+REPRODUCTION_KEYS = ("commands", "environment", "source", "host_tools", "equivalence")
 CATALOG_IDENTITY = "computer-use-linux release builder"
 CATALOG_EMAIL = "release-builder@computer-use-linux.invalid"
 
@@ -133,9 +139,16 @@ def require(condition, message):
         raise Refusal(message)
 
 
+def version_tuple(triple):
+    return tuple(map(int, triple.split(".")))
+
+
 def parse_version(full_version):
     match = FULL_VERSION.fullmatch(full_version) if isinstance(full_version, str) else None
     require(match is not None, f"invalid full version: {full_version!r}")
+    upstream = match.group("upstream")
+    require(upstream is None or version_tuple(match.group("numeric")) > version_tuple(upstream),
+            f"full version {full_version!r} must be numerically above its +from. version")
     return match
 
 
@@ -220,8 +233,11 @@ def builder_identity():
     relative = [str((BUILDER_DIR / name).relative_to(repo)) for name in BUILDER_FILES]
     status = git_text(repo, "status", "--porcelain", "--untracked-files=all", "--", *relative)
     require(status == "", f"builder files differ from builder revision {revision}:\n{status}")
+    # Compare bytes as well: skip-worktree and assume-unchanged hide edits from status.
     for path in relative:
-        git(repo, "cat-file", "-e", f"{revision}:{path}")
+        committed = git(repo, "cat-file", "blob", f"{revision}:{path}")
+        require((Path(repo) / path).read_bytes() == committed,
+                f"builder files differ from builder revision {revision}: {path}")
     inputs, inputs_bytes = load_json_file(BUILDER_DIR / "inputs.json", "construction inputs")
     require(inputs.get("schema") == INPUTS_SCHEMA, "unsupported construction inputs schema")
     require(inputs.get("repository") == REPOSITORY, "construction inputs name another repository")
@@ -294,10 +310,7 @@ def check_baseline(path, candidate, divergence_sha256, version):
     numeric, suffix = version.group("numeric"), version.group("upstream")
     major_minor = lambda value: value.split(".")[:2]
     require(major_minor(numeric) == major_minor(upstream), "full version leaves the baseline major/minor line")
-    require(
-        tuple(map(int, numeric.split("."))) >= tuple(map(int, upstream.split("."))),
-        "numeric version is below the incorporated baseline",
-    )
+    require(version_tuple(numeric) >= version_tuple(upstream), "numeric version is below the incorporated baseline")
     if suffix is None:
         require(numeric == upstream, "a plain full version must equal the incorporated baseline")
     else:
@@ -307,6 +320,21 @@ def check_baseline(path, candidate, divergence_sha256, version):
 
 def route_identity(full_version):
     return f"{PLUGIN_NAME}@{full_version}"
+
+
+def check_routes(routes, full_version, synthetic, where):
+    """Require exactly both routes, each {rule, identity, result}, bound to the full version."""
+    require(isinstance(routes, dict) and set(routes) == {"account_zip", "catalog"}, f"{where} must bind both routes")
+    for name, route in routes.items():
+        check_keys(route, ("rule", "identity", "result"), f"route {name}")
+        require(all(isinstance(route[k], str) and route[k] for k in route), f"route {name} has empty fields")
+        require(route["identity"] == route_identity(full_version), f"route {name} identity differs from full version")
+        if synthetic:
+            require(route["result"] == SYNTHETIC_ROUTE_RESULT,
+                    f"route {name} result must be {SYNTHETIC_ROUTE_RESULT} in a synthetic manifest")
+        else:
+            require(route["result"] != SYNTHETIC_ROUTE_RESULT,
+                    f"route {name} result {SYNTHETIC_ROUTE_RESULT} is not a real allocation result")
 
 
 def synthetic_allocation(version):
@@ -321,12 +349,12 @@ def synthetic_allocation(version):
             "account_zip": {
                 "rule": "account plugin name and stored full version",
                 "identity": identity,
-                "result": "synthetic-unallocated",
+                "result": SYNTHETIC_ROUTE_RESULT,
             },
             "catalog": {
                 "rule": "catalog plugin name and version at the immutable catalog commit",
                 "identity": identity,
-                "result": "synthetic-unallocated",
+                "result": SYNTHETIC_ROUTE_RESULT,
             },
         },
     }
@@ -353,8 +381,7 @@ def real_allocation(path, version, candidate, baseline_sha256):
     inventory = identities.get("inventory_sha256")
     require(isinstance(inventory, str) and HEX64.fullmatch(inventory), "allocation receipt lacks inventory_sha256")
     routes = identities.get("routes")
-    require(isinstance(routes, dict) and set(routes) == {"account_zip", "catalog"},
-            "allocation receipt must bind both routes")
+    check_routes(routes, version.group(0), False, "allocation receipt")
     return {
         "synthetic": False,
         "numeric_version": version.group("numeric"),
@@ -369,13 +396,59 @@ def real_allocation(path, version, candidate, baseline_sha256):
 # Runtime construction
 
 
+EXPORT_MODES = {"100644": 0o644, "100755": 0o755, "120000": None}
+
+
+def read_blobs(repo, oids, env):
+    """Return raw blob bodies from git cat-file --batch, which applies no filters."""
+    unique = sorted(set(oids))
+    output = git(repo, "cat-file", "--batch", env=env, input_bytes="".join(f"{o}\n" for o in unique).encode())
+    bodies, offset = {}, 0
+    for oid in unique:
+        end = output.index(b"\n", offset)
+        header = output[offset:end].decode("ascii").split()
+        require(len(header) == 3 and header[0] == oid and header[1] == "blob", f"candidate object {oid} is not a blob")
+        size = int(header[2])
+        bodies[oid] = output[end + 1:end + 1 + size]
+        offset = end + 1 + size + 1
+    return bodies
+
+
 def export_candidate(repo, candidate, destination, scratch):
-    """Materialize exactly the candidate tree, without filters or local files."""
-    env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_INDEX_FILE": str(scratch / "export-index")}
+    """Materialize exactly the candidate tree from raw blobs.
+
+    No checkout runs, so no attributes (in-tree, `$GIT_DIR/info/attributes`, or
+    `core.attributesFile`), filters, line-ending conversion, or local files apply.
+    """
+    env = isolated_git_env(scratch)
+    listing = git(repo, "ls-tree", "-r", "-z", "--full-tree", candidate, env=env)
+    entries = []
+    for record in filter(None, listing.split(b"\0")):
+        meta, raw_path = record.split(b"\t", 1)
+        mode, _, oid = meta.decode("ascii").split()
+        try:
+            path = raw_path.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refusal(f"candidate path is not UTF-8: {raw_path!r}") from None
+        require(mode != "160000", f"candidate tree holds a submodule (gitlink): {path}")
+        require(mode in EXPORT_MODES, f"candidate tree entry {path} has unsupported mode {mode}")
+        require(safe_path(path), f"candidate tree has an unsafe path: {path!r}")
+        entries.append((mode, oid, path))
+    paths = {path for _, _, path in entries}
+    for _, _, path in entries:
+        parts = path.split("/")
+        require(not any("/".join(parts[:depth]) in paths for depth in range(1, len(parts))),
+                f"candidate tree entry {path} lies beneath another entry")
+    bodies = read_blobs(repo, [oid for _, oid, _ in entries], env)
     destination.mkdir(parents=True)
-    git(repo, "-c", "core.autocrlf=false", "read-tree", candidate, env=env)
-    git(repo, "-c", "core.autocrlf=false", "-c", "core.symlinks=true", "checkout-index", "-a", "-f",
-        f"--prefix={destination}/", env=env)
+    for mode, oid, path in entries:
+        target = destination / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if mode == "120000":
+            os.symlink(os.fsdecode(bodies[oid]), target)
+        else:
+            target.write_bytes(bodies[oid])
+            os.chmod(target, EXPORT_MODES[mode])
 
 
 def refuse_ambient_cargo_config(source):
@@ -462,7 +535,7 @@ def build_runtime(source, scratch, inputs, commit_time):
                 "LC_ALL": "C",
                 "TZ": "UTC",
             },
-            "source": "candidate tree materialized with git checkout-index; no filters or local files",
+            "source": "candidate tree materialized from raw Git blobs; no attributes, filters, or local files",
             "host_tools": {
                 "cc": tool_identity("cc", ["--version"]),
                 "ld": tool_identity("ld", ["--version"]),
@@ -622,7 +695,8 @@ def zip_name_for(entries):
     return lambda path: (path + "/" if entries[path]["type"] == "directory" else path).encode("utf-8")
 
 
-def write_zip(destination, inventory, files):
+def zip_bytes(inventory, files):
+    """Encode an inventory and its file bodies as the one archive the policy allows."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
         for entry in inventory:
@@ -633,7 +707,11 @@ def write_zip(destination, inventory, files):
             kind = stat.S_IFDIR if directory else stat.S_IFREG
             info.external_attr = ((kind | int(entry["mode"], 8)) << 16) | (0x10 if directory else 0)
             archive.writestr(info, b"" if directory else files[entry["path"]])
-    Path(destination).write_bytes(buffer.getvalue())
+    return buffer.getvalue()
+
+
+def write_zip(destination, inventory, files):
+    Path(destination).write_bytes(zip_bytes(inventory, files))
 
 
 def catalog_files(marketplace, package_files):
@@ -932,31 +1010,50 @@ def validate_manifest(manifest):
         require(is_hex(allocation["allocation_receipt_sha256"], HEX64)
                 and is_hex(allocation["inventory_sha256"], HEX64),
                 "a real manifest binds its allocation receipt and inventory digests")
-    routes = allocation["routes"]
-    require(isinstance(routes, dict) and set(routes) == {"account_zip", "catalog"}, "allocation must bind both routes")
-    for name, route in routes.items():
-        check_keys(route, ("rule", "identity", "result"), f"route {name}")
-        require(all(isinstance(route[k], str) and route[k] for k in route), f"route {name} has empty fields")
-        require(route["identity"] == route_identity(full_version), f"route {name} identity differs from full version")
+    check_routes(allocation["routes"], full_version, synthetic, "allocation")
 
     build = manifest["build"]
     check_keys(build, ("builder_revision", "toolchain", "locked_inputs", "runtime_inputs", "reproduction"), "build")
     require(is_hex(build["builder_revision"], HEX40), "builder_revision must be a full commit ID")
-    require(isinstance(build["toolchain"], dict) and build["toolchain"].get("target") == "x86_64-unknown-linux-gnu",
-            "toolchain must record the x86_64 target")
+    require(manifest["procedure_revision"] == build["builder_revision"],
+            "procedure_revision differs from build.builder_revision")
+    toolchain = build["toolchain"]
+    check_keys(toolchain, TOOLCHAIN_KEYS, "toolchain")
+    require(all(isinstance(value, str) for value in toolchain.values()), "toolchain values must be strings")
+    require(toolchain["target"] == TARGET, "toolchain must record the x86_64 target")
+    rustc = toolchain["rustc"].split()
+    require(len(rustc) >= 2 and rustc[0] == "rustc" and rustc[1] == toolchain["channel"],
+            "toolchain channel disagrees with the rustc release")
     locked = build["locked_inputs"]
     check_keys(locked, ("source_tree", "cargo_lock_sha256", "construction_inputs_sha256",
                         "launcher_template_sha256"), "locked_inputs")
     require(is_hex(locked["source_tree"], HEX40), "source_tree must be a tree ID")
     for key in ("cargo_lock_sha256", "construction_inputs_sha256", "launcher_template_sha256"):
         require(is_hex(locked[key], HEX64), f"{key} must be a digest")
-    require(isinstance(build["runtime_inputs"], dict) and isinstance(build["reproduction"], dict),
-            "runtime_inputs and reproduction must be objects")
+    runtime_inputs = build["runtime_inputs"]
+    check_keys(runtime_inputs, RUNTIME_INPUT_KEYS, "runtime_inputs")
+    require(isinstance(runtime_inputs["elf_interpreter"], str) and runtime_inputs["elf_interpreter"],
+            "runtime_inputs elf_interpreter must be a string")
+    needed = runtime_inputs["needed_libraries"]
+    require(isinstance(needed, list) and all(isinstance(name, str) for name in needed),
+            "runtime_inputs needed_libraries must be a list of strings")
+    glibc = runtime_inputs["minimum_glibc"]
+    require(glibc is None or isinstance(glibc, str), "runtime_inputs minimum_glibc must be a string or null")
+    reproduction = build["reproduction"]
+    check_keys(reproduction, REPRODUCTION_KEYS, "reproduction")
+    check_keys(reproduction["host_tools"], ("cc", "ld"), "reproduction host_tools")
+    for name, tool in reproduction["host_tools"].items():
+        require(isinstance(tool, dict) and set(tool) == {"version", "sha256"} and isinstance(tool["version"], str)
+                and is_hex(tool["sha256"], HEX64), f"host tool {name} must record a version string and a SHA-256")
 
     profile = manifest["profile"]
     check_keys(profile, ("architecture", "session", "compositor", "claims", "limits"), "profile")
     require((profile["architecture"], profile["session"], profile["compositor"]) == ("x86_64", "wayland", "KDE KWin"),
             "profile must be KDE KWin Wayland on x86_64")
+    for key in ("claims", "limits"):
+        values = profile[key]
+        require(isinstance(values, list) and values and all(isinstance(v, str) and v for v in values),
+                f"profile {key} must be a non-empty list of non-empty strings")
 
     runtime = manifest["runtime"]
     check_keys(runtime, ("name", "reported_version", "size", "sha256", "asset"), "runtime")
@@ -975,7 +1072,8 @@ def validate_manifest(manifest):
     by_role = {}
     for asset in assets:
         check_keys(asset, ("name", "role", "size", "sha256"), "asset")
-        require(asset["role"] in names and asset["role"] not in by_role, f"unexpected or repeated asset role {asset['role']!r}")
+        require(isinstance(asset["role"], str) and asset["role"] in names and asset["role"] not in by_role,
+                f"unexpected or repeated asset role {asset['role']!r}")
         require(asset["name"] == names[asset["role"]], f"asset {asset['name']!r} has the wrong name for its role")
         require(type(asset["size"]) is int and asset["size"] > 0 and is_hex(asset["sha256"], HEX64),
                 f"asset {asset['name']!r} lacks a size or digest")
@@ -1034,6 +1132,9 @@ def validate_manifest(manifest):
     require(publication["tag_object"] is None or is_hex(publication["tag_object"], HEX40), "invalid tag object")
     release_id = publication["release_id"]
     require(release_id is None or (type(release_id) is int and release_id > 0), "release_id must be positive or null")
+    if synthetic:
+        require(publication["tag_object"] is None and publication["tag_object_type"] is None and release_id is None,
+                "a synthetic manifest has no tag object or release ID")
 
 
 def zip_inventory(path):
@@ -1066,7 +1167,8 @@ def zip_inventory(path):
 
 def verify_outputs(manifest, output):
     """Check constructed files against a validated manifest; raise Refusal."""
-    output = Path(output)
+    # Resolve first: the bundle path is used from another working directory below.
+    output = Path(output).resolve()
     full_version = manifest["allocation"]["full_version"]
     for asset in manifest["assets"]:
         path = output / asset["name"]
@@ -1077,8 +1179,13 @@ def verify_outputs(manifest, output):
     require(os.access(runtime, os.X_OK), "runtime asset is not executable")
     launcher_expected = None
     for role, package in manifest["packages"].items():
-        entries, data = zip_inventory(output / package["asset"])
+        archive = output / package["asset"]
+        entries, data = zip_inventory(archive)
         require(entries == package["inventory"], f"package {role} contents differ from its inventory")
+        # The central directory alone can hide local entries, prefixes, and comments
+        # that streaming readers see; only the canonical encoding is accepted.
+        require(zip_bytes(package["inventory"], data) == archive.read_bytes(),
+                f"package {role} is not the canonical archive of its inventory")
         launcher = data[package["launcher_path"]]
         pin = data[package["pin_path"]]
         require(pin == pin_record(full_version, manifest["runtime"]["sha256"]), f"package {role} pin record differs")

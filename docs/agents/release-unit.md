@@ -145,7 +145,12 @@ The builder encodes choices this interface leaves open:
   `allocation` receipt with a null `manifest_sha256`. Its `identities` must
   bind `candidate_commit`, `incorporated_baseline_sha256`, `numeric_version`,
   `full_version`, `inventory_sha256`, and `routes` for exactly `account_zip`
-  and `catalog`.
+  and `catalog`. Each route is an object with exactly `rule`, `identity`, and
+  `result`, all non-empty strings; `identity` is
+  `computer-use-linux@<full-version>`, and `result` is not
+  `synthetic-unallocated`. `construct` checks the routes before it builds and
+  copies them into the manifest unchanged. A `+from.` suffix requires a numeric
+  version above the suffix version, synthetic versions included.
 - **Bindings.** `divergence_record_sha256` digests `docs/agents/fork-stewardship.md`
   at the candidate. `procedure_revision` and `build.builder_revision` both name
   the builder's commit.
@@ -165,11 +170,38 @@ The builder encodes choices this interface leaves open:
   candidate and runtime digest. `computer-use-linux-<full-version>-catalog.bundle`
   carries that commit as `refs/heads/catalog` for a later publication step; it
   is a construction output, not a release asset.
-- **Reproduction.** Each build uses a fresh Cargo home, `cargo fetch --locked`,
-  then `cargo build --frozen --release`, with remapped source and Cargo paths
-  and `SOURCE_DATE_EPOCH` set to the candidate's commit time. Equal outputs
-  require the same candidate, builder revision, toolchain, and host `cc` and
-  `ld`, whose digests the manifest records.
+- **Reproduction.** Each build writes the candidate tree from raw Git blobs, so
+  no attributes, filters, or line-ending settings apply. It uses a fresh Cargo
+  home, `cargo fetch --locked`, then `cargo build --frozen --release`, with
+  remapped source and Cargo paths and `SOURCE_DATE_EPOCH` set to the
+  candidate's commit time. Equal outputs require the same candidate, builder
+  revision, toolchain, and host `cc` and `ld`, whose digests the manifest
+  records.
+
+To show that a unit's frozen inputs reproduce it, construct it twice on one
+host with the same arguments, each time into its own new empty directory, then
+compare the two directories and validate each:
+
+```sh
+python3 .agents/fork-release/build.py construct <arguments> --output <first>
+python3 .agents/fork-release/build.py construct <arguments> --output <second>
+diff -r <first> <second>
+python3 .agents/fork-release/build.py validate <first>/release-manifest.json \
+  --outputs <first>
+python3 .agents/fork-release/build.py validate <second>/release-manifest.json \
+  --outputs <second>
+```
+
+`<arguments>` are the candidate, full version, baseline, and either
+`--synthetic` or the same allocation receipt, plus the same
+`--latest-observation` if one is used. `diff -r` compares the runtime, both
+ZIPs, the manifest and its `.sha256` file, and the catalog bundle byte for byte,
+and reports any file present in only one directory; reproduction holds only
+when it prints nothing and exits 0.
+
+Contained starts are maintained only by the real-build test below, which builds
+and starts its own synthetic fixture. Contained starts of a supplied unit, real
+or synthetic, are not yet a maintained command.
 
 The packaged launcher accepts one pin record,
 `<full-version> <sha256> computer-use-linux-x86_64-unknown-linux-gnu`, and
@@ -179,15 +211,19 @@ downloads over HTTPS only, including redirects, and requires curl. Its cache is
 pruning removes only digests unused for 30 days and abandoned staging
 directories. Two overrides change what a run proves:
 
-- `COMPUTER_USE_LINUX_DOWNLOAD_BASE` replaces only the download origin, as
+- `COMPUTER_USE_LINUX_DOWNLOAD_BASE` replaces the download base URL, as
   `<base>/<asset>`; the bundled pin still decides. Use it for draft
   qualification and record it, because it proves nothing about public download.
 - `COMPUTER_USE_LINUX_BIN` executes a local build and skips the pin, download,
   and cache. Evidence observed through it qualifies neither the launcher nor
   the released runtime.
 
-`python3 scripts/fork_release_test.py` runs the builder, manifest, output, and
-launcher tests with a stub runtime and a private HTTPS mirror. Set
-`FORK_RELEASE_REAL_BUILD=1` to add two real constructions, their byte
-comparison and validation, and contained starts of both packages;
-`FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps their outputs and `evidence.json`.
+`python3 scripts/fork_release_test.py` is the builder's regression test, not a
+procedure for a supplied unit. It makes its own fixture repository and
+synthetic candidates, and runs the builder, manifest, output, and launcher
+tests with a stub runtime and a private HTTPS mirror. With
+`FORK_RELEASE_REAL_BUILD=1` it also builds the real runtime twice from its own
+synthetic candidate, compares every output byte for byte, validates both
+constructions, and starts both packages in a contained environment;
+`FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps those outputs and
+`evidence.json`.

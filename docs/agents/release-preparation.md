@@ -154,9 +154,15 @@ changed unexposed content needs renewed construction/review evidence.
    and native evidence to the actual source and runtime digest. Method tests,
    a successful API response, or prior-candidate observations retain their scope.
 
-The builder described in `release-unit.md` performs steps 1 and 2 and the
-construction-side validation in step 3. Construction and qualification consume
-the interfaces; neither operation allocates or publishes by itself.
+The builder described in `release-unit.md` covers part of these steps. One
+`construct` run builds the runtime and records its locked inputs, packages both
+installation packages, binds them in a manifest, and validates that manifest
+and every output before writing it. `validate` repeats the manifest checks and,
+with `--outputs`, the output checks for a consumer. Neither command produces
+reproducibility, refusal/cache, or contained-start evidence for a unit;
+`release-unit.md` gives the two-construction reproduction procedure and states
+which contained-start evidence is maintained. Construction and qualification
+consume the interfaces; neither operation allocates or publishes by itself.
 
 ## Stage, publish, and promote
 
