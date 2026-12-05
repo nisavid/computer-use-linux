@@ -132,13 +132,13 @@ A real construction passes `--allocation-receipt <receipt.json>` instead of
 digest. `construct` builds from the committed builder only. It refuses with exit
 status 2 before writing a manifest when the builder files differ from its
 revision, `Cargo.toml`, `Cargo.lock`, or `package.json` disagrees with the full
-version, the candidate's plugin source or marketplace breaks the
-package-content policy below, the baseline binds another candidate, divergence
-digest, or version line, a real allocation receipt does not match the
-construction, or the runtime's MCP `initialize` reports another version. Every
-refusal in that list except the last comes before the build. It validates the
-manifest and every output, then writes `release-manifest.json` and its
-`.sha256` file.
+version, the candidate's plugin source, `LICENSE`, or marketplace is not a
+regular file or breaks the package-content policy below, the baseline binds
+another candidate, divergence digest, or version line, a real allocation
+receipt does not match the construction, or the runtime's MCP `initialize`
+reports another version. Every refusal in that list except the last comes
+before the build. It validates the manifest and every output, then writes
+`release-manifest.json` and its `.sha256` file.
 
 `construct` (on the candidate, before it builds, and on its outputs) and
 `validate --outputs` enforce one closed package-content policy, so a package can
@@ -172,14 +172,19 @@ the account ZIP's root and the catalog's `plugins/computer-use-linux/`.
   `description`), `name`, `owner`, and `plugins`. `plugins` is one entry with
   exactly `category`, `description`, `name` (`computer-use-linux`), `source`
   (`./plugins/computer-use-linux`), and `version` (the full version).
-- **Skills.** A skill file that opens with a `---` front matter block has no
-  front matter keys besides `name`, `description`, `author`, `license`,
-  `platforms`, and `compatibility`. The block is read without YAML: top-level
-  keys are unindented `key:` lines up to the closing `---`, indented lines
-  continue the key above, and a block that cannot be read that way is refused.
-  No line may hold `!` followed by a backtick at its start or after whitespace,
-  and no fence of three or more backticks or tildes, indented or not, may be
-  followed by `!`, as in ```` ```! ```` or `~~~!`.
+- **Skills.** Every file under `skills/` holds only printable ASCII (bytes
+  0x20 to 0x7E) and newlines (0x0A), and no `!` anywhere. That refuses carriage
+  returns, tabs, other control characters, and all non-ASCII text, including
+  U+FEFF and the Unicode line separators, so no line break or whitespace reads
+  differently to a host. With no `!`, no shell-command directive can appear:
+  not `` !`cmd` ``, not ```` ```! ````, and no `!` that an argument could
+  complete into one. The policy covers package content; a directive supplied
+  whole in a skill's invocation arguments is host input outside it. A skill
+  file that opens with a `---` front matter block has no front matter keys
+  besides `name`, `description`, `author`, `license`, `platforms`, and
+  `compatibility`. The block is read without YAML: top-level keys are
+  unindented `key:` lines up to the closing `---`, indented lines continue the
+  key above, and a block that cannot be read that way is refused.
 
 A new component location, manifest key, or skill directive is refused until the
 builder's allowlists add it.
@@ -228,6 +233,14 @@ The builder encodes choices this interface leaves open:
   ZIP's root is the plugin root. The catalog ZIP's root holds
   `.claude-plugin/marketplace.json` and `plugins/computer-use-linux/`. Both
   packages add the repository `LICENSE`.
+- **Package sources.** Every packaged file except the rendered launcher and pin
+  comes from the candidate's raw Git blobs: the files under
+  `plugins/computer-use-linux/`, `LICENSE`, and
+  `.claude-plugin/marketplace.json`. Each must be a regular file in the
+  candidate tree (mode 100644 or 100755); a link or any other entry type is
+  refused before the build. `construct` packages exactly the bytes the
+  package-content policy checked before the build, and never reads them from
+  the tree the build used.
 - **Catalog commit.** The catalog tree is committed without a parent, by a fixed
   builder identity at the candidate's commit time. Its message names the
   candidate and runtime digest. `computer-use-linux-<full-version>-catalog.bundle`

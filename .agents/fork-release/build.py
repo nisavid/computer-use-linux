@@ -61,7 +61,7 @@ CODEX_MCP_REFERENCE = f"./{CODEX_MCP_PATH}"
 CODEX_MCP_LAUNCH = {"command": f"./{LAUNCHER_PATH}", "args": ["mcp"], "cwd": "."}
 # Closed package-content allowlists, owned by check_package_content. Anything a host could load
 # besides these (a root .mcp.json or .lsp.json, hooks/, commands/, agents/, another manifest key,
-# a skill hook or shell command) is refused, so a package starts only its bundled launcher.
+# a skill hook or shell-command directive) is refused, so a package starts only its bundled launcher.
 # Paths are relative to the plugin root: the account ZIP root and the catalog's CATALOG_PLUGIN_ROOT.
 SKILL_DIR = "skills/computer-use-linux"
 PACKAGE_FILES = frozenset({CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST, CODEX_MCP_PATH, LAUNCHER_PATH, PIN_PATH,
@@ -78,8 +78,10 @@ MARKETPLACE_METADATA_KEYS = frozenset({"description"})
 MARKETPLACE_ENTRY_KEYS = ("category", "description", "name", "source", "version")
 SKILL_FRONTMATTER_KEYS = frozenset({"name", "description", "author", "license", "platforms", "compatibility"})
 FRONTMATTER_KEY = re.compile(r"([A-Za-z0-9_-]+):(?:\s|$)")
-SKILL_COMMAND = re.compile(r"(?:^|\s)!`")
-SKILL_COMMAND_FENCE = re.compile(r"\s*(?:`{3,}|~{3,})\s*!")
+# A skill file holds only printable ASCII and newlines, and no `!`, so no host's directive syntax
+# (`!` before a command or after a fence, or completed by an argument) and no line break or
+# whitespace a host reads differently can appear; the builder emulates no host lexing.
+SKILL_REFUSED_BYTE = re.compile(rb"[^\n\x20\x22-\x7e]")
 # Archive construction inputs, declared in every package record.
 ARCHIVE_POLICY = {
     "format": "zip",
@@ -301,24 +303,25 @@ def require_known_keys(record, allowed, where):
     require(not extra, f"{where} has keys outside its allowlist: {extra}")
 
 
-def skill_frontmatter_keys(data, where):
-    """Return a skill file's front matter keys after refusing what could run a command.
+def check_skill_file(data, where):
+    """Refuse a skill file outside the skill-file policy; return its front matter keys.
 
-    Front matter is parsed conservatively, without YAML: top-level keys are unindented `key:` lines
-    up to the closing `---`, and indented lines continue the key above. Anything else is refused.
+    Every byte must be printable ASCII other than `!`, or a newline. Front matter is then parsed
+    conservatively, without YAML: top-level keys are unindented `key:` lines up to the closing
+    `---`, and indented lines continue the key above. Anything else is refused.
     """
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise Refusal(f"{where} is not UTF-8") from None
+    refused = SKILL_REFUSED_BYTE.search(data)
+    if refused is not None:
+        position = refused.start()
+        line = data.count(b"\n", 0, position) + 1
+        raise Refusal(f"{where} line {line} holds {data[position:position + 1]!r}; "
+                      "a skill file holds only printable ASCII other than `!`, and newlines")
+    text = data.decode("ascii")
     lines = text.split("\n")
-    for number, line in enumerate(lines, 1):
-        require(SKILL_COMMAND.search(line) is None and SKILL_COMMAND_FENCE.match(line) is None,
-                f"{where} line {number} would run a shell command")
     keys = []
     if lines[0].rstrip() != "---":
-        # Text that opens like front matter later, or behind a byte-order mark, is ambiguous.
-        require(not text.lstrip().startswith(("---", "\ufeff")), f"{where} has front matter that cannot be parsed")
+        # Text that opens like front matter later is ambiguous.
+        require(not text.lstrip().startswith("---"), f"{where} has front matter that cannot be parsed")
         return keys
     for number, line in enumerate(lines[1:], 2):
         if line.rstrip() == "---":
@@ -407,33 +410,41 @@ def check_package_content(files, directories, full_version, where, root=""):
 
     for path in sorted(plugin):
         if path.startswith("skills/"):
-            skill_frontmatter_keys(plugin[path], f"{where} {root}{path}")
+            check_skill_file(plugin[path], f"{where} {root}{path}")
 
 
-def candidate_package(repo, candidate):
-    """Return the catalog files a construction of `candidate` packages, read from raw Git blobs.
+def candidate_sources(repo, candidate):
+    """Return the candidate's package inputs, read from raw Git blobs: (plugin source, LICENSE, marketplace).
 
-    The builder later replaces the launcher and pin bodies; plugin_package adds LICENSE as it does then.
+    The plugin source maps paths below PLUGIN_SOURCE to bytes. Every input must be a regular file in
+    the candidate tree; links and other entry types are refused. These bytes are the ones the policy
+    checks before the build and the ones construct packages after it; the exported tree only builds.
     """
-    listing = git(repo, "ls-tree", "-r", "-z", "--full-tree", candidate, "--", PLUGIN_SOURCE)
-    oids = {}
-    for record in filter(None, listing.split(b"\0")):
-        meta, raw_path = record.split(b"\t", 1)
-        mode, _, oid = meta.decode("ascii").split()
-        try:
-            path = raw_path.decode("utf-8")
-        except UnicodeDecodeError:
-            raise Refusal(f"candidate path is not UTF-8: {raw_path!r}") from None
-        if not path.startswith(PLUGIN_SOURCE + "/"):
-            continue
-        require(mode in ("100644", "100755"), f"candidate {path} is not a regular file")
-        oids[path[len(PLUGIN_SOURCE) + 1:]] = oid
-    require(oids, f"candidate lacks {PLUGIN_SOURCE}")
-    bodies = read_blobs(repo, oids.values(), None)
-    source = {path: bodies[oid] for path, oid in oids.items()}
-    package = plugin_package(source, show_blob(repo, candidate, LICENSE_PATH),
-                             source.get(LAUNCHER_PATH), source.get(PIN_PATH))
-    return catalog_files(show_blob(repo, candidate, MARKETPLACE_PATH), package)
+    with tempfile.TemporaryDirectory(prefix="cul-fork-release-git-") as home:
+        env = isolated_git_env(home)
+        entries = [entry for entry in tree_listing(repo, candidate, env, PLUGIN_SOURCE, LICENSE_PATH, MARKETPLACE_PATH)
+                   if entry[2] in (PLUGIN_SOURCE, LICENSE_PATH, MARKETPLACE_PATH)
+                   or entry[2].startswith(PLUGIN_SOURCE + "/")]
+        for mode, _, path in entries:
+            require(mode in ("100644", "100755"), f"candidate {path} is not a regular file")
+        bodies = read_blobs(repo, [oid for _, oid, _ in entries], env)
+    files = {path: bodies[oid] for _, oid, path in entries}
+    for path in (LICENSE_PATH, MARKETPLACE_PATH):
+        require(path in files, f"candidate lacks {path}")
+    source = {path[len(PLUGIN_SOURCE) + 1:]: data for path, data in files.items()
+              if path.startswith(PLUGIN_SOURCE + "/")}
+    require(source, f"candidate lacks {PLUGIN_SOURCE}")
+    return source, files[LICENSE_PATH], files[MARKETPLACE_PATH]
+
+
+def candidate_package(sources):
+    """Return the catalog files a construction packages from `sources`, before it renders the launcher and pin.
+
+    plugin_package adds LICENSE as construct does; construct then replaces only the launcher and pin bodies.
+    """
+    source, license_bytes, marketplace = sources
+    package = plugin_package(source, license_bytes, source.get(LAUNCHER_PATH), source.get(PIN_PATH))
+    return catalog_files(marketplace, package)
 
 
 def cargo_lock_version(repo, commit):
@@ -454,9 +465,10 @@ def check_candidate(repo, candidate, full_version):
         require(found == full_version, f"{path} version {found!r} != full version {full_version!r}")
     found = cargo_lock_version(repo, candidate)
     require(found == full_version, f"Cargo.lock version {found!r} != full version {full_version!r}")
-    check_package_content(candidate_package(repo, candidate), (), full_version, "candidate",
-                          f"{CATALOG_PLUGIN_ROOT}/")
+    sources = candidate_sources(repo, candidate)
+    check_package_content(candidate_package(sources), (), full_version, "candidate", f"{CATALOG_PLUGIN_ROOT}/")
     return {
+        "sources": sources,
         "tree": git_text(repo, "rev-parse", f"{candidate}^{{tree}}"),
         "commit_time": int(git_text(repo, "show", "-s", "--format=%ct", candidate)),
         "cargo_lock_sha256": sha256_bytes(show_blob(repo, candidate, "Cargo.lock")),
@@ -584,14 +596,9 @@ def read_blobs(repo, oids, env):
     return bodies
 
 
-def export_candidate(repo, candidate, destination, scratch):
-    """Materialize exactly the candidate tree from raw blobs.
-
-    No checkout runs, so no attributes (in-tree, `$GIT_DIR/info/attributes`, or
-    `core.attributesFile`), filters, line-ending conversion, or local files apply.
-    """
-    env = isolated_git_env(scratch)
-    listing = git(repo, "ls-tree", "-r", "-z", "--full-tree", candidate, env=env)
+def tree_listing(repo, commit, env, *paths):
+    """Return (mode, oid, path) for each non-tree entry of `commit` under `paths` (all when none), via raw Git."""
+    listing = git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths, env=env)
     entries = []
     for record in filter(None, listing.split(b"\0")):
         meta, raw_path = record.split(b"\t", 1)
@@ -600,10 +607,22 @@ def export_candidate(repo, candidate, destination, scratch):
             path = raw_path.decode("utf-8")
         except UnicodeDecodeError:
             raise Refusal(f"candidate path is not UTF-8: {raw_path!r}") from None
+        entries.append((mode, oid, path))
+    return entries
+
+
+def export_candidate(repo, candidate, destination, scratch):
+    """Materialize exactly the candidate tree from raw blobs, for the build only.
+
+    No checkout runs, so no attributes (in-tree, `$GIT_DIR/info/attributes`, or
+    `core.attributesFile`), filters, line-ending conversion, or local files apply.
+    """
+    env = isolated_git_env(scratch)
+    entries = tree_listing(repo, candidate, env)
+    for mode, _, path in entries:
         require(mode != "160000", f"candidate tree holds a submodule (gitlink): {path}")
         require(mode in EXPORT_MODES, f"candidate tree entry {path} has unsupported mode {mode}")
         require(safe_path(path), f"candidate tree has an unsafe path: {path!r}")
-        entries.append((mode, oid, path))
     paths = {path for _, _, path in entries}
     for _, _, path in entries:
         parts = path.split("/")
@@ -802,23 +821,6 @@ def mcp_server_version(command, env, timeout=30):
 # Packages
 
 
-def read_package_source(source):
-    """Collect plugin files from the materialized candidate; reject links."""
-    root = source / PLUGIN_SOURCE
-    require(root.is_dir() and not root.is_symlink(), f"{PLUGIN_SOURCE} is missing")
-    files = {}
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        for name in sorted(dirnames + filenames):
-            path = Path(dirpath) / name
-            mode = path.lstat().st_mode
-            relative = path.relative_to(root).as_posix()
-            require(not stat.S_ISLNK(mode), f"package source contains a link: {relative}")
-            require(stat.S_ISDIR(mode) or stat.S_ISREG(mode), f"unsupported entry type: {relative}")
-            if stat.S_ISREG(mode):
-                files[relative] = path.read_bytes()
-    return files
-
-
 def launcher_values(full_version):
     return {"@FULL_VERSION@": full_version, "@RUNTIME_URL@": runtime_url(full_version)}
 
@@ -1014,10 +1016,11 @@ def construct(args):
 
         launcher = render_launcher(builder["launcher_template"], full_version)
         pin = pin_record(full_version, runtime_sha256)
-        package = plugin_package(read_package_source(source), (source / LICENSE_PATH).read_bytes(), launcher, pin)
+        # Package the raw-blob bytes check_candidate checked, not the build tree that build-time code could alter.
+        package_source, license_bytes, marketplace = source_record["sources"]
+        package = plugin_package(package_source, license_bytes, launcher, pin)
         account_inventory = tree_entries(package, {LAUNCHER_PATH})
         write_zip(output / names["account_zip"], account_inventory, package)
-        marketplace = (source / MARKETPLACE_PATH).read_bytes()
         catalog = catalog_files(marketplace, package)
         catalog_launcher = f"{CATALOG_PLUGIN_ROOT}/{LAUNCHER_PATH}"
         catalog_inventory = tree_entries(catalog, {catalog_launcher})

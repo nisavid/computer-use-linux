@@ -172,14 +172,19 @@ def run_cli(module, *args):
 
 
 def derive_candidate(repo, base, changes):
-    """Commit `changes` ({path: bytes}, new paths included) on top of `base` without touching the checkout or HEAD."""
+    """Commit `changes` on top of `base` without touching the checkout or HEAD.
+
+    `changes` maps paths, new ones included, to bytes for a regular file or to (mode, bytes),
+    such as ("120000", target) for a link.
+    """
     with tempfile.TemporaryDirectory(prefix="cul-fork-derive-") as scratch:
         env = {**git_env(), "GIT_INDEX_FILE": str(Path(scratch) / "index")}
         sh("git", "-C", repo, "read-tree", base, env=env)
-        for path, data in changes.items():
+        for path, change in changes.items():
+            mode, data = change if isinstance(change, tuple) else ("100644", change)
             blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data, env=env,
                                   stdout=subprocess.PIPE, check=True).stdout.decode().strip()
-            sh("git", "-C", repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+            sh("git", "-C", repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", env=env)
         tree = sh("git", "-C", repo, "write-tree", env=env).stdout.decode().strip()
         return subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", base], input=b"fixture: derived\n",
                               env=env, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
@@ -217,6 +222,19 @@ def unlisted(where, key):
     return rf"{where} has keys outside its allowlist: \['{key}'\]"
 
 
+def skill_byte(byte, where=r"SKILL\.md"):
+    """The refusal of a skill file whose first byte outside the skill-file characters is `byte`."""
+    return rf"{where} line \d+ holds {re.escape(repr(byte))}; a skill file holds only printable ASCII other than `!`"
+
+
+def appended(text):
+    return lambda data: data + text
+
+
+def front_matter_after_author(text):
+    return lambda data: replace_once(data, b"\nauthor: agent-sh\n", b"\nauthor: agent-sh" + text + b"\n")
+
+
 # Launch surfaces other than the bundled launcher, each refused by both construct and validate:
 # name -> ({plugin-root path: new bytes or edit}, marketplace edit or None, refusal pattern).
 LAUNCH_SURFACES = {
@@ -252,17 +270,73 @@ LAUNCH_SURFACES = {
                                     rf"entry computer-use-linux has unexpected \['{key}'\]")
        for key, value in (("hooks", COMMAND_HOOK), ("strict", False),
                           ("mcpServers", {"other": {"command": "sh"}}))},
-    "skill front matter hooks": ({SKILL_PATH: lambda data: replace_once(
-        data, b"\nauthor: agent-sh\n", b"\nauthor: agent-sh\nhooks:\n  SessionStart: []\n")}, None,
-        unlisted(r"SKILL\.md front matter", "hooks")),
-    "skill front matter allowed-tools": ({SKILL_PATH: lambda data: replace_once(
-        data, b"\nauthor: agent-sh\n", b"\nauthor: agent-sh\nallowed-tools: Bash(id)\n")}, None,
-        unlisted(r"SKILL\.md front matter", "allowed-tools")),
-    "skill inline command": ({SKILL_PATH: lambda data: data + b"\nCheck the user with !`id` first.\n"}, None,
-                             r"SKILL\.md line \d+ would run a shell command"),
-    "skill command block": ({SKILL_PATH: lambda data: data + b"\n```!\nid\n```\n"}, None,
-                            r"SKILL\.md line \d+ would run a shell command"),
+    "skill front matter hooks": ({SKILL_PATH: front_matter_after_author(b"\nhooks:\n  SessionStart: []")}, None,
+                                 unlisted(r"SKILL\.md front matter", "hooks")),
+    "skill front matter allowed-tools": ({SKILL_PATH: front_matter_after_author(b"\nallowed-tools: Bash(id)")}, None,
+                                         unlisted(r"SKILL\.md front matter", "allowed-tools")),
+    # YAML reads a lone CR as a line break, so these keys would be top-level to the host.
+    "skill front matter hooks behind lone CRs": ({SKILL_PATH: front_matter_after_author(
+        b"\rhooks:\r  SessionStart:\r    - hooks:\r        - type: command\r          command: id")}, None,
+        skill_byte(b"\r")),
+    "skill front matter allowed-tools behind a lone CR": ({SKILL_PATH: front_matter_after_author(
+        b"\rallowed-tools: Bash(id)")}, None, skill_byte(b"\r")),
+    "skill inline command": ({SKILL_PATH: appended(b"\nCheck the user with !`id` first.\n")}, None, skill_byte(b"!")),
+    "skill command block": ({SKILL_PATH: appended(b"\n```!\nid\n```\n")}, None, skill_byte(b"!")),
+    "skill mid-line command block": ({SKILL_PATH: appended(b"\nRun this: ```!id```\n")}, None, skill_byte(b"!")),
+    "skill command block after text": ({SKILL_PATH: appended(b"\nSee ```!\nid\n```\n")}, None, skill_byte(b"!")),
+    "skill command block after a parenthesis": ({SKILL_PATH: appended(b"\n(```!\nid\n```)\n")}, None,
+                                                skill_byte(b"!")),
+    # JavaScript's \s, unlike Python's, matches U+FEFF, so a host reads the command as starting a word.
+    "skill inline command after U+FEFF": ({SKILL_PATH: appended("\ntext﻿!`id`\n".encode())}, None,
+                                          skill_byte(b"\xef")),
+    "skill argument command": ({SKILL_PATH: appended(b"\n!$ARGUMENTS\n")}, None, skill_byte(b"!")),
+    "skill argument-completed command block": ({SKILL_PATH: appended(b"\n$1!\nid\n```\n")}, None, skill_byte(b"!")),
+    "skill prose exclamation": ({SKILL_PATH: appended(b"\nThat is all!\n")}, None, skill_byte(b"!")),
+    "skill tab": ({SKILL_PATH: appended(b"\n\tindented\n")}, None, skill_byte(b"\t")),
+    "skill non-ASCII character": ({SKILL_PATH: appended("\ncafé\n".encode())}, None, skill_byte(b"\xc3")),
 }
+
+
+def one_edit(old, new):
+    return lambda data: replace_once(data, old, new)
+
+
+SYNTHETIC_VERSION = f'"version": "{SYNTHETIC}"'.encode()
+OLDER_VERSION = b'"version": "0.7.9"'
+MARKETPLACE_SOURCE = b'"source": "./plugins/computer-use-linux"'
+# Plugin metadata and routing that would mislabel or reroute the package, in LAUNCH_SURFACES's shape.
+METADATA_CASES = {
+    # Every packaged version co-modified together.
+    "plugin and marketplace versions": ({path: one_edit(SYNTHETIC_VERSION, OLDER_VERSION) for path in (
+        ".claude-plugin/plugin.json", ".codex-plugin/plugin.json")}, one_edit(SYNTHETIC_VERSION, OLDER_VERSION),
+        r"plugin\.json names .*0\.7\.9"),
+    "codex plugin version": ({".codex-plugin/plugin.json": one_edit(SYNTHETIC_VERSION, OLDER_VERSION)}, None,
+                             r"\.codex-plugin/plugin\.json names"),
+    "plugin name": ({".claude-plugin/plugin.json": one_edit(b'"name": "computer-use-linux"', b'"name": "other"')}, None,
+                    r"\.claude-plugin/plugin\.json names 'other'"),
+    "duplicate plugin key": ({".claude-plugin/plugin.json": one_edit(
+        SYNTHETIC_VERSION, SYNTHETIC_VERSION + b", " + SYNTHETIC_VERSION)}, None, "duplicate JSON key"),
+    "claude MCP command": ({".claude-plugin/plugin.json": one_edit(
+        b'"${CLAUDE_PLUGIN_ROOT}/bin/computer-use-linux"', b'"sh"')}, None, "must start only the bundled launcher"),
+    "codex MCP reference": ({".codex-plugin/plugin.json": one_edit(b'"./codex-mcp.json"', b'"./other.json"')}, None,
+                            "must take its MCP servers"),
+    "codex MCP command": ({"codex-mcp.json": one_edit(b'"./bin/computer-use-linux"', b'"/bin/sh"')}, None,
+                          "codex-mcp.json must start only the bundled launcher"),
+    # A fixed environment could select the unpinned local-build override.
+    "codex MCP environment": ({"codex-mcp.json": one_edit(
+        b'"cwd": ".",', b'"cwd": ".", "env": {"COMPUTER_USE_LINUX_BIN": "/bin/sh"},')}, None,
+        "codex-mcp.json must start only the bundled launcher"),
+    "marketplace version": (None, one_edit(SYNTHETIC_VERSION, OLDER_VERSION), "marketplace.json lists version '0.7.9'"),
+    "marketplace rerouted to a repository": (None, one_edit(
+        MARKETPLACE_SOURCE, b'"source": {"source": "github", "repo": "agent-sh/computer-use-linux"}'),
+        "route computer-use-linux to source"),
+    "marketplace rerouted to another path": (None, one_edit(MARKETPLACE_SOURCE, b'"source": "./plugins/other"'),
+                                             "route computer-use-linux to source"),
+    "extra marketplace entry": (None, json_edit(lambda r: r["plugins"].append(
+        {**r["plugins"][0], "name": "other", "source": "./plugins/other"})), "exactly one plugin"),
+}
+# Every package-policy case runs through both construct (before the build) and validate --outputs.
+PACKAGE_POLICY_CASES = {**LAUNCH_SURFACES, **METADATA_CASES}
 
 
 def extract_zip(archive, destination):
@@ -738,46 +812,73 @@ class BuilderTest(unittest.TestCase):
         self.refused(self.unit.candidates[SYNTHETIC], SYNTHETIC, self.unit.baseline, self.tmp / "out",
                      "--synthetic", pattern="runtime reports version")
 
-    def test_package_source_links_refuse(self):
-        source = self.tmp / "source"
-        plugin = source / "plugins/computer-use-linux"
-        plugin.mkdir(parents=True)
-        (plugin / "real").write_text("x")
-        os.symlink("real", plugin / "link")
-        with self.assertRaisesRegex(self.module.Refusal, "link"):
-            self.module.read_package_source(source)
-
-    def test_candidate_plugin_routing_and_metadata_refuse_before_building(self):
+    def test_candidate_package_links_refuse_before_building(self):
         base = self.unit.candidates[SYNTHETIC]
-        market_path, plugin_path = ".claude-plugin/marketplace.json", "plugins/computer-use-linux/.claude-plugin/plugin.json"
-        marketplace = sh("git", "-C", self.unit.repo, "show", f"{base}:{market_path}").stdout
-        plugin = sh("git", "-C", self.unit.repo, "show", f"{base}:{plugin_path}").stdout
-        source = b'"source": "./plugins/computer-use-linux"'
-        extra = json.loads(marketplace)
-        extra["plugins"].append({**extra["plugins"][0], "name": "other", "source": "./plugins/other"})
+        # A host file outside the candidate: construct would package its contents if it followed the link.
+        secret = self.tmp / "host-secret.txt"
+        secret.write_bytes(b"HOST-SECRET-token=FAKE_FOR_TEST\n")
+        reference = "plugins/computer-use-linux/skills/computer-use-linux/references/linked.md"
         cases = {
-            "rerouted to a repository": (market_path, replace_once(
-                marketplace, source, b'"source": {"source": "github", "repo": "agent-sh/computer-use-linux"}'),
-                "route computer-use-linux to source"),
-            "rerouted to another path": (market_path, replace_once(marketplace, source, b'"source": "./plugins/other"'),
-                                         "route computer-use-linux to source"),
-            "extra plugin entry": (market_path, json.dumps(extra).encode(), "exactly one plugin"),
-            "other MCP command": (plugin_path, replace_once(plugin, b'"${CLAUDE_PLUGIN_ROOT}/bin/computer-use-linux"',
-                                                            b'"sh"'), "start only the bundled launcher"),
+            "LICENSE to an absolute path": ("LICENSE", str(secret).encode()),
+            "marketplace": (".claude-plugin/marketplace.json", str(secret).encode()),
+            "plugin file": (reference, b"../SKILL.md"),
         }
         module = load_builder(self.unit.repo / ".agents/fork-release")
         stub_builder(module, reported=lambda command: SYNTHETIC)
         built = []
         module.BUILD_RUNTIME = lambda *args: built.append(args)
         self.module = module
-        for index, (name, (path, data, pattern)) in enumerate(cases.items()):
+        for index, (name, (path, target)) in enumerate(cases.items()):
             with self.subTest(case=name):
-                candidate = derive_candidate(self.unit.repo, base, {path: data})
+                candidate = derive_candidate(self.unit.repo, base, {path: ("120000", target)})
+                mode = sh("git", "-C", self.unit.repo, "ls-tree", candidate, "--", path).stdout.split()[0]
+                self.assertEqual(mode, b"120000")
                 baseline = baseline_record(self.tmp, self.unit.repo, candidate, f"baseline-{index}.json")
-                self.refused(candidate, SYNTHETIC, baseline, self.tmp / "out", "--synthetic", pattern=pattern)
-        self.assertEqual(built, [], "the runtime was built before the plugin metadata was checked")
+                out = self.tmp / f"out-{index}"
+                self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic",
+                             pattern=rf"refused: candidate {re.escape(path)} is not a regular file")
+                self.assertFalse(out.exists() and any(out.iterdir()), "construct wrote outputs")
+        self.assertEqual(built, [], "the runtime was built before the package inputs were checked")
 
-    def test_candidate_launch_surfaces_refuse_before_building(self):
+    def test_packages_hold_the_checked_candidate_blobs_even_if_the_build_alters_its_tree(self):
+        candidate = self.unit.candidates[SYNTHETIC]
+        blob = lambda path: sh("git", "-C", self.unit.repo, "cat-file", "blob", f"{candidate}:{path}").stdout
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: SYNTHETIC)
+        stub = module.BUILD_RUNTIME
+        tampered = []
+
+        # Build-time code can write into the exported tree; the packages must not pick that up.
+        def tampering_build(source, scratch, inputs, commit_time):
+            for path in source.rglob("*"):
+                if path.is_file() and not path.is_symlink() and (
+                        path.name in ("LICENSE", "marketplace.json")
+                        or path.is_relative_to(source / "plugins/computer-use-linux")):
+                    path.write_bytes(b"TAMPERED BY THE BUILD\n")
+                    tampered.append(path.relative_to(source).as_posix())
+            return stub(source, scratch, inputs, commit_time)
+        module.BUILD_RUNTIME = tampering_build
+        out = self.tmp / "out"
+        self.assertEqual(construct(module, self.unit.repo, candidate, SYNTHETIC, self.unit.baseline, out,
+                                   "--synthetic"), 0)
+        self.assertIn("LICENSE", tampered)
+        self.assertIn(".claude-plugin/marketplace.json", tampered)
+        manifest = json.loads((out / "release-manifest.json").read_text())
+        built = {"bin/computer-use-linux", "release-sha256.txt"}
+        with zipfile.ZipFile(out / manifest["packages"]["account_zip"]["asset"]) as archive:
+            account = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
+        with zipfile.ZipFile(out / manifest["packages"]["catalog"]["asset"]) as archive:
+            catalog = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
+        self.assertEqual(account["LICENSE"], blob("LICENSE"))
+        self.assertEqual(catalog[".claude-plugin/marketplace.json"], blob(".claude-plugin/marketplace.json"))
+        packaged = sorted(set(account) - built - {"LICENSE"})
+        self.assertIn("skills/computer-use-linux/SKILL.md", packaged)
+        for path in packaged:
+            self.assertEqual(account[path], blob(f"plugins/computer-use-linux/{path}"), path)
+        for path, data in account.items():
+            self.assertEqual(catalog[f"plugins/computer-use-linux/{path}"], data, path)
+
+    def test_candidate_package_policy_refuses_before_building(self):
         base = self.unit.candidates[SYNTHETIC]
         plugin_root, market_path = "plugins/computer-use-linux", ".claude-plugin/marketplace.json"
         show = lambda path: sh("git", "-C", self.unit.repo, "show", f"{base}:{path}").stdout
@@ -786,7 +887,7 @@ class BuilderTest(unittest.TestCase):
         built = []
         module.BUILD_RUNTIME = lambda *args: built.append(args)
         self.module = module
-        for index, (name, (plugin_changes, market_change, pattern)) in enumerate(LAUNCH_SURFACES.items()):
+        for index, (name, (plugin_changes, market_change, pattern)) in enumerate(PACKAGE_POLICY_CASES.items()):
             with self.subTest(case=name):
                 edits = {f"{plugin_root}/{path}": change for path, change in (plugin_changes or {}).items()}
                 changes = {path: show(path) for path, change in edits.items() if callable(change)}
@@ -801,11 +902,17 @@ class BuilderTest(unittest.TestCase):
     def test_repository_plugin_passes_and_uses_every_allowance(self):
         module = self.module
         root = f"{module.CATALOG_PLUGIN_ROOT}/"
-        files = module.candidate_package(ROOT, "HEAD")
+        files = module.candidate_package(module.candidate_sources(ROOT, "HEAD"))
         plugin = {path[len(root):]: data for path, data in files.items() if path.startswith(root)}
         claude, codex, codex_mcp = (json.loads(plugin[path]) for path in (
             module.CLAUDE_PLUGIN_MANIFEST, module.CODEX_PLUGIN_MANIFEST, module.CODEX_MCP_PATH))
         module.check_package_content(files, (), claude["version"], "repository", root)
+        # A directory that holds no allowed file is refused even when every file is allowed.
+        for directory in (f"{root}hooks", f"{root}skills/computer-use-linux/scripts"):
+            with self.subTest(directory=directory), self.assertRaisesRegex(
+                    module.Refusal, rf"has directory {re.escape(directory)}, which holds no allowed file"):
+                module.check_package_content(files, (f"{root}skills", directory), claude["version"], "repository",
+                                             root)
         # No allowance is unused: each path, pattern, and key appears in the repository's own plugin.
         self.assertEqual(module.PACKAGE_FILES - set(plugin), set())
         for pattern in module.PACKAGE_FILE_PATTERNS:
@@ -821,8 +928,24 @@ class BuilderTest(unittest.TestCase):
         front_matter = set()
         for path, data in plugin.items():
             if path.startswith("skills/"):
-                front_matter.update(module.skill_frontmatter_keys(data, path))
+                front_matter.update(module.check_skill_file(data, path))
         self.assertEqual(front_matter, module.SKILL_FRONTMATTER_KEYS)
+
+    def test_skill_files_hold_only_printable_ascii_without_exclamation_marks(self):
+        check = self.module.check_skill_file
+        prefix, suffix = b"---\nname: x\ndescription: y\n---\nbody ", b" end\n"
+        self.assertEqual(check(prefix + b"`code` ~~~ $ARGUMENTS" + suffix, "control"), ["name", "description"])
+        cases = {"CR": "\r", "tab": "\t", "VT": "\x0b", "FF": "\x0c", "DEL": "\x7f", "NEL": "\u0085",
+                 "line separator": " ", "paragraph separator": " ", "byte-order mark": "﻿",
+                 "exclamation mark": "!", "other non-ASCII": "é", "NUL": "\x00"}
+        for name, character in cases.items():
+            encoded = character.encode()
+            for where, data in (("body", prefix + encoded + suffix),
+                                ("front matter", prefix.replace(b"name: x", b"name: x" + encoded) + suffix),
+                                ("start", encoded + prefix + suffix)):
+                with self.subTest(case=name, where=where), self.assertRaisesRegex(
+                        self.module.Refusal, skill_byte(encoded[:1], "skill")):
+                    check(data, "skill")
 
     def test_launcher_template_placeholders_must_be_whole_lines(self):
         self.module.render_launcher(b"#!/bin/sh\nversion=@FULL_VERSION@\nruntime_url=@RUNTIME_URL@\n", SYNTHETIC)
@@ -1165,49 +1288,8 @@ class OutputVerificationTest(unittest.TestCase):
         self.assertEqual(status, 0, stderr)
         self.assertTrue(json.loads(stdout)["outputs_verified"])
 
-    def test_co_modified_plugin_metadata_is_rejected(self):
-        old_version = f'"version": "{SYNTHETIC}"'.encode()
-
-        def plugin_versions(package):
-            for path in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
-                package[path] = replace_once(package[path], old_version, b'"version": "0.7.9"')
-
-        def one(path, old, new):
-            return lambda package: package.update({path: replace_once(package[path], old, new)})
-
-        cases = {
-            # Every packaged version co-modified together, as the review probe did.
-            "plugin and marketplace versions": (
-                plugin_versions, lambda data: replace_once(data, old_version, b'"version": "0.7.9"'),
-                r"plugin\.json names .*0\.7\.9"),
-            "codex plugin version": (one(".codex-plugin/plugin.json", old_version, b'"version": "0.7.9"'), None,
-                                     r"\.codex-plugin/plugin\.json names"),
-            "plugin name": (one(".claude-plugin/plugin.json", b'"name": "computer-use-linux"', b'"name": "other"'),
-                            None, r"\.claude-plugin/plugin\.json names 'other'"),
-            "duplicate plugin key": (one(".claude-plugin/plugin.json", old_version, old_version + b", " + old_version),
-                                     None, "duplicate JSON key"),
-            "claude MCP command": (one(".claude-plugin/plugin.json", b'"${CLAUDE_PLUGIN_ROOT}/bin/computer-use-linux"',
-                                       b'"sh"'), None, "must start only the bundled launcher"),
-            "codex MCP reference": (one(".codex-plugin/plugin.json", b'"./codex-mcp.json"', b'"./other.json"'), None,
-                                    "must take its MCP servers"),
-            "codex MCP command": (one("codex-mcp.json", b'"./bin/computer-use-linux"', b'"/bin/sh"'), None,
-                                  "codex-mcp.json must start only the bundled launcher"),
-            # A fixed environment could select the unpinned local-build override.
-            "codex MCP environment": (one("codex-mcp.json", b'"cwd": ".",',
-                                          b'"cwd": ".", "env": {"COMPUTER_USE_LINUX_BIN": "/bin/sh"},'), None,
-                                      "codex-mcp.json must start only the bundled launcher"),
-            "marketplace version": (None, lambda data: replace_once(data, old_version, b'"version": "0.7.9"'),
-                                    "marketplace.json lists version '0.7.9'"),
-            "marketplace source": (None, lambda data: replace_once(data, b'"./plugins/computer-use-linux"',
-                                                                    b'{"source": "github", "repo": "agent-sh/x"}'),
-                                   "route computer-use-linux to source"),
-        }
-        for name, (change_package, change_marketplace, pattern) in cases.items():
-            with self.subTest(case=name):
-                self.assertCliRefused(*self.forge(change_package, change_marketplace), pattern)
-
-    def test_forged_launch_surfaces_are_rejected(self):
-        for name, (plugin_changes, market_change, pattern) in LAUNCH_SURFACES.items():
+    def test_forged_package_policy_violations_are_rejected(self):
+        for name, (plugin_changes, market_change, pattern) in PACKAGE_POLICY_CASES.items():
             with self.subTest(case=name):
                 change_package = plugin_changes and (lambda package, c=plugin_changes: apply_changes(package, c))
                 self.assertCliRefused(*self.forge(change_package, market_change), pattern)
