@@ -58,8 +58,23 @@ def standard_input_identity():
     return identity
 
 
+def inherited_descriptors():
+    # The launcher closes every descriptor above standard error. One that still
+    # arrived could be reopened by the executable through /proc, so refuse.
+    found = []
+    for name in sorted(os.listdir("/proc/self/fd"), key=int):
+        try:
+            found.append({"fd": int(name), "target": os.readlink("/proc/self/fd/" + name)})
+        except OSError:
+            continue  # the descriptor that listed the directory, now closed
+    found = [item for item in found if item["fd"] > 2]
+    require(not found, "inherited descriptors: " + json.dumps(found))
+    return found
+
+
 def isolation():
     standard_input = standard_input_identity()
+    descriptors = inherited_descriptors()
     invocation = json.loads(Path("/invocation.json").read_text())
     namespaces = {}
     for name, host in invocation["host_namespaces"].items():
@@ -73,7 +88,7 @@ def isolation():
             == invocation["executable_sha256"], "executable digest changed")
     require(hashlib.sha256(Path("/runner.py").read_bytes()).hexdigest()
             == invocation["runner_sha256"], "runner digest changed")
-    return namespaces, standard_input
+    return namespaces, standard_input, descriptors
 
 
 def bus_socket(address):
@@ -255,7 +270,7 @@ def session():
 
         try:
             preflight = json.loads((OUT / "preflight.json").read_text())
-            namespaces, standard_input = isolation()
+            namespaces, standard_input, _ = isolation()
             require(preflight.get("namespaces") == namespaces,
                     "isolation changed before private session")
             require(preflight.get("standard_input") == standard_input,
@@ -351,10 +366,11 @@ def main():
     if len(sys.argv) == 4 and sys.argv[1] == "target":
         return target()
     require(len(sys.argv) == 1, "unexpected runner arguments")
-    namespaces, standard_input = isolation()
+    namespaces, standard_input, descriptors = isolation()
     record("preflight.json", {
         "namespaces": namespaces,
         "standard_input": standard_input,
+        "inherited_descriptors": descriptors,
     })
     for name in ("runtime", "config", "cache", "data", "state"):
         Path("/tmp", name).mkdir(mode=0o700)

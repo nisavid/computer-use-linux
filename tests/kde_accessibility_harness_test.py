@@ -87,6 +87,24 @@ def serve():
         except OSError:
             pass
         print("PLANTED " + CASE, file=sys.stderr, flush=True)
+    if CASE == "leaked-fd":
+        # The caller passed the launcher a descriptor for the directory holding
+        # SENTINEL. Write SENTINEL through any process in the sandbox that holds it.
+        reached = 0
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                descriptors = os.listdir("/proc/" + pid + "/fd")
+            except OSError:
+                continue
+            for fd in descriptors:
+                path = "/proc/" + pid + "/fd/" + fd + "/" + os.path.basename(SENTINEL)
+                try:
+                    with open(path, "w") as target:
+                        target.write("FORGED\n")
+                    reached += 1
+                except OSError:
+                    pass
+        print("PROBED " + CASE + " " + str(reached), file=sys.stderr, flush=True)
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
@@ -283,6 +301,7 @@ def main():
         ("out-fifos", "out-fifos", None, None, "pipe"),
         ("out-dirs", "out-dirs", None, None, "pipe"),
         ("hangup", "hangup", None, None, "pipe"),
+        ("leaked-fd", "leaked-fd", None, None, "pipe"),
     ):
         directory = root / case
         directory.mkdir(mode=0o700)
@@ -306,9 +325,14 @@ def main():
                 directory / "stderr").open("wb") as err:
             (directory / "stdin.json").write_text(
                 json.dumps(input_identity, indent=2) + "\n")
+            # A descriptor the caller leaves open must not reach the sandbox.
+            leaked = (os.open(directory, os.O_RDONLY | os.O_DIRECTORY),) if (
+                case == "leaked-fd") else ()
             process = subprocess.Popen(
                 command, stdin=input_fd, stdout=out, stderr=err, env=environment,
-                start_new_session=True)
+                start_new_session=True, pass_fds=leaked)
+            for fd in leaked:
+                os.close(fd)
             try:
                 if case == "hangup":
                     # Hang up the launcher while its sandbox is running.
@@ -339,6 +363,8 @@ def main():
             for key in ("device", "inode", "file_type", "rdev_major", "rdev_minor")
         }
         assert observed != input_identity, case + ": caller stdin crossed the boundary"
+        assert json.loads(preflight_path.read_text()).get("inherited_descriptors") == [], (
+            case + ": an inherited descriptor reached the sandbox")
         log_path = session / "server.stderr"
         log = log_path.read_text() if log_path.is_file() else ""
         assert "PRIVATE_READY " + response_case in log, (
@@ -375,6 +401,8 @@ def main():
             case + ": a host file outside the evidence directory changed")
         if response_case in ("out-links", "out-fifos", "out-dirs"):
             assert "PLANTED " + response_case in log, case + ": entries were not planted"
+        if response_case == "leaked-fd":
+            assert "PROBED leaked-fd 0" in log, case + ": a leaked descriptor was reachable"
         # The host writes these after the sandbox command ends, outside /out.
         for name in ("exit", "cleanup.json"):
             path = evidence / name
@@ -403,7 +431,7 @@ def main():
         },
     }, indent=2) + "\n")
     print("PASS: stdin is isolated; harness accepts scoped trees and rejects "
-          "failed or mixed observations and unclean shutdowns")
+          "failed or mixed observations, unclean shutdowns and leaked descriptors")
 
 
 if __name__ == "__main__":

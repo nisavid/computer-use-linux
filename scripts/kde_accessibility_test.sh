@@ -22,17 +22,21 @@ finish() {
   trap - EXIT
   # A run whose sandbox command was not reaped is never recorded as a pass.
   [[ $reaped == true ]] || status=$((status ? status : 1))
-  printf '%s\n' "$status" >"$out/exit"
   printf '{"sandbox_command_reaped":%s,"exit":%d}\n' "$reaped" "$status" >"$out/cleanup.json"
+  printf '%s\n' "$status" >"$out/exit"
   exit "$status"
 }
 trap finish EXIT
-# Bash runs these handlers only after the foreground command returns, so every
-# catchable terminating signal except a fault is acted on once the sandbox
-# command has ended. SIGKILL, SIGSTOP and SEGV, BUS, FPE and ILL are not.
+# Bash runs these handlers only after the foreground command returns, so each
+# trapped signal is acted on once the sandbox command has ended. The list is
+# every terminating signal bash can trap except the faults; the documentation
+# says what the others do.
 for name in HUP INT QUIT TRAP ABRT USR1 USR2 PIPE ALRM TERM STKFLT XCPU XFSZ \
             VTALRM PROF IO PWR SYS; do
-  number=$(kill -l "$name" 2>/dev/null) || continue
+  if ! number=$(kill -l "$name" 2>/dev/null); then
+    [[ $name == STKFLT ]] || exit 2  # only STKFLT is absent on some architectures
+    continue
+  fi
   trap "signal=$((128 + number))" "$name"
 done
 for ((number = $(kill -l RTMIN); number <= $(kill -l RTMAX); number++)); do
@@ -78,6 +82,18 @@ for libpath in /lib /lib64; do
   elif [[ -e "$libpath" ]]; then
     echo "unsupported library path: $libpath" >&2
     exit 2
+  fi
+done
+# Close every descriptor the caller left open: the executable could reopen one
+# through /proc. Descriptors bash keeps for itself are close-on-exec.
+for path in "/proc/$$/fd/"*; do
+  fd=${path##*/}
+  flags=
+  while read -r key value; do
+    if [[ $key == flags: ]]; then flags=$value; fi
+  done 2>/dev/null <"/proc/$$/fdinfo/$fd" || continue
+  if ((fd > 2)) && [[ -n $flags ]] && ! ((8#$flags & 8#2000000)); then
+    exec {fd}>&-
   fi
 done
 [[ -z $signal ]] || exit "$signal"
