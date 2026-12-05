@@ -15,7 +15,8 @@ only: `ATSPI_DBUS_IMPLEMENTATION=dbus-daemon` selects the AT-SPI bus daemon,
 `org.a11y.Status.IsEnabled` is set to true on the private session bus and read
 back. On the host where the method was first observed, the AT-SPI launcher
 otherwise chose `dbus-broker`, which exited because it could not open the
-journal inside the namespace. `preflight.json` records all three values. They
+journal inside the namespace. `session/preflight.json` records all three
+values. They
 describe this fixture, not every KDE installation; another host may need
 different values.
 
@@ -41,14 +42,18 @@ structured state.
 The harness writes these files in the output directory, which the executable
 cannot reach:
 
-- `exit`: the harness exit status, written after the sandbox command ends.
+- `exit`: the harness exit status, written after the sandbox command ends,
+  or when the harness stops before starting it.
 - `cleanup.json`: the same status and whether the sandbox command was reaped.
   A run whose sandbox command was not reaped is never recorded as a pass.
 - `invocation.json`: arguments, input digests, and host namespace identities.
 - `executable`, `runner.py` (from `scripts/kde_accessibility.py`), `invoke.sh`
   (from `scripts/kde_accessibility_test.sh`), `passwd`, and `group`: the input
   snapshots.
-- `run.log`: the sandbox's standard output and error.
+
+`run.log` also sits in the output directory, but it holds the sandbox's
+standard output and error, which the executable can write; read it like the
+`session` files.
 
 The runner writes the rest in its `session` subdirectory, the only place the
 executable can write:
@@ -75,8 +80,11 @@ in memory. Read `session` without following links or opening special files in
 it. If the executable, the runner, `bwrap`, `timeout`, or `python3` is missing,
 the harness exits 1 before it creates the output directory. The sandbox is
 stopped after 60 seconds; a passing run takes a few seconds. A terminating
-signal sent to the harness takes effect once the sandbox command ends, so
-cancelling can take up to about a minute.
+signal that the harness can catch takes effect once the sandbox command ends,
+so cancelling can take up to about a minute. SIGKILL, SIGSTOP, and fault
+signals (SEGV, BUS, FPE, ILL) are not deferred: the harness then leaves no
+records, or records a non-zero status as not reaped, while the sandbox may run
+for up to about a minute more.
 
 Run the controlled response checks from the same checkout using another new
 output directory:
@@ -98,11 +106,12 @@ hangup sent to the harness while the sandbox runs; the foreign field is the
 negative control that proves a cross-target result fails. Each failing session
 case must fail in the harness's `assertions.json` with its own error, or, for
 the shutdown case, with a `cleanup_error` naming only `CulTarget`; a failure
-for any other reason fails the control. In every case a host file outside the
-output directory must stay unchanged, and `exit` and `cleanup.json` must be
-regular files, written after the runner's verdict, that record the harness
-exit; the hangup case must exit 129. Each session case may take up to 70
-seconds. A missing prerequisite or an unanswered fake is not a behavioral
+for any other reason fails the control. In every session case a host file
+outside the output directory must stay unchanged, and `exit` and
+`cleanup.json` must be regular files, written after the runner's verdict, that
+record the harness exit; the hangup case must exit 129. Each session case may
+take up to 70 seconds once the harness is running; the hangup case first waits
+up to 60 seconds for the private session to be ready. A missing prerequisite or an unanswered fake is not a behavioral
 pass. The control passed only when it exits 0, prints its `PASS` line, and
 leaves `completion.json` with `status` `pass` and each case's observed result;
 that file is written after every case's assertions. A case's `exit` file in

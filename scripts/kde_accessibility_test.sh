@@ -27,10 +27,16 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
-# Bash runs these handlers only after the foreground command returns, so a
-# terminating signal is acted on once the sandbox command has ended.
-for spec in HUP:129 INT:130 USR1:138 USR2:140 PIPE:141 ALRM:142 TERM:143; do
-  trap "signal=${spec#*:}" "${spec%%:*}"
+# Bash runs these handlers only after the foreground command returns, so every
+# catchable terminating signal except a fault is acted on once the sandbox
+# command has ended. SIGKILL, SIGSTOP and SEGV, BUS, FPE and ILL are not.
+for name in HUP INT QUIT TRAP ABRT USR1 USR2 PIPE ALRM TERM STKFLT XCPU XFSZ \
+            VTALRM PROF IO PWR SYS; do
+  number=$(kill -l "$name" 2>/dev/null) || continue
+  trap "signal=$((128 + number))" "$name"
+done
+for ((number = $(kill -l RTMIN); number <= $(kill -l RTMAX); number++)); do
+  trap "signal=$((128 + number))" "$number"
 done
 python3 -I -B - "$binary" "$helper" "$out" "$(realpath -- "$0")" <<'PY'
 import hashlib
