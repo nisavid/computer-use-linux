@@ -24,7 +24,17 @@ from urllib.parse import unquote
 
 CASE = @CASE@
 HOST_NS = @HOST_NS@
+SENTINEL = @SENTINEL@
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+def plant(name):
+    # Replace /out/<name> with an entry that a host-side write must not use.
+    temporary = "/out/.planted-" + name
+    if CASE == "out-links":
+        os.symlink(SENTINEL, temporary)
+    else:
+        os.mkfifo(temporary)
+    os.replace(temporary, "/out/" + name)
 
 def socket_address(address):
     match = re.fullmatch(r"unix:path=([^,;]+)(?:,guid=[0-9a-f]+)?", address)
@@ -65,6 +75,12 @@ def serve():
         check=True, capture_output=True, text=True, timeout=5)
     socket_address(ast.literal_eval(bus.stdout.strip())[0])
     print("PRIVATE_READY " + CASE, file=sys.stderr, flush=True)
+    if CASE in ("out-links", "out-fifos"):
+        # The host writes exit and cleanup.json after the sandbox ends, and
+        # its run.log descriptor was opened before the sandbox started.
+        for name in ("exit", "cleanup.json", "run.log"):
+            plant(name)
+        print("PLANTED " + CASE, file=sys.stderr, flush=True)
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
@@ -113,10 +129,17 @@ def serve():
                     state["accessibility_tree"].append(
                         node(2, "Other field", "DECOY_FIELD"))
                     state["accessibility_tree"][0]["child_count"] = 2
+                elif CASE == "detached-field":
+                    state["accessibility_tree"][1]["parent_index"] = 99
             state["accessibility_tree_raw_count"] = len(state["accessibility_tree"])
+            text_state = state
+            if app == "CulTarget" and CASE == "text-copy":
+                # Only the text copy carries the other fixture's field.
+                text_state = dict(state, accessibility_tree=state["accessibility_tree"]
+                                  + [node(2, "Other field", "DECOY_FIELD")])
             result = {
                 "isError": False, "structuredContent": state,
-                "content": [{"type": "text", "text": json.dumps(state)}],
+                "content": [{"type": "text", "text": json.dumps(text_state)}],
             }
         else:
             raise AssertionError("unexpected MCP method: " + method)
@@ -194,7 +217,6 @@ runner, marker = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("kde_accessibility", runner)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-module.isolation = lambda: ({}, module.standard_input_identity())
 def forbidden(*_args, **_kwargs):
     Path(marker).write_text("spawned\n")
     raise AssertionError("session spawn reached")
@@ -245,15 +267,24 @@ def main():
         ("wrong-target", "wrong-target", "CulTarget: wrong target identity", None, "pipe"),
         ("foreign-field", "foreign-field", "CulTarget: foreign marker in tree", None,
          "pipe"),
+        ("detached-field", "detached-field", "CulTarget: expected field missing", None,
+         "pipe"),
+        ("text-copy", "text-copy", "CulTarget: text copy differs from structured state",
+         None, "pipe"),
         ("shutdown-crash", "shutdown-crash", None,
          "child shutdown incomplete: CulTarget", "pipe"),
+        ("out-links", "out-links", None, None, "pipe"),
+        ("out-fifos", "out-fifos", None, None, "pipe"),
     ):
         directory = root / case
         directory.mkdir(mode=0o700)
+        # A host file outside the evidence directory that no case may change.
+        sentinel = directory / "sentinel"
+        sentinel.write_text("SENTINEL " + case + "\n")
         fake = directory / "fake-mcp"
         fake.write_text(
             FAKE.replace("@CASE@", repr(response_case)).replace(
-                "@HOST_NS@", repr(namespaces)))
+                "@HOST_NS@", repr(namespaces)).replace("@SENTINEL@", repr(str(sentinel))))
         fake.chmod(0o700)
         evidence = directory / "harness"
         command = ["bash", str(harness), str(fake), str(evidence)]
@@ -320,6 +351,20 @@ def main():
                 1, "fail", expected), (
                 f"{case}: expected failure {expected!r}, observed exit {code} "
                 f"{verdict!r}; see {directory}")
+        assert sentinel.read_text() == "SENTINEL " + case + "\n", (
+            case + ": a host file outside the evidence directory changed")
+        if response_case in ("out-links", "out-fifos"):
+            assert "PLANTED " + response_case in log, case + ": entries were not planted"
+        # The host writes these after the sandbox ends; they must be new files.
+        for name in ("exit", "cleanup.json"):
+            path = evidence / name
+            assert path.is_file() and not path.is_symlink(), (
+                f"{case}: {name} is not a regular file; see {directory}")
+        assert (evidence / "exit").read_text() == str(code) + "\n", (
+            case + ": recorded exit differs from the harness exit")
+        assert json.loads((evidence / "cleanup.json").read_text()) == {
+            "sandbox_command_reaped": True, "exit": code}, (
+            case + ": cleanup record differs from the harness exit")
         (directory / "assertions-passed").write_text(str(code) + "\n")
         cases.append({"case": case, "response_case": response_case,
                       "stdin": stdin_kind, "harness_exit": code,

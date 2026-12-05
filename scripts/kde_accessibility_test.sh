@@ -16,8 +16,36 @@ reaped=false
 finish() {
   status=$?
   trap - EXIT
-  printf '%s\n' "$status" >"$out/exit"
-  printf '{"sandbox_command_reaped":%s,"exit":%d}\n' "$reaped" "$status" >"$out/cleanup.json"
+  # The executable can write to $out, so it may have left links, FIFOs, or
+  # directories at these names. Remove each entry and create a new file
+  # without following links; if that fails, report it and fail.
+  python3 -I -B - "$out" "$status" "$reaped" <<'PY' || status=$((status ? status : 1))
+import json
+import os
+import sys
+
+out, status, reaped = sys.argv[1], int(sys.argv[2]), sys.argv[3] == "true"
+records = {
+    "exit": "%d\n" % status,
+    "cleanup.json": json.dumps({"sandbox_command_reaped": reaped, "exit": status}) + "\n",
+}
+directory = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+failed = False
+for name, text in records.items():
+    try:
+        try:
+            os.unlink(name, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        with os.fdopen(fd, "w") as record:
+            record.write(text)
+    except OSError as error:
+        print("cannot write " + name + ": " + str(error), file=sys.stderr)
+        failed = True
+sys.exit(1 if failed else 0)
+PY
   exit "$status"
 }
 trap finish EXIT
