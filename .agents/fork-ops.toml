@@ -183,7 +183,7 @@ kind = "other"
 path = "src/server.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Process discovery exposes names rather than full argv. type_text bounds, layout-independent KDE paste with conditional restoration, refusal of automatic raw literal typing, capture-free input geometry, and strict accessibility scope; see the divergence inventory in docs/agents/fork-stewardship.md."
+notes = "Process discovery exposes names rather than full argv. type_text bounds, layout-independent KDE paste with conditional restoration, refusal of automatic raw literal typing, capture-free input geometry, strict accessibility scope, and dispatch-only type_text success reporting (the KDE success message and an MCP instructions sentence); see the divergence inventory in docs/agents/fork-stewardship.md."
 
 [[local_surfaces]]
 kind = "other"
@@ -219,6 +219,34 @@ path = "scripts/accessibility_scope_test.py"
 domain = "validation"
 portability_hint = "fork-specific"
 notes = "Isolated public-MCP regression for strict accessibility scope and element owner verification."
+
+[[local_surfaces]]
+kind = "doc"
+path = "skills/computer-use-linux/references/input-verification.md"
+domain = "product-skill"
+portability_hint = "fork-specific"
+notes = "Fork-added skill reference: a successful input result establishes dispatch, not application effect, so read the target back before claiming insertion. Kept identical to the plugin copy."
+
+[[local_surfaces]]
+kind = "doc"
+path = "plugins/computer-use-linux/skills/computer-use-linux/references/input-verification.md"
+domain = "product-skill"
+portability_hint = "fork-specific"
+notes = "Plugin copy of skills/computer-use-linux/references/input-verification.md."
+
+[[local_surfaces]]
+kind = "doc"
+path = "skills/computer-use-linux/SKILL.md"
+domain = "product-skill"
+portability_hint = "fork-specific"
+notes = "Upstream-owned. The fork carries a step-10 pointer to references/input-verification.md and gotchas for refused raw literal typing and unresolved accessibility scopes."
+
+[[local_surfaces]]
+kind = "doc"
+path = "plugins/computer-use-linux/skills/computer-use-linux/SKILL.md"
+domain = "product-skill"
+portability_hint = "fork-specific"
+notes = "Upstream-owned plugin copy of skills/computer-use-linux/SKILL.md, carrying the same fork changes."
 
 [[local_surfaces]]
 kind = "other"

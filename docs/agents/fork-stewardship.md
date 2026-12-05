@@ -23,9 +23,9 @@ The fork carries these runtime behavior changes:
   public-MCP regression is `scripts/kde_paste_cancellation_test.py`.
 - Literal `type_text` never falls back to raw ydotool typing on its own; with
   no layout-safe route it refuses before input. Non-KDE Wayland sessions prefer
-  portal keysyms even when ydotool is available, and targeted input verifies
-  focus again after a portal request. Forced ydotool typing remains available
-  as layout-dependent compatibility. `scripts/paste_backend_test.py` covers
+  portal keysyms even when ydotool is available, and targeted literal
+  `type_text` verifies focus again after a portal request. Forced ydotool
+  typing remains available as layout-dependent compatibility. `scripts/paste_backend_test.py` covers
   these routes.
 - Input and window actions never request a screenshot for geometry: they use
   dimensions from an earlier explicit capture or omit the optional feedback,
@@ -36,6 +36,14 @@ The fork carries these runtime behavior changes:
   `perform_action`) require the latest requested scope and a current AT-SPI
   owner verified within a bounded lookup. `scripts/accessibility_scope_test.py`
   covers the public behavior.
+- A successful `type_text` result reports dispatch, not insertion. The KDE
+  success message reads "Paste shortcut sent through KDE clipboard
+  integration." where upstream reads "Action pasted through KDE clipboard
+  integration.", and the server's MCP `instructions` say that a successful
+  `type_text` result describes dispatch. Both skill copies carry the fork-added
+  `references/input-verification.md`, a step-10 pointer to it in `SKILL.md`,
+  and gotchas for refused raw literal typing and unresolved accessibility
+  scopes.
 
 - The GNOME Shell window-control extension requires explicit desktop consent per
   unique D-Bus connection before window or monitor access. Grants are revoked on
