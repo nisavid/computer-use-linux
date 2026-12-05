@@ -10,9 +10,31 @@
 
 The fork carries these runtime behavior changes:
 
-- KDE clipboard typing observes request cancellation before its first paste
-  key submission while retaining cleanup and input serialization. The
-  constructed public-MCP regression is `scripts/kde_paste_cancellation_test.py`.
+- `type_text` bounds each request to 1,000 characters and 4,000 bytes, a
+  60-second execution deadline, and bounded key-release and clipboard cleanup
+  that keeps input serialization even when the caller drops the request.
+- KDE clipboard typing sends the paste shortcut as keysyms, so the active
+  layout cannot turn it into another key. It observes request cancellation
+  before its first paste key submission, restores the previous clipboard text
+  only while Klipper still holds the pasted text and after the chord's keys are
+  released, and treats every KDE failure, including an ambiguous clipboard
+  write, as terminal. The constructed public-MCP regression is
+  `scripts/kde_paste_cancellation_test.py`.
+- Literal `type_text` never falls back to raw ydotool typing on its own; with
+  no layout-safe route it refuses before input. Non-KDE Wayland sessions prefer
+  portal keysyms even when ydotool is available, and targeted input verifies
+  focus again after a portal request. Forced ydotool typing remains available
+  as layout-dependent compatibility. `scripts/paste_backend_test.py` covers
+  these routes.
+- Input and window actions never request a screenshot for geometry: they use
+  dimensions from an earlier explicit capture or omit the optional feedback,
+  and `get_app_state` refuses an unresolved or hidden window target before
+  capture. `scripts/input_observation_test.py` covers the capture boundary.
+- `src/server.rs` and `src/atspi_tree.rs`: an explicit `get_app_state` scope
+  must resolve, and element actions (including `set_value` and
+  `perform_action`) require the latest requested scope and a current AT-SPI
+  owner verified within a bounded lookup. `scripts/accessibility_scope_test.py`
+  covers the public behavior.
 
 - The GNOME Shell window-control extension requires explicit desktop consent per
   unique D-Bus connection before window or monitor access. Grants are revoked on
@@ -32,7 +54,8 @@ The fork carries these runtime behavior changes:
   require a unique match, and title selectors prefer an exact match before
   falling back to a substring. Regression coverage lives in
   `src/windowing/mod.rs`.
-- `src/atspi_tree.rs`: discovery deadlines and provider metadata budgets.
+- `src/atspi_tree.rs`: discovery deadlines, provider metadata budgets, and the
+  strict root selection described above.
   `src/atspi_transport.rs` caps incoming D-Bus frames before allocation; the
   transport is wired through `src/lib.rs`.
 

@@ -838,23 +838,6 @@ pub async fn type_text_with_keysyms(
     Ok(())
 }
 
-/// Returns false when the caller declines dispatch after portal preparation.
-pub async fn press_keycode_chord(
-    session: &PortalKeyboardSession,
-    modifiers: &[i32],
-    keycode: i32,
-    permit_dispatch: impl FnOnce() -> bool,
-) -> Result<bool> {
-    let modifiers: Vec<PortalKey> = modifiers.iter().copied().map(PortalKey::Keycode).collect();
-    press_key_chord_if(
-        session,
-        &modifiers,
-        PortalKey::Keycode(keycode),
-        permit_dispatch,
-    )
-    .await
-}
-
 /// Press `key` while holding `modifiers`. Keysyms are resolved by the
 /// compositor against the live keymap, so remapped modifiers still act as
 /// the requested modifier; keycodes are physical positions.
@@ -868,7 +851,8 @@ pub async fn press_key_chord(
         .map(|_| ())
 }
 
-async fn press_key_chord_if(
+/// Returns false when the caller declines dispatch after portal preparation.
+pub async fn press_key_chord_if(
     session: &PortalKeyboardSession,
     modifiers: &[PortalKey],
     key: PortalKey,

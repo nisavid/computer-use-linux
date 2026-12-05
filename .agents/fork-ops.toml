@@ -154,7 +154,7 @@ kind = "other"
 path = "src/atspi_tree.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Bounded AT-SPI discovery and provider metadata."
+notes = "Bounded AT-SPI discovery and provider metadata; explicit pid or application scopes never fall back to other roots, and object-owner lookups have a 2-second deadline."
 
 [[local_surfaces]]
 kind = "other"
@@ -183,7 +183,42 @@ kind = "other"
 path = "src/server.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Process discovery exposes names rather than full argv."
+notes = "Process discovery exposes names rather than full argv. type_text bounds, layout-independent KDE paste with conditional restoration, refusal of automatic raw literal typing, capture-free input geometry, and strict accessibility scope; see the divergence inventory in docs/agents/fork-stewardship.md."
+
+[[local_surfaces]]
+kind = "other"
+path = "src/remote_desktop.rs"
+domain = "runtime"
+portability_hint = "fork-specific"
+notes = "Portal owner pinning and a conditional key chord that commits dispatch once before the first press."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/kde_paste_cancellation_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Isolated public-MCP regression for KDE paste layout independence, clipboard restoration, refusal, and cancellation."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/paste_backend_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Public-MCP regression for literal routing, refusal, focus re-verification, and paste cleanup ordering."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/input_observation_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Isolated public-MCP regression requiring zero incidental capture requests from input and window actions."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/accessibility_scope_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Isolated public-MCP regression for strict accessibility scope and element owner verification."
 
 [[local_surfaces]]
 kind = "other"

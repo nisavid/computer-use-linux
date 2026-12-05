@@ -1,10 +1,14 @@
-# Check cancellation during KDE paste
+# Check KDE literal paste
 
 This fixture drives the built `computer-use-linux mcp` executable over stdio
 against private fake RemoteDesktop and Klipper services. It first establishes
-one uncancelled physical chord and clipboard restoration. It then runs the
-selected paste case with fresh fake services. The services record
-keyboard notifications, clipboard changes, and effects on a synthetic field.
+one uncancelled paste and clipboard restoration. The fake keyboard resolves
+keycodes through a Programmer Dvorak model, where the QWERTY V position
+produces `k`, and keysyms as sent; only a held Control with `v` pastes. The
+control therefore passes only when the paste shortcut is sent as the
+`Control_L` and `v` keysyms. The fixture then runs the selected case with
+fresh fake services. The services record keyboard notifications, clipboard
+changes, and effects on a synthetic field.
 
 Set `KDE_PASTE_CASE` to select one case per invocation. Each invocation
 creates a fresh evidence directory.
@@ -17,10 +21,17 @@ creates a fresh evidence directory.
   keyboard grant after cancellation.
 - `cancel-start-denied` releases a denial after cancellation. A subsequent
   Escape can obtain a new portal session.
-- `cancel-dispatched` accepts the first Ctrl keycode press and holds its
+- `cancel-dispatched` accepts the first Control keysym press and holds its
   reply. The client queues Escape while that reply remains held.
 - `paste-reply-timeout` applies the V press to the synthetic field and
   withholds its reply. The service continues to answer key releases.
+- `clipboard-changed` replaces the clipboard with external text when the V
+  key is released, before restoration.
+- `read-error` fails the initial clipboard read.
+- `write-error` stores the prepared text and then fails the write reply, so
+  the write took effect although it reported an error.
+- `start-denied` denies the first portal `Start`; the follow-up Escape
+  obtains a new session.
 
 Use a fresh private evidence directory. Set `CANDIDATE_BINARY` to the
 absolute path of the admitted build to check. The command below assumes a
@@ -104,10 +115,28 @@ after restoration. The exact keyboard sequence rules out a second paste
 attempt in this fixture.
 
 For `paste-reply-timeout`, exit `0` requires one synthetic paste, the
-original portal timeout plus a warning that paste input may have landed,
+original `NotifyKeyboardKeysym` timeout plus a warning that paste input may
+have landed,
 reverse key releases, clipboard restoration, and a successful follow-up
 Escape. Exit `1` with `applied_paste_error_omitted_uncertainty` means the
 effect and cleanup were observed but the result omitted the warning.
+
+For `clipboard-changed`, exit `0` requires the paste, a single prepared
+write, and the external text still on the clipboard afterwards. Exit `1`
+with `external_clipboard_change_overwritten` means restoration replaced the
+external change.
+
+The refusal cases `read-error`, `write-error`, and `start-denied` require an
+error result containing `No input was sent`, no keyboard notifications for
+the request, an unchanged field, and the expected clipboard writes: none for
+`read-error` and `start-denied`, and the prepared text followed by the
+restored original for `write-error`. Exit `1` with
+`unsupported_literal_fallback_attempted` means the server launched a raw
+typing helper after the KDE route failed.
+
+In every case, exit `1` with `paste_chord_not_layout_independent` means the
+uncancelled control sent a chord that does not paste under the remapped
+layout, such as the physical Ctrl and QWERTY V keycodes.
 
 Other nonzero exits supply no passing evidence. Keep the original
 prepared-write RED directory and its recorded fixture digest when running
@@ -119,10 +148,14 @@ The portal Start controls cover session setup. The prepared-write and
 first-key controls cover the corresponding transport replies. The inner
 waits and native KDE behavior require separate evidence.
 
-The `cancelled_kde_` Rust tests use write-held marker-only executables to
-exercise busy retries in the wtype and xdotool helper paths. Each pairs a
-cancelled retry with an uncancelled retry and checks the launch marker. The
+The `cancelled_wtype_retry_never_starts_input` and
+`cancelled_xdotool_retry_never_starts_input_or_fallback` Rust tests use
+write-held marker-only executables to exercise busy retries in the wtype and
+xdotool helper paths. Each pairs a cancelled retry with an uncancelled retry
+and checks the launch marker. The
 `plasma_without_desktop_variable_can_reach_raw_fallbacks` test checks the
-relevant backend-selection predicates without changing the process environment.
-These controls exercise the helper and policy seams; they do not observe a
-native compositor or a full portal-to-helper transition.
+backend-selection predicates without changing the process environment; a KDE
+paste failure is terminal, so those predicates no longer route a failed KDE
+paste to another backend. These controls exercise the helper and policy
+seams; they do not observe a native compositor or a full portal-to-helper
+transition.

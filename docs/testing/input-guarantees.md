@@ -1,0 +1,75 @@
+# Check literal routing, capture, and accessibility scope
+
+Three constructed fixtures drive the built `computer-use-linux mcp`
+executable over stdio against private fake D-Bus services. They establish
+protocol behavior at the server's public MCP interface, not compositor,
+toolkit, or kernel-device behavior. They are adapted from the accepted input
+corrections: each fake GNOME Shell window-control service also answers the
+fork's `Authorize` consent call.
+
+Set `CANDIDATE_BINARY` to the absolute path of the build to check, and keep a
+pristine build of the base revision as the negative control. Each fixture
+needs Python 3, PyGObject or Python D-Bus, `dbus-daemon`, and Bubblewrap.
+
+## Literal routing and paste cleanup
+
+`scripts/paste_backend_test.py` runs one scenario per invocation against a
+fake portal, Klipper, keyboard layout, raw-typing shim, and window control.
+It uses private runtime directories and a private bus but reads the caller's
+`HOME`, so run it inside a namespace with a private `/tmp`, `/run`, and
+network:
+
+```sh
+binary=$(realpath "$CANDIDATE_BINARY")
+fixture=$(realpath scripts/paste_backend_test.py)
+evidence=$(mktemp -d "${TMPDIR:-/tmp}/cul-paste-backend.XXXXXXXX")
+scenario=gnome-no-literal-backend
+bwrap --ro-bind / / --dev /dev --proc /proc \
+  --unshare-pid --unshare-net --unshare-ipc --die-with-parent --new-session \
+  --tmpfs /tmp --tmpfs /run --ro-bind "$binary" /tmp/cul \
+  --ro-bind "$fixture" /tmp/fixture.py --bind "$evidence" /tmp/evidence \
+  -- /usr/bin/python3 -I /tmp/fixture.py --binary /tmp/cul \
+  --scenario "$scenario" --save-evidence "/tmp/evidence/$scenario.json"
+```
+
+The scenarios that cover the fork's literal-input guarantees are:
+
+- `gnome-portal-with-raw`: a GNOME session types through portal keysyms even
+  when a raw ydotool backend is available.
+- `gnome-no-literal-backend`: with no portal or wtype, `type_text` refuses and
+  sends no raw input.
+- `gnome-forced-raw`: `COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1` still sends
+  one raw typing command.
+- `gnome-cancel-start` and `gnome-cancel-raw-probe`: cancellation during the
+  portal `Start` or the raw capability probe sends no input.
+- `wtype-after-portal-denial`: after a denied portal request moves focus, the
+  target window is focused and verified again before wtype runs.
+- `release-delayed`: clipboard restoration waits until the paste chord's
+  keys are released.
+- `paste`, `clipboard-changed`, `write-error`, `portal-error`,
+  `cancel-prepared`, `cancel-dispatched`, and `targeted-no-screenshot`: KDE
+  paste, cleanup, and targeted input without screenshots.
+
+The server may omit the response to a cancelled request, as MCP allows. The
+fixture orders its reads with a following `ping` and, for the KDE
+cancellation scenarios, observes the clipboard after cleanup has settled.
+Exit `0` means every assertion passed; the saved JSON lists any failures.
+
+## Incidental capture
+
+`scripts/input_observation_test.py --binary "$CANDIDATE_BINARY"` runs every
+case in its own Bubblewrap namespace and writes evidence under a fresh
+directory. Non-screenshot actions must make zero screenshot portal requests
+and launch no capture command, including denied or failed attempts. The
+`explicit-screenshot` cases keep requested capture working.
+
+## Accessibility scope
+
+`scripts/accessibility_scope_test.py "$CANDIDATE_BINARY" --case CASE` runs one
+case in a private PID, network, and IPC namespace; `--case all` stops at the
+first failure. The cases cover unresolved window and pid scopes, a window
+without a pid, scoped and failed-scope caches, stale and unverifiable owners,
+the owner lookup deadline, partial-coordinate scrolls, snapshot serialization,
+and refusing to capture for an unresolved target. The fork's AT-SPI bus
+connection can time out before the owner lookup's own deadline, so
+`owner-timeout` accepts either bound as long as the action refuses.
