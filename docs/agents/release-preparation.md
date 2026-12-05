@@ -154,8 +154,9 @@ changed unexposed content needs renewed construction/review evidence.
    and native evidence to the actual source and runtime digest. Method tests,
    a successful API response, or prior-candidate observations retain their scope.
 
-Construction and qualification consume the interfaces; neither operation
-allocates or publishes by itself.
+The builder described in `release-unit.md` performs steps 1 and 2 and the
+construction-side validation in step 3. Construction and qualification consume
+the interfaces; neither operation allocates or publishes by itself.
 
 ## Stage, publish, and promote
 

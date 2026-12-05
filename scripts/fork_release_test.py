@@ -1,0 +1,1065 @@
+#!/usr/bin/env python3
+"""Regression tests for the fork release builder and its launcher.
+
+The default suite builds synthetic release units from a stub runtime and runs
+the shipped launcher against a private HTTPS mirror. Set
+FORK_RELEASE_REAL_BUILD=1 to also build the real runtime twice from a synthetic
+candidate, compare the outputs, and start both packages in a contained
+environment. FORK_RELEASE_EVIDENCE_DIR keeps that run's outputs and records.
+Nothing here allocates, tags, uploads, imports, or publishes.
+"""
+
+import copy
+import hashlib
+import http.server
+import importlib.util
+import io
+import json
+import os
+import re
+import select
+import shutil
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILDER = ROOT / ".agents/fork-release"
+BASE_VERSION = "0.7.10"
+SYNTHETIC = "0.7.11-synthetic.54+from.0.7.10"
+REAL = "0.7.11+from.0.7.10"
+RUNTIME_ASSET = "computer-use-linux-x86_64-unknown-linux-gnu"
+STUB_RUNTIME = b'#!/bin/sh\nprintf "stub-runtime:%s\\n" "$*"\n'
+MALICIOUS = b'#!/bin/sh\nprintf executed > "$EXECUTION_MARKER"\n'
+LAUNCHER_TOOLS = ("uname", "dirname", "mkdir", "mktemp", "curl", "sha256sum", "cut", "chmod",
+                  "mv", "rm", "touch", "find")
+
+
+def load_builder(directory):
+    spec = importlib.util.spec_from_file_location(f"fork_release_build_{abs(hash(directory))}", directory / "build.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def sh(*command, cwd=None, env=None, check=True):
+    result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check and result.returncode:
+        raise AssertionError(f"{command} failed: {result.stderr.decode()}")
+    return result
+
+
+def git_env():
+    return {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+            "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000"}
+
+
+def commit_all(repo, message):
+    sh("git", "-C", repo, "add", "-A", env=git_env())
+    # The builder overlay changes nothing once the checkout has committed it.
+    sh("git", "-C", repo, "commit", "--quiet", "--allow-empty", "--no-verify", "--no-gpg-sign", "-m", message,
+       env=git_env())
+    return sh("git", "-C", repo, "rev-parse", "HEAD").stdout.decode().strip()
+
+
+def apply_version(repo, version):
+    """Write a version into every source that the builder cross-checks."""
+    edits = {
+        "Cargo.toml": (r'(?m)^version = "[^"]+"$', f'version = "{version}"', 1),
+        "Cargo.lock": (r'(name = "computer-use-linux"\nversion = )"[^"]+"', rf'\g<1>"{version}"', 1),
+        "src/server.rs": (r'(?m)^(    version = )"[^"]+",$', rf'\g<1>"{version}",', 1),
+        "plugins/computer-use-linux/bin/computer-use-linux": (r"(?m)^version=.*$", f"version={version}", 1),
+    }
+    for path, (pattern, replacement, count) in edits.items():
+        file = Path(repo) / path
+        text, made = re.subn(pattern, replacement, file.read_text(), count=count)
+        assert made == count, f"version pattern not found in {path}"
+        file.write_text(text)
+    for path in ("package.json", "plugins/computer-use-linux/.claude-plugin/plugin.json",
+                 "plugins/computer-use-linux/.codex-plugin/plugin.json"):
+        file = Path(repo) / path
+        file.write_text(re.sub(r'"version": "[^"]+"', f'"version": "{version}"', file.read_text(), count=1))
+    marketplace = Path(repo) / ".claude-plugin/marketplace.json"
+    marketplace.write_text(re.sub(r'"version": "[^"]+"', f'"version": "{version}"', marketplace.read_text(), count=1))
+
+
+def make_source_repo(directory, versions):
+    """Clone this checkout, overlay the builder, and commit one candidate per version."""
+    repo = Path(directory) / "repo"
+    sh("git", "clone", "--quiet", "--no-hardlinks", str(ROOT), str(repo))
+    target = repo / ".agents/fork-release"
+    shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(BUILDER, target, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(Path(__file__), repo / "scripts/fork_release_test.py")
+    commit_all(repo, "fixture: builder")
+    candidates = {}
+    for version in versions:
+        sh("git", "-C", repo, "checkout", "--quiet", "--detach", "HEAD", env=git_env())
+        apply_version(repo, version)
+        candidates[version] = commit_all(repo, f"fixture: {version} candidate")
+        sh("git", "-C", repo, "checkout", "--quiet", "HEAD~1", env=git_env())
+    return repo, candidates
+
+
+def baseline_record(directory, repo, candidate, name="baseline.json", **overrides):
+    divergence = sh("git", "-C", repo, "show", f"{candidate}:docs/agents/fork-stewardship.md").stdout
+    record = {
+        "schema": "computer-use-linux/incorporated-baseline/v1",
+        "upstream_repository": "agent-sh/computer-use-linux",
+        "version": BASE_VERSION,
+        "incorporation": {
+            "candidate_commit": candidate,
+            "divergence_record_sha256": hashlib.sha256(divergence).hexdigest(),
+        },
+        "fixture": "synthetic test record; not a verified baseline",
+    }
+    record.update(overrides)
+    path = Path(directory) / name
+    path.write_text(json.dumps(record))
+    return path
+
+
+def stub_builder(module, runtime=STUB_RUNTIME, reported=None):
+    def build_runtime(source, scratch, inputs, commit_time):
+        path = scratch / "stub-runtime"
+        path.write_bytes(runtime)
+        path.chmod(0o755)
+        record = {"toolchain": {"channel": inputs["rust_toolchain"], "target": inputs["target"], "stub": True},
+                  "reproduction": {"stub": "unit-test runtime fixture"}}
+        return path, record
+    module.BUILD_RUNTIME = build_runtime
+    module.MCP_SERVER_VERSION = lambda command, env: reported(command) if reported else None
+    module.ELF_RUNTIME_INPUTS = lambda path: {"stub": True}
+
+
+def construct(module, repo, candidate, version, baseline, output, *extra):
+    args = ["construct", "--source-repo", str(repo), "--candidate", candidate, "--full-version", version,
+            "--baseline", str(baseline), "--output", str(output), *extra]
+    stdout, sys.stdout = sys.stdout, io.StringIO()
+    try:
+        return module.main(args)
+    finally:
+        sys.stdout = stdout
+
+
+def extract_zip(archive, destination):
+    with zipfile.ZipFile(archive) as handle:
+        for info in handle.infolist():
+            target = Path(destination) / info.filename
+            mode = info.external_attr >> 16
+            if info.filename.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(handle.read(info))
+            target.chmod(stat.S_IMODE(mode))
+
+
+def checkout_bundle(bundle, destination):
+    sh("git", "clone", "--quiet", "--branch", "catalog", str(bundle), str(destination), env=git_env())
+
+
+# --------------------------------------------------------------------------
+# Private HTTPS mirror
+
+
+class Mirror:
+    """HTTPS release mirror with per-release behavior and a plain-HTTP trap."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.releases = {}
+        self.http_requests = []
+        self.ca = self.directory / "ca.pem"
+        key, cert = self.directory / "key.pem", self.directory / "cert.pem"
+        ca_key, csr, ext = self.directory / "ca-key.pem", self.directory / "req.csr", self.directory / "ext.cnf"
+        openssl = lambda *a: sh("openssl", *a)
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=fork release test CA",
+                "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", str(ca_key), "-out", str(self.ca))
+        openssl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", str(key), "-out", str(csr))
+        ext.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")
+        openssl("x509", "-req", "-in", str(csr), "-CA", str(self.ca), "-CAkey", str(ca_key), "-CAcreateserial",
+                "-days", "1", "-extfile", str(ext), "-out", str(cert))
+        mirror = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parts = self.path.split("/")
+                release = mirror.releases.get(parts[1]) if len(parts) == 4 else None
+                if release is None:
+                    self.reply(404)
+                    return
+                release["requests"].append(self.path)
+                behavior = release["behavior"]
+                if behavior == "redirect-http":
+                    self.reply(302, location=f"{mirror.http_base}/{parts[1]}/release/{parts[3]}")
+                    return
+                if behavior in (404, 503) or parts[3] != RUNTIME_ASSET:
+                    self.reply(behavior if behavior in (404, 503) else 404)
+                    return
+                self.reply(200, release["body"])
+
+            def reply(self, status, body=b"", location=None):
+                # An explicit length lets curl finish without waiting for a TLS
+                # close_notify that http.server never sends.
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        class Trap(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                mirror.http_requests.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(MALICIOUS)))
+                self.end_headers()
+                self.wfile.write(MALICIOUS)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.trap = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Trap)
+        self.https_base = f"https://localhost:{self.server.server_address[1]}"
+        self.http_base = f"http://127.0.0.1:{self.trap.server_address[1]}"
+        for server in (self.server, self.trap):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def release(self, body, behavior="ok"):
+        release_id = str(len(self.releases) + 1)
+        self.releases[release_id] = {"body": body, "behavior": behavior, "requests": []}
+        return release_id, f"{self.https_base}/{release_id}/release"
+
+    def close(self):
+        for server in (self.server, self.trap):
+            server.shutdown()
+            server.server_close()
+
+
+def launcher_env(home, mirror, base, tools):
+    return {
+        "PATH": str(tools), "HOME": str(home), "XDG_CACHE_HOME": str(Path(home) / "cache"),
+        "COMPUTER_USE_LINUX_DOWNLOAD_BASE": base, "CURL_CA_BUNDLE": str(mirror.ca),
+        "EXECUTION_MARKER": str(Path(home) / "executed"), "LC_ALL": "C",
+    }
+
+
+def make_tools(directory, omit=(), extra=None):
+    tools = Path(directory)
+    if tools.exists():
+        shutil.rmtree(tools)
+    tools.mkdir(parents=True)
+    for name in LAUNCHER_TOOLS:
+        found = shutil.which(name)
+        if found and name not in omit:
+            os.symlink(found, tools / name)
+    # A runtime-shaped decoy on PATH must never run: the launcher has no fallback.
+    (tools / "computer-use-linux").write_bytes(MALICIOUS)
+    (tools / "computer-use-linux").chmod(0o755)
+    for name, body in (extra or {}).items():
+        (tools / name).write_bytes(body)
+        (tools / name).chmod(0o755)
+    return tools
+
+
+# --------------------------------------------------------------------------
+# Shared synthetic release unit
+
+
+class Unit:
+    """One stub-runtime synthetic construction shared by the fast tests."""
+
+    _instance = None
+
+    @classmethod
+    def get(cls):
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    def __init__(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="cul-fork-release-test-")
+        self.directory = Path(self.temporary.name)
+        self.repo, self.candidates = make_source_repo(self.directory, [SYNTHETIC, REAL, "0.7.12-synthetic.1+from.0.7.10"])
+        self.module = load_builder(self.repo / ".agents/fork-release")
+        stub_builder(self.module, reported=lambda command: SYNTHETIC)
+        self.baseline = baseline_record(self.directory, self.repo, self.candidates[SYNTHETIC])
+        self.output = self.directory / "out"
+        status = construct(self.module, self.repo, self.candidates[SYNTHETIC], SYNTHETIC, self.baseline, self.output,
+                           "--synthetic")
+        assert status == 0, "synthetic construction failed"
+        self.manifest_bytes = (self.output / "release-manifest.json").read_bytes()
+        self.manifest = json.loads(self.manifest_bytes)
+        self.mirror = Mirror(self.directory / "tls")
+
+    def package_copy(self, kind, name):
+        destination = self.directory / "packages" / name
+        if kind == "account":
+            extract_zip(self.output / f"computer-use-linux-{SYNTHETIC}-account.zip", destination)
+            return destination
+        checkout_bundle(self.output / f"computer-use-linux-{SYNTHETIC}-catalog.bundle", destination)
+        return destination / "plugins/computer-use-linux"
+
+
+def tearDownModule():
+    if Unit._instance is not None:
+        Unit._instance.mirror.close()
+        Unit._instance.temporary.cleanup()
+
+
+# --------------------------------------------------------------------------
+# Builder
+
+
+class BuilderTest(unittest.TestCase):
+    def setUp(self):
+        self.unit = Unit.get()
+        self.module = self.unit.module
+        self.scratch = tempfile.TemporaryDirectory(prefix="cul-fork-release-case-")
+        self.addCleanup(self.scratch.cleanup)
+        self.tmp = Path(self.scratch.name)
+
+    def refused(self, *args, pattern):
+        output = io.StringIO()
+        stderr = sys.stderr
+        sys.stderr = output
+        try:
+            status = construct(self.module, self.unit.repo, *args)
+        finally:
+            sys.stderr = stderr
+        self.assertEqual(status, 2, output.getvalue())
+        self.assertRegex(output.getvalue(), pattern)
+
+    def test_synthetic_unit_binds_one_runtime_into_both_packages(self):
+        manifest = self.unit.manifest
+        self.module.validate_manifest(manifest)
+        self.module.verify_outputs(manifest, self.unit.output)
+        runtime = manifest["runtime"]
+        self.assertTrue(manifest["allocation"]["synthetic"])
+        self.assertIsNone(manifest["allocation"]["allocation_receipt_sha256"])
+        self.assertEqual(runtime["sha256"], hashlib.sha256(STUB_RUNTIME).hexdigest())
+        self.assertEqual(runtime["asset"]["download_url"],
+                         "https://github.com/nisavid/computer-use-linux/releases/download/"
+                         f"v0.7.11-synthetic.54%2Bfrom.0.7.10/{RUNTIME_ASSET}")
+        self.assertEqual(manifest["publication"]["tag_ref"], f"refs/tags/v{SYNTHETIC}")
+        self.assertEqual([a["role"] for a in manifest["assets"]], ["account_zip", "catalog", "runtime"])
+        account = manifest["packages"]["account_zip"]
+        catalog = manifest["packages"]["catalog"]
+        for package in (account, catalog):
+            self.assertEqual(package["runtime_sha256"], runtime["sha256"])
+            self.assertEqual(package["full_version"], SYNTHETIC)
+        self.assertEqual(account["launcher_sha256"], catalog["launcher_sha256"])
+        modes = {e["path"]: (e["type"], e["mode"]) for e in account["inventory"]}
+        self.assertEqual(modes["bin/computer-use-linux"], ("file", "0755"))
+        self.assertEqual(modes["bin"], ("directory", "0755"))
+        self.assertEqual(modes["LICENSE"], ("file", "0644"))
+        self.assertEqual(modes[".codex-plugin/plugin.json"], ("file", "0644"))
+        self.assertEqual([p for p, (t, m) in modes.items() if m == "0755" and t == "file"], ["bin/computer-use-linux"])
+        pin = (self.unit.output / RUNTIME_ASSET).read_bytes()
+        self.assertEqual(pin, STUB_RUNTIME)
+        with zipfile.ZipFile(self.unit.output / account["asset"]) as archive:
+            self.assertEqual(archive.read("release-sha256.txt").decode(),
+                             f"{SYNTHETIC} {runtime['sha256']} {RUNTIME_ASSET}\n")
+            launcher = archive.read("bin/computer-use-linux").decode()
+            self.assertIn(f"\nversion={SYNTHETIC}\n", launcher)
+            self.assertNotIn("cosmic", launcher.lower().replace("no cosmic", ""))
+            for info in archive.infolist():
+                self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
+                self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+            names = archive.namelist()
+            self.assertEqual(names, sorted(names, key=lambda n: n.encode()))
+            self.assertFalse(any(n.startswith("/") or ".." in n.split("/") for n in names))
+        # Product names and manifests stay those of the candidate.
+        with zipfile.ZipFile(self.unit.output / catalog["asset"]) as archive:
+            market = json.loads(archive.read(".claude-plugin/marketplace.json"))
+        self.assertEqual(market["name"], "computer-use-linux")
+        self.assertEqual(market["owner"]["name"], "agent-sh")
+        self.assertEqual(market["plugins"][0]["version"], SYNTHETIC)
+
+    def test_equivalent_frozen_inputs_reproduce_identical_outputs(self):
+        output = self.tmp / "again"
+        self.assertEqual(construct(self.module, self.unit.repo, self.unit.candidates[SYNTHETIC], SYNTHETIC,
+                                   self.unit.baseline, output, "--synthetic"), 0)
+        first = {p.name: p.read_bytes() for p in self.unit.output.iterdir() if not p.name.endswith(".bundle")}
+        second = {p.name: p.read_bytes() for p in output.iterdir() if not p.name.endswith(".bundle")}
+        self.assertEqual(first, second)
+
+    def test_validate_cli_accepts_outputs_and_reports_the_digest(self):
+        result = sh(sys.executable, str(self.unit.repo / ".agents/fork-release/build.py"), "validate",
+                    str(self.unit.output / "release-manifest.json"), "--outputs", str(self.unit.output))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["manifest_sha256"], hashlib.sha256(self.unit.manifest_bytes).hexdigest())
+        self.assertTrue(report["outputs_verified"])
+        sidecar = (self.unit.output / "release-manifest.json.sha256").read_text().split()[0]
+        self.assertEqual(sidecar, report["manifest_sha256"])
+
+    def test_catalog_commit_is_parentless_and_matches_the_catalog_archive(self):
+        checkout = self.tmp / "catalog"
+        checkout_bundle(self.unit.output / f"computer-use-linux-{SYNTHETIC}-catalog.bundle", checkout)
+        head = sh("git", "-C", checkout, "rev-parse", "HEAD").stdout.decode().strip()
+        self.assertEqual(head, self.unit.manifest["catalog"]["commit"])
+        launcher = checkout / "plugins/computer-use-linux/bin/computer-use-linux"
+        self.assertTrue(os.access(launcher, os.X_OK))
+        self.assertEqual(hashlib.sha256(launcher.read_bytes()).hexdigest(),
+                         self.unit.manifest["packages"]["catalog"]["launcher_sha256"])
+
+    def test_candidate_and_mode_preconditions_refuse(self):
+        candidate = self.unit.candidates[SYNTHETIC]
+        out = self.tmp / "out"
+        self.refused(candidate, "0.7.13-synthetic.1+from.0.7.10", self.unit.baseline, out, "--synthetic",
+                     pattern="Cargo.toml version")
+        self.refused(candidate[:12], SYNTHETIC, self.unit.baseline, out, "--synthetic", pattern="full 40-hex")
+        receipt = self.tmp / "receipt.json"
+        receipt.write_text("{}")
+        self.refused(candidate, SYNTHETIC, self.unit.baseline, out, "--allocation-receipt", str(receipt),
+                     pattern="--synthetic exactly")
+        self.refused(self.unit.candidates[REAL], REAL, self.unit.baseline, out, "--synthetic",
+                     pattern="--synthetic exactly")
+        (out / "occupied").parent.mkdir(parents=True)
+        (out / "occupied").write_text("x")
+        self.refused(candidate, SYNTHETIC, self.unit.baseline, out, "--synthetic", pattern="not empty")
+
+    def test_baseline_cross_checks_refuse(self):
+        candidate = self.unit.candidates[SYNTHETIC]
+        out = self.tmp / "out"
+        other = baseline_record(self.tmp, self.unit.repo, self.unit.candidates[REAL], "other.json")
+        self.refused(candidate, SYNTHETIC, other, out, "--synthetic", pattern="another candidate")
+        drift = baseline_record(self.tmp, self.unit.repo, candidate, "drift.json",
+                                incorporation={"candidate_commit": candidate, "divergence_record_sha256": "0" * 64})
+        self.refused(candidate, SYNTHETIC, drift, out, "--synthetic", pattern="divergence record")
+        newer = baseline_record(self.tmp, self.unit.repo, candidate, "newer.json", version="0.7.9")
+        self.refused(candidate, SYNTHETIC, newer, out, "--synthetic", pattern=r"\+from\. suffix")
+        duplicate = self.tmp / "duplicate.json"
+        duplicate.write_text(self.unit.baseline.read_text()[:-1] + ', "version": "0.7.10"}')
+        self.refused(candidate, SYNTHETIC, duplicate, out, "--synthetic", pattern="duplicate JSON key")
+
+    def test_dirty_builder_refuses(self):
+        launcher = self.unit.repo / ".agents/fork-release/launcher.sh"
+        original = launcher.read_bytes()
+        launcher.write_bytes(original + b"# local edit\n")
+        try:
+            self.refused(self.unit.candidates[SYNTHETIC], SYNTHETIC, self.unit.baseline, self.tmp / "out",
+                         "--synthetic", pattern="builder files differ")
+        finally:
+            launcher.write_bytes(original)
+
+    def test_real_construction_consumes_a_matching_allocation_receipt(self):
+        candidate = self.unit.candidates[REAL]
+        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
+        receipt = {
+            "schema": "computer-use-linux/release-receipt/v1", "kind": "allocation", "status": "pass",
+            "manifest_sha256": None,
+            "identities": {
+                "candidate_commit": candidate,
+                "incorporated_baseline_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
+                "numeric_version": "0.7.11", "full_version": REAL, "inventory_sha256": "a" * 64,
+                "routes": {
+                    "account_zip": {"rule": "fixture", "identity": f"computer-use-linux@{REAL}", "result": "free"},
+                    "catalog": {"rule": "fixture", "identity": f"computer-use-linux@{REAL}", "result": "free"},
+                },
+            },
+        }
+        path = self.tmp / "allocation.json"
+        path.write_text(json.dumps(receipt))
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: REAL)
+        out = self.tmp / "real"
+        self.assertEqual(construct(module, self.unit.repo, candidate, REAL, baseline, out,
+                                   "--allocation-receipt", str(path)), 0)
+        manifest = json.loads((out / "release-manifest.json").read_text())
+        self.assertFalse(manifest["allocation"]["synthetic"])
+        self.assertEqual(manifest["allocation"]["allocation_receipt_sha256"],
+                         hashlib.sha256(path.read_bytes()).hexdigest())
+        receipt["identities"]["full_version"] = "0.7.12+from.0.7.10"
+        path.write_text(json.dumps(receipt))
+        self.module = module
+        self.refused(candidate, REAL, baseline, self.tmp / "real-2", "--allocation-receipt", str(path),
+                     pattern="full_version does not match")
+
+    def test_runtime_reporting_another_version_refuses(self):
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: BASE_VERSION)
+        self.module = module
+        self.refused(self.unit.candidates[SYNTHETIC], SYNTHETIC, self.unit.baseline, self.tmp / "out",
+                     "--synthetic", pattern="runtime reports version")
+
+    def test_package_source_links_refuse(self):
+        source = self.tmp / "source"
+        plugin = source / "plugins/computer-use-linux"
+        plugin.mkdir(parents=True)
+        (plugin / "real").write_text("x")
+        os.symlink("real", plugin / "link")
+        with self.assertRaisesRegex(self.module.Refusal, "link"):
+            self.module.read_package_source(source)
+
+
+class ManifestValidationTest(unittest.TestCase):
+    def setUp(self):
+        self.unit = Unit.get()
+        self.module = self.unit.module
+
+    def assertInvalid(self, mutate, pattern):
+        manifest = copy.deepcopy(self.unit.manifest)
+        mutate(manifest)
+        with self.assertRaisesRegex(self.module.Refusal, pattern):
+            self.module.validate_manifest(manifest)
+
+    def entry(self, manifest, role, path):
+        return next(e for e in manifest["packages"][role]["inventory"] if e["path"] == path)
+
+    def test_duplicate_keys_refuse(self):
+        raw = self.unit.manifest_bytes.decode().replace('"schema":', '"schema": "x", "schema":', 1)
+        with self.assertRaisesRegex(self.module.Refusal, "duplicate JSON key"):
+            self.module.load_json_bytes(raw.encode(), "manifest")
+
+    def test_structure_refusals(self):
+        cases = [
+            (lambda m: m.pop("catalog"), "missing"),
+            (lambda m: m.update(extra=1), "unexpected"),
+            (lambda m: m.update(schema="computer-use-linux/release-manifest/v2"), "unsupported manifest schema"),
+            (lambda m: m.update(candidate_commit="abc"), "full commit ID"),
+            (lambda m: m["runtime"].update(size="12"), "size"),
+            (lambda m: m["allocation"].update(synthetic="true"), "boolean"),
+        ]
+        for mutate, pattern in cases:
+            with self.subTest(pattern=pattern):
+                self.assertInvalid(mutate, pattern)
+
+    def test_allocation_refusals(self):
+        self.assertInvalid(lambda m: m["allocation"].update(allocation_receipt_sha256="b" * 64), "synthetic manifest")
+        self.assertInvalid(lambda m: m["allocation"].update(synthetic=False), "disagrees")
+
+        def real_without_receipt(m):
+            for key, value in (("full_version", REAL), ("synthetic", False)):
+                m["allocation"][key] = value
+        self.assertInvalid(real_without_receipt, "allocation receipt and inventory")
+        self.assertInvalid(lambda m: m["allocation"]["routes"].pop("catalog"), "both routes")
+        self.assertInvalid(lambda m: m["allocation"]["routes"]["catalog"].update(identity="computer-use-linux@0.7.10"),
+                           "identity")
+
+    def test_identity_refusals(self):
+        self.assertInvalid(lambda m: m["publication"].update(tag_ref="refs/tags/v0.7.11"), "tag_ref")
+        self.assertInvalid(lambda m: m["runtime"]["asset"].update(
+            download_url=m["runtime"]["asset"]["download_url"].replace("nisavid", "agent-sh")), "runtime asset identity")
+        self.assertInvalid(lambda m: m["runtime"].update(reported_version=BASE_VERSION), "reported version")
+        self.assertInvalid(lambda m: m["catalog"].update(stable_ref="refs/heads/main"), "catalog identity")
+        self.assertInvalid(lambda m: m["publication"].update(source_commit="c" * 40), "not the candidate")
+        self.assertInvalid(lambda m: m["profile"].update(compositor="GNOME Shell"), "KDE KWin")
+
+    def test_asset_refusals(self):
+        self.assertInvalid(lambda m: m["assets"].append(dict(m["assets"][0])), "repeated asset role")
+        self.assertInvalid(lambda m: m["assets"].pop(), "runtime, account ZIP")
+        self.assertInvalid(lambda m: m["assets"][2].update(sha256="d" * 64), "runtime asset differs")
+        self.assertInvalid(lambda m: m["assets"][0].update(name="other.zip"), "wrong name")
+
+    def test_package_refusals(self):
+        self.assertInvalid(lambda m: m["packages"]["catalog"].update(runtime_sha256="e" * 64), "another runtime")
+        self.assertInvalid(lambda m: m["packages"]["catalog"].update(full_version=REAL), "full version differs")
+        self.assertInvalid(lambda m: m["packages"]["account_zip"]["archive"].update(compression="deflated"),
+                           "archive policy")
+        self.assertInvalid(lambda m: self.entry(m, "account_zip", "LICENSE").update(mode="0755"),
+                           "executable entry other than its launcher")
+        self.assertInvalid(lambda m: self.entry(m, "account_zip", "bin/computer-use-linux").update(mode="0644"),
+                           "launcher entry")
+        self.assertInvalid(lambda m: self.entry(m, "account_zip", "bin").update(size=0), "null size")
+        self.assertInvalid(lambda m: self.entry(m, "account_zip", "LICENSE").update(type="symlink"), "unsupported type")
+        self.assertInvalid(lambda m: self.entry(m, "catalog", "plugins/computer-use-linux/LICENSE").update(
+            sha256="f" * 64), "differs from the account ZIP")
+
+    def test_unsafe_and_repeated_paths_refuse(self):
+        for path in ("../escape", "/absolute", "a//b", "a/./b", "a\\b", "trailing/", ""):
+            with self.subTest(path=path):
+                self.assertInvalid(lambda m, p=path: self.entry(m, "account_zip", "LICENSE").update(path=p),
+                                   "unsafe path")
+        self.assertInvalid(lambda m: m["packages"]["account_zip"]["inventory"].append(
+            dict(self.entry(m, "account_zip", "LICENSE"))), "repeats path")
+        self.assertInvalid(lambda m: m["packages"]["account_zip"]["inventory"].remove(
+            self.entry(m, "account_zip", "bin")), "listed parent")
+
+
+class OutputVerificationTest(unittest.TestCase):
+    def setUp(self):
+        self.unit = Unit.get()
+        self.module = self.unit.module
+        self.scratch = tempfile.TemporaryDirectory(prefix="cul-fork-release-verify-")
+        self.addCleanup(self.scratch.cleanup)
+        self.copy = Path(self.scratch.name) / "out"
+        shutil.copytree(self.unit.output, self.copy)
+
+    def assertRejected(self, pattern):
+        with self.assertRaisesRegex(self.module.Refusal, pattern):
+            self.module.verify_outputs(self.unit.manifest, self.copy)
+
+    def rewrite_zip(self, name, change):
+        path = self.copy / name
+        with zipfile.ZipFile(path) as archive:
+            entries = [(info, archive.read(info)) for info in archive.infolist()]
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for info, body in change(entries):
+                archive.writestr(info, body)
+        path.write_bytes(buffer.getvalue())
+
+    def test_tampered_runtime_is_rejected(self):
+        runtime = self.copy / RUNTIME_ASSET
+        runtime.write_bytes(runtime.read_bytes() + b"#")
+        self.assertRejected("differs from the manifest")
+
+    def test_archive_changes_are_rejected_even_with_matching_asset_digests(self):
+        name = f"computer-use-linux-{SYNTHETIC}-account.zip"
+        manifest = copy.deepcopy(self.unit.manifest)
+
+        def add_entry(entries):
+            extra = zipfile.ZipInfo("extra.txt", date_time=(1980, 1, 1, 0, 0, 0))
+            extra.create_system = 3
+            extra.external_attr = (stat.S_IFREG | 0o644) << 16
+            return entries + [(extra, b"x")]
+        self.rewrite_zip(name, add_entry)
+        data = (self.copy / name).read_bytes()
+        for asset in manifest["assets"]:
+            if asset["name"] == name:
+                asset.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        with self.assertRaisesRegex(self.module.Refusal, "contents differ"):
+            self.module.verify_outputs(manifest, self.copy)
+
+    def test_launcher_mode_loss_is_rejected(self):
+        name = f"computer-use-linux-{SYNTHETIC}-account.zip"
+        manifest = copy.deepcopy(self.unit.manifest)
+
+        def drop_exec(entries):
+            for info, body in entries:
+                if info.filename == "bin/computer-use-linux":
+                    info.external_attr = (stat.S_IFREG | 0o644) << 16
+                yield info, body
+        self.rewrite_zip(name, lambda entries: list(drop_exec(entries)))
+        data = (self.copy / name).read_bytes()
+        for asset in manifest["assets"]:
+            if asset["name"] == name:
+                asset.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        with self.assertRaisesRegex(self.module.Refusal, "contents differ"):
+            self.module.verify_outputs(manifest, self.copy)
+
+    def test_missing_bundle_is_rejected(self):
+        (self.copy / f"computer-use-linux-{SYNTHETIC}-catalog.bundle").unlink()
+        self.assertRejected("catalog bundle")
+
+
+# --------------------------------------------------------------------------
+# Runtime version probe
+
+
+ANSWER = ('{"jsonrpc":"2.0","id":1,"result":{"serverInfo":'
+          '{"name":"computer-use-linux","version":"9.9.9"}}}')
+
+
+class RuntimeProbeTest(unittest.TestCase):
+    """The builder's real version probe against small stand-in MCP servers."""
+
+    def setUp(self):
+        self.module = load_builder(BUILDER)
+        scratch = tempfile.TemporaryDirectory(prefix="cul-fork-probe-")
+        self.addCleanup(scratch.cleanup)
+        self.tmp = Path(scratch.name)
+
+    def server(self, body):
+        path = self.tmp / "server"
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return [str(path), "mcp"]
+
+    def probe(self, command, timeout=10):
+        outcome = {}
+
+        def run():
+            try:
+                outcome["version"] = self.module.mcp_server_version(command, {"PATH": "/usr/bin:/bin"}, timeout)
+            except self.module.Refusal as error:
+                outcome["refusal"] = str(error)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(timeout + 20)
+        self.assertFalse(thread.is_alive(), "the version probe hung")
+        return outcome
+
+    def test_a_live_server_is_read_without_waiting_for_it_to_exit(self):
+        # A real MCP server keeps stdin, stdout, and stderr open until stdin closes.
+        command = self.server(f"read -r request\necho starting >&2\nprintf '%s\\n' '{ANSWER}'\ncat >/dev/null\n")
+        self.assertEqual(self.probe(command), {"version": "9.9.9"})
+
+    def test_stderr_beyond_a_pipe_buffer_does_not_stall_the_answer(self):
+        command = self.server("read -r request\nhead -c 300000 /dev/zero | tr '\\0' x >&2\n"
+                              f"printf '%s\\n' '{ANSWER}'\ncat >/dev/null\n")
+        self.assertEqual(self.probe(command), {"version": "9.9.9"})
+
+    def test_an_early_exit_refuses_with_the_server_stderr(self):
+        command = self.server("echo 'no session bus' >&2\nexit 3\n")
+        self.assertIn("no session bus", self.probe(command).get("refusal", ""))
+
+    def test_a_silent_server_refuses_at_the_deadline(self):
+        command = self.server("cat >/dev/null\n")
+        self.assertIn("in time", self.probe(command, timeout=2).get("refusal", ""))
+
+    def test_another_server_name_refuses(self):
+        other = ANSWER.replace('"computer-use-linux"', '"impostor"')
+        command = self.server(f"read -r request\nprintf '%s\\n' '{other}'\ncat >/dev/null\n")
+        self.assertIn("impostor", self.probe(command).get("refusal", ""))
+
+
+# --------------------------------------------------------------------------
+# Launcher
+
+
+class LauncherTest(unittest.TestCase):
+    def setUp(self):
+        self.unit = Unit.get()
+        self.mirror = self.unit.mirror
+        self.scratch = tempfile.TemporaryDirectory(prefix="cul-fork-launcher-")
+        self.addCleanup(self.scratch.cleanup)
+        self.tmp = Path(self.scratch.name)
+        self.digest = hashlib.sha256(STUB_RUNTIME).hexdigest()
+
+    def package(self, kind="account"):
+        destination = self.tmp / f"{kind}-package"
+        if kind == "account":
+            extract_zip(self.unit.output / f"computer-use-linux-{SYNTHETIC}-account.zip", destination)
+            return destination
+        checkout_bundle(self.unit.output / f"computer-use-linux-{SYNTHETIC}-catalog.bundle", destination)
+        return destination / "plugins/computer-use-linux"
+
+    def setup_launch(self, body=STUB_RUNTIME, behavior="ok", omit=(), extra_tools=None, kind="account"):
+        package = self.package(kind)
+        release_id, base = self.mirror.release(body, behavior)
+        tools = make_tools(self.tmp / "tools", omit=omit, extra=extra_tools)
+        home = self.tmp / "home"
+        home.mkdir(exist_ok=True)
+        env = launcher_env(home, self.mirror, base, tools)
+        return package, self.mirror.releases[release_id], env
+
+    def launch(self, package, env, *args):
+        return subprocess.run([str(package / "bin/computer-use-linux"), "probe", *args], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+
+    def cache_dir(self, env):
+        return Path(env["XDG_CACHE_HOME"]) / "computer-use-linux/plugin" / f"sha256-{self.digest}"
+
+    def assertRefused(self, result, env, pattern):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(result.stderr.decode(), pattern)
+        self.assertNotIn(b"stub-runtime", result.stdout)
+        self.assertFalse(Path(env["EXECUTION_MARKER"]).exists(), "an unverified executable ran")
+
+    def test_verified_download_executes_and_caches_by_digest(self):
+        package, release, env = self.setup_launch()
+        result = self.launch(package, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"stub-runtime:probe\n")
+        cached = self.cache_dir(env) / "computer-use-linux"
+        self.assertEqual(cached.read_bytes(), STUB_RUNTIME)
+        self.assertEqual(stat.S_IMODE(cached.stat().st_mode), 0o755)
+        self.assertEqual(release["requests"], [f"/{env['COMPUTER_USE_LINUX_DOWNLOAD_BASE'].split('/')[3]}/release/{RUNTIME_ASSET}"])
+
+    def test_cache_reuse_needs_no_network_or_curl(self):
+        package, release, env = self.setup_launch()
+        self.assertEqual(self.launch(package, env).returncode, 0)
+        release["behavior"] = 503
+        (Path(env["PATH"]) / "curl").unlink()
+        result = self.launch(package, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"stub-runtime:probe\n")
+        self.assertEqual(len(release["requests"]), 1)
+
+    def test_both_packages_share_the_verified_runtime(self):
+        account, release, env = self.setup_launch()
+        catalog = self.package("catalog")
+        self.assertEqual(self.launch(account, env).returncode, 0)
+        release["behavior"] = 503
+        result = self.launch(catalog, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(release["requests"]), 1)
+
+    def test_tampered_cache_is_refused_before_execution_or_network(self):
+        package, release, env = self.setup_launch()
+        self.assertEqual(self.launch(package, env).returncode, 0)
+        (self.cache_dir(env) / "computer-use-linux").write_bytes(MALICIOUS)
+        self.assertRefused(self.launch(package, env), env, "sha256 mismatch in cached runtime")
+        self.assertEqual(len(release["requests"]), 1)
+
+    def test_wrong_bytes_are_refused_and_not_cached(self):
+        package, release, env = self.setup_launch(body=MALICIOUS)
+        self.assertRefused(self.launch(package, env), env, "sha256 mismatch for")
+        self.assertFalse((self.cache_dir(env) / "computer-use-linux").exists())
+
+    def test_unavailable_downloads_never_fall_back(self):
+        for behavior in (404, 503):
+            with self.subTest(behavior=behavior):
+                package, release, env = self.setup_launch(behavior=behavior)
+                self.assertRefused(self.launch(package, env), env, "download failed")
+                self.assertFalse((self.cache_dir(env) / "computer-use-linux").exists())
+                shutil.rmtree(self.tmp / "tools")
+                shutil.rmtree(package.parent if package.name != "account-package" else package)
+
+    def test_pin_defects_are_refused_before_network(self):
+        cases = {
+            "missing": None,
+            "other version": f"0.7.10 {self.digest} {RUNTIME_ASSET}\n",
+            "two records": f"{SYNTHETIC} {self.digest} {RUNTIME_ASSET}\n" * 2,
+            "short digest": f"{SYNTHETIC} {self.digest[:63]} {RUNTIME_ASSET}\n",
+            "uppercase digest": f"{SYNTHETIC} {self.digest.upper()} {RUNTIME_ASSET}\n",
+            "other asset": f"{SYNTHETIC} {self.digest} computer-use-linux-aarch64-unknown-linux-gnu\n",
+            "cosmic helper": f"{SYNTHETIC} {self.digest} computer-use-linux-cosmic-x86_64-unknown-linux-gnu\n",
+            "extra field": f"{SYNTHETIC} {self.digest} {RUNTIME_ASSET} extra\n",
+            "carriage return": f"{SYNTHETIC} {self.digest} {RUNTIME_ASSET}\r\n",
+            "empty": "",
+        }
+        for name, content in cases.items():
+            with self.subTest(case=name):
+                package, release, env = self.setup_launch()
+                pins = package / "release-sha256.txt"
+                if content is None:
+                    pins.unlink()
+                else:
+                    pins.write_text(content)
+                self.assertRefused(self.launch(package, env), env, "pin")
+                self.assertEqual(release["requests"], [])
+                shutil.rmtree(self.tmp / "tools")
+                shutil.rmtree(package)
+
+    def test_launcher_and_pin_versions_must_agree(self):
+        package, release, env = self.setup_launch()
+        launcher = package / "bin/computer-use-linux"
+        launcher.write_text(launcher.read_text().replace(f"version={SYNTHETIC}", "version=0.7.10"))
+        self.assertRefused(self.launch(package, env), env, "another version")
+        self.assertEqual(release["requests"], [])
+
+    def test_non_https_origins_are_refused(self):
+        package, release, env = self.setup_launch()
+        env["COMPUTER_USE_LINUX_DOWNLOAD_BASE"] = f"{self.mirror.http_base}/x/release"
+        self.assertRefused(self.launch(package, env), env, "must use HTTPS")
+        package2, release2, env2 = self.setup_launch(behavior="redirect-http", kind="catalog")
+        self.assertRefused(self.launch(package2, env2), env2, "download failed")
+        self.assertEqual(self.mirror.http_requests, [])
+
+    def test_missing_curl_is_refused(self):
+        package, release, env = self.setup_launch(omit=("curl",))
+        self.assertRefused(self.launch(package, env), env, "curl is required")
+        self.assertEqual(release["requests"], [])
+
+    def test_other_architectures_are_refused(self):
+        fake = b'#!/bin/sh\ncase "$1" in -s) echo Linux ;; *) echo aarch64 ;; esac\n'
+        package, release, env = self.setup_launch(omit=("uname",), extra_tools={"uname": fake})
+        self.assertRefused(self.launch(package, env), env, "x86_64 only")
+        self.assertEqual(release["requests"], [])
+
+    def test_local_test_override_skips_pins_and_network(self):
+        package, release, env = self.setup_launch()
+        (package / "release-sha256.txt").unlink()
+        local = self.tmp / "local-build"
+        local.write_bytes(b'#!/bin/sh\nprintf "local-build:%s\\n" "$*"\n')
+        local.chmod(0o755)
+        env["COMPUTER_USE_LINUX_BIN"] = str(local)
+        result = self.launch(package, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"local-build:probe\n")
+        self.assertEqual(release["requests"], [])
+
+    def test_unused_digests_and_staging_dirs_are_pruned(self):
+        package, release, env = self.setup_launch()
+        self.assertEqual(self.launch(package, env).returncode, 0)
+        root = self.cache_dir(env).parent
+        stale, recent, staging, upstream = (root / f"sha256-{'0' * 64}", root / f"sha256-{'1' * 64}",
+                                            root / ".download.killed", root / "verified-v0.7.10")
+        for directory in (stale, recent, staging, upstream):
+            directory.mkdir()
+        old = time.time() - 40 * 86400
+        for directory in (stale, staging, upstream):
+            os.utime(directory, (old, old))
+        self.assertEqual(self.launch(package, env).returncode, 0)
+        self.assertFalse(stale.exists())
+        self.assertFalse(staging.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(upstream.exists(), "another launcher's cache was pruned")
+        self.assertTrue(self.cache_dir(env).exists())
+
+
+# --------------------------------------------------------------------------
+# Real runtime (opt-in)
+
+
+def mcp_session(command, env, timeout=60):
+    """Initialize an MCP stdio server and list its tools; return (responses, stderr)."""
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                    "clientInfo": {"name": "fork-release-contained-start", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+    ]
+    responses, buffer = {}, b""
+    # A file, not a pipe: the live server holds stderr open and may log freely.
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        try:
+            for message in messages:
+                process.stdin.write((json.dumps(message) + "\n").encode())
+            process.stdin.flush()
+            deadline = time.monotonic() + timeout
+            while len(responses) < 2:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError("MCP server did not answer in time")
+                ready, _, _ = select.select([process.stdout], [], [], remaining)
+                if not ready:
+                    continue
+                chunk = os.read(process.stdout.fileno(), 1 << 20)
+                if not chunk:
+                    process.wait(timeout=10)
+                    errors.seek(0)
+                    raise AssertionError("MCP server exited: " + errors.read().decode("utf-8", "replace")[-2000:])
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    response = json.loads(line)
+                    if "id" in response:
+                        responses[response["id"]] = response
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            process.stdout.close()
+        errors.seek(0)
+        return responses, errors.read().decode("utf-8", "replace")
+
+
+def contained_command(command, home, readonly, env):
+    """Wrap a command in bubblewrap when available: private /tmp, no user home or desktop sockets."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        return command, "environment-scrubbed process (bubblewrap unavailable)"
+    wrapped = [bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
+               "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev",
+               "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind", str(home), str(home)]
+    for name in ("bin", "lib", "lib64", "sbin"):
+        target = Path("/") / name
+        if target.is_symlink():
+            wrapped += ["--symlink", os.readlink(target), str(target)]
+        elif target.exists():
+            wrapped += ["--ro-bind", str(target), str(target)]
+    for path in readonly:
+        wrapped += ["--ro-bind", str(path), str(path)]
+    for key, value in env.items():
+        wrapped += ["--setenv", key, value]
+    return wrapped + ["--", *command], "bubblewrap: private /tmp and /run, read-only system, no user home"
+
+
+@unittest.skipUnless(os.environ.get("FORK_RELEASE_REAL_BUILD") == "1", "set FORK_RELEASE_REAL_BUILD=1")
+class RealBuildTest(unittest.TestCase):
+    """Build the real runtime twice from a synthetic candidate and start it contained."""
+
+    @classmethod
+    def setUpClass(cls):
+        kept = os.environ.get("FORK_RELEASE_EVIDENCE_DIR")
+        cls.temporary = None if kept else tempfile.TemporaryDirectory(prefix="cul-fork-real-")
+        cls.directory = Path(kept or cls.temporary.name)
+        cls.directory.mkdir(parents=True, exist_ok=True)
+        cls.repo, candidates = make_source_repo(cls.directory, [SYNTHETIC])
+        cls.candidate = candidates[SYNTHETIC]
+        cls.baseline = baseline_record(cls.directory, cls.repo, cls.candidate)
+        cls.builder = cls.repo / ".agents/fork-release/build.py"
+        cls.records = {"candidate": cls.candidate, "full_version": SYNTHETIC, "runs": []}
+        for name in ("first", "second"):
+            started = time.monotonic()
+            result = sh(sys.executable, str(cls.builder), "construct", "--source-repo", str(cls.repo),
+                        "--candidate", cls.candidate, "--full-version", SYNTHETIC, "--baseline", str(cls.baseline),
+                        "--synthetic", "--output", str(cls.directory / name))
+            report = json.loads(result.stdout)
+            report["seconds"] = round(time.monotonic() - started, 1)
+            cls.records["runs"].append(report)
+            (cls.directory / f"{name}.construct.stderr").write_bytes(result.stderr)
+        cls.manifest = json.loads((cls.directory / "first/release-manifest.json").read_text())
+
+    @classmethod
+    def tearDownClass(cls):
+        (cls.directory / "evidence.json").write_text(json.dumps(cls.records, indent=2) + "\n")
+        if cls.temporary:
+            cls.temporary.cleanup()
+
+    def test_equivalent_frozen_inputs_reproduce_every_output(self):
+        first, second = self.directory / "first", self.directory / "second"
+        names = sorted(p.name for p in first.iterdir() if not p.name.endswith(".bundle"))
+        self.assertEqual(names, sorted(p.name for p in second.iterdir() if not p.name.endswith(".bundle")))
+        digests = {}
+        for name in names:
+            a, b = (first / name).read_bytes(), (second / name).read_bytes()
+            self.assertEqual(a, b, f"{name} differs between equivalent constructions")
+            digests[name] = hashlib.sha256(a).hexdigest()
+        self.records["reproduced_sha256"] = digests
+        validation = json.loads(sh(sys.executable, str(self.builder), "validate",
+                                   str(second / "release-manifest.json"), "--outputs", str(second)).stdout)
+        self.records["validation"] = validation
+        self.assertEqual(self.manifest["runtime"]["reported_version"], SYNTHETIC)
+        self.assertEqual(self.manifest["build"]["runtime_inputs"]["elf_interpreter"], "/lib64/ld-linux-x86-64.so.2")
+
+    def test_both_packages_start_the_verified_runtime_in_a_contained_environment(self):
+        output = self.directory / "first"
+        mirror = Mirror(self.directory / "tls")
+        self.addCleanup(mirror.close)
+        runtime = (output / RUNTIME_ASSET).read_bytes()
+        release_id, base = mirror.release(runtime)
+        account = self.directory / "start/account"
+        extract_zip(output / f"computer-use-linux-{SYNTHETIC}-account.zip", account)
+        catalog = self.directory / "start/catalog"
+        checkout_bundle(output / f"computer-use-linux-{SYNTHETIC}-catalog.bundle", catalog)
+        home = self.directory / "start/home"
+        for sub in ("cache", "config", "state", "runtime"):
+            (home / sub).mkdir(parents=True, exist_ok=True)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_CACHE_HOME": str(home / "cache"),
+               "XDG_CONFIG_HOME": str(home / "config"), "XDG_STATE_HOME": str(home / "state"),
+               "XDG_RUNTIME_DIR": str(home / "runtime"), "DBUS_SESSION_BUS_ADDRESS": "disabled:",
+               "COMPUTER_USE_LINUX_DOWNLOAD_BASE": base, "CURL_CA_BUNDLE": str(mirror.ca), "LC_ALL": "C"}
+        starts = []
+        for label, launcher in (("account_zip", account / "bin/computer-use-linux"),
+                                ("catalog", catalog / "plugins/computer-use-linux/bin/computer-use-linux"),
+                                ("catalog-offline-cache", catalog / "plugins/computer-use-linux/bin/computer-use-linux")):
+            if label == "catalog-offline-cache":
+                mirror.releases[release_id]["behavior"] = 503
+            command, containment = contained_command(
+                [str(launcher), "mcp"], home, [account, catalog, mirror.ca], env)
+            responses, stderr = mcp_session(command, {} if command[0].endswith("bwrap") else env)
+            info = responses[1]["result"]["serverInfo"]
+            tools = responses[2]["result"]["tools"]
+            self.assertEqual(info["version"], SYNTHETIC)
+            self.assertGreater(len(tools), 10)
+            starts.append({"route": label, "containment": containment, "server_info": info,
+                           "tool_count": len(tools), "launcher_stderr": stderr.strip().splitlines(),
+                           "mirror_requests": len(mirror.releases[release_id]["requests"])})
+        cached = home / "cache/computer-use-linux/plugin" / f"sha256-{self.manifest['runtime']['sha256']}/computer-use-linux"
+        self.assertEqual(hashlib.sha256(cached.read_bytes()).hexdigest(), self.manifest["runtime"]["sha256"])
+        self.assertEqual(len(mirror.releases[release_id]["requests"]), 1)
+        self.records["contained_starts"] = starts
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

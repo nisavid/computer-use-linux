@@ -1,0 +1,24 @@
+{
+  "schema": "computer-use-linux/fork-release-inputs/v1",
+  "repository": "nisavid/computer-use-linux",
+  "rust_toolchain": "1.100.1",
+  "target": "x86_64-unknown-linux-gnu",
+  "profile": {
+    "architecture": "x86_64",
+    "session": "wayland",
+    "compositor": "KDE KWin",
+    "claims": [
+      "native observation",
+      "pointer actions",
+      "literal text",
+      "deliberate key presses",
+      "strict targeting",
+      "cancellation before paste dispatch"
+    ],
+    "limits": [
+      "Each claim requires a passing native receipt bound to this runtime digest.",
+      "GNOME, X11, ARM, COSMIC, and raw-daemon typing are unclaimed.",
+      "No COSMIC helper is distributed; first use requires network access."
+    ]
+  }
+}

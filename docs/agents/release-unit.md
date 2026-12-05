@@ -111,3 +111,83 @@ release unit and relevant dependencies. A changed source, asset, input, or
 procedure invalidates affected evidence. A constructed service, local copied
 client state, authenticated draft download, and anonymous remote install each
 establish their observed scope; none substitutes for another.
+
+## Builder
+
+`.agents/fork-release/build.py` constructs and validates release units for this
+profile. `inputs.json` pins the Rust toolchain, target, and profile claims;
+`launcher.sh` is the package launcher template. It needs Python 3.11 or newer,
+Git, rustup with the pinned toolchain, a C toolchain, and `readelf`.
+
+```sh
+python3 .agents/fork-release/build.py construct --candidate <commit> \
+  --full-version <full-version> --baseline <incorporated-baseline.json> \
+  --synthetic --output <empty-directory>
+python3 .agents/fork-release/build.py validate <directory>/release-manifest.json \
+  --outputs <directory>
+```
+
+A real construction passes `--allocation-receipt <receipt.json>` instead of
+`--synthetic`; `--latest-observation <record.json>` adds the comparison-only
+digest. `construct` builds from the committed builder only. It refuses with exit
+status 2 before writing a manifest when the builder files differ from its
+revision, a version source disagrees with the full version, the baseline binds
+another candidate, divergence digest, or version line, or the runtime's MCP
+`initialize` reports another version. It validates the manifest and every
+output, then writes `release-manifest.json` and its `.sha256` file.
+
+The builder encodes choices this interface leaves open:
+
+- **Identities.** A synthetic full version carries a `-synthetic.<label>`
+  prerelease ahead of any `+from.` suffix, and only `--synthetic` accepts one.
+  A synthetic manifest also has a null `inventory_sha256`; both route results
+  are `synthetic-unallocated`. A real construction consumes a passing
+  `allocation` receipt with a null `manifest_sha256`. Its `identities` must
+  bind `candidate_commit`, `incorporated_baseline_sha256`, `numeric_version`,
+  `full_version`, `inventory_sha256`, and `routes` for exactly `account_zip`
+  and `catalog`.
+- **Bindings.** `divergence_record_sha256` digests `docs/agents/fork-stewardship.md`
+  at the candidate. `procedure_revision` and `build.builder_revision` both name
+  the builder's commit.
+- **Assets.** The runtime keeps upstream's name,
+  `computer-use-linux-x86_64-unknown-linux-gnu`; tag `v<full-version>`
+  distinguishes it, with `+` percent-encoded in the download URL. The packages
+  are `computer-use-linux-<full-version>-account.zip` and
+  `computer-use-linux-<full-version>-catalog.zip`.
+- **Archives.** Entries are stored uncompressed in bytewise path order, with
+  explicit directory entries, 1980-01-01 timestamps, and Unix modes: 0755 for
+  directories and the launcher, 0644 otherwise. Links are rejected. The account
+  ZIP's root is the plugin root. The catalog ZIP's root holds
+  `.claude-plugin/marketplace.json` and `plugins/computer-use-linux/`. Both
+  packages add the repository `LICENSE`.
+- **Catalog commit.** The catalog tree is committed without a parent, by a fixed
+  builder identity at the candidate's commit time. Its message names the
+  candidate and runtime digest. `computer-use-linux-<full-version>-catalog.bundle`
+  carries that commit as `refs/heads/catalog` for a later publication step; it
+  is a construction output, not a release asset.
+- **Reproduction.** Each build uses a fresh Cargo home, `cargo fetch --locked`,
+  then `cargo build --frozen --release`, with remapped source and Cargo paths
+  and `SOURCE_DATE_EPOCH` set to the candidate's commit time. Equal outputs
+  require the same candidate, builder revision, toolchain, and host `cc` and
+  `ld`, whose digests the manifest records.
+
+The packaged launcher accepts one pin record,
+`<full-version> <sha256> computer-use-linux-x86_64-unknown-linux-gnu`, and
+checks it before a download, on cache reuse, and before every execution. It
+downloads over HTTPS only, including redirects, and requires curl. Its cache is
+`${XDG_CACHE_HOME:-$HOME/.cache}/computer-use-linux/plugin/sha256-<digest>/`;
+pruning removes only digests unused for 30 days and abandoned staging
+directories. Two overrides change what a run proves:
+
+- `COMPUTER_USE_LINUX_DOWNLOAD_BASE` replaces only the download origin, as
+  `<base>/<asset>`; the bundled pin still decides. Use it for draft
+  qualification and record it, because it proves nothing about public download.
+- `COMPUTER_USE_LINUX_BIN` executes a local build and skips the pin, download,
+  and cache. Evidence observed through it qualifies neither the launcher nor
+  the released runtime.
+
+`python3 scripts/fork_release_test.py` runs the builder, manifest, output, and
+launcher tests with a stub runtime and a private HTTPS mirror. Set
+`FORK_RELEASE_REAL_BUILD=1` to add two real constructions, their byte
+comparison and validation, and contained starts of both packages;
+`FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps their outputs and `evidence.json`.
