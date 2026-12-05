@@ -21,6 +21,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from urllib.parse import unquote
 
 CASE = @CASE@
@@ -77,6 +78,16 @@ def serve():
         check=True, capture_output=True, text=True, timeout=5)
     socket_address(ast.literal_eval(bus.stdout.strip())[0])
     print("PRIVATE_READY " + CASE, file=sys.stderr, flush=True)
+    if CASE == "hangup":
+        # Hold the sandbox open until the control has sent the hangup and then
+        # writes this file. The harness is still waiting for the first
+        # response, so none of its stop paths is running; its 12-second
+        # watchdog bounds this wait.
+        release = Path("/out/hangup-release")
+        deadline = time.monotonic() + 8
+        while not release.is_file():
+            assert time.monotonic() < deadline, "hangup release never written"
+            time.sleep(0.05)
     if CASE in ("out-links", "out-fifos", "out-dirs"):
         # The host keeps exit, cleanup.json and run.log outside /out; take
         # those names inside /out and try to reach the parent directory.
@@ -314,6 +325,7 @@ def main():
                 "@HOST_NS@", repr(namespaces)).replace("@SENTINEL@", repr(str(sentinel))))
         fake.chmod(0o700)
         evidence = directory / "harness"
+        session = evidence / "session"
         command = ["bash", str(harness), str(fake), str(evidence)]
         (directory / "command.json").write_text(json.dumps(command) + "\n")
         environment = os.environ.copy()
@@ -335,13 +347,17 @@ def main():
                 os.close(fd)
             try:
                 if case == "hangup":
-                    # Hang up the launcher while its sandbox is running.
-                    log_path = evidence / "session" / "server.stderr"
+                    # Hang up the launcher while its sandbox is running. The
+                    # fake holds the sandbox open until the release below.
+                    log_path = session / "server.stderr"
                     for _ in range(600):
                         if log_path.is_file() and "PRIVATE_READY" in log_path.read_text():
                             break
                         time.sleep(0.1)
                     process.send_signal(signal.SIGHUP)
+                    # Only now may the sandbox continue and end; the launcher
+                    # defers the hangup until it does.
+                    (session / "hangup-release").write_text("released\n")
                 code = process.wait(timeout=70)
             except subprocess.TimeoutExpired:
                 code = 124
@@ -352,7 +368,6 @@ def main():
                     pass
                 process.wait(timeout=5)
         (directory / "exit").write_text(str(code) + "\n")
-        session = evidence / "session"
         preflight_path = session / "preflight.json"
         assert preflight_path.is_file(), case + ": preflight evidence missing"
         standard_input = json.loads(preflight_path.read_text()).get("standard_input")
