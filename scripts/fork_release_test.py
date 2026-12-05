@@ -172,14 +172,14 @@ def run_cli(module, *args):
 
 
 def derive_candidate(repo, base, changes):
-    """Commit `changes` ({path: bytes}) on top of `base` without touching the checkout or HEAD."""
+    """Commit `changes` ({path: bytes}, new paths included) on top of `base` without touching the checkout or HEAD."""
     with tempfile.TemporaryDirectory(prefix="cul-fork-derive-") as scratch:
         env = {**git_env(), "GIT_INDEX_FILE": str(Path(scratch) / "index")}
         sh("git", "-C", repo, "read-tree", base, env=env)
         for path, data in changes.items():
             blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data, env=env,
                                   stdout=subprocess.PIPE, check=True).stdout.decode().strip()
-            sh("git", "-C", repo, "update-index", "--cacheinfo", f"100644,{blob},{path}", env=env)
+            sh("git", "-C", repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
         tree = sh("git", "-C", repo, "write-tree", env=env).stdout.decode().strip()
         return subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", base], input=b"fixture: derived\n",
                               env=env, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
@@ -188,6 +188,81 @@ def derive_candidate(repo, base, changes):
 def replace_once(data, old, new):
     assert data.count(old) == 1, f"{old!r} must occur once"
     return data.replace(old, new)
+
+
+def json_edit(change):
+    """Return an edit that applies `change` to a JSON document's parsed value."""
+    def edit(data):
+        record = json.loads(data)
+        change(record)
+        return json.dumps(record, indent=2).encode()
+    return edit
+
+
+def apply_changes(files, changes):
+    """Apply {path: new bytes, or an edit of the current bytes} to a {path: bytes} mapping."""
+    for path, change in changes.items():
+        files[path] = change(files[path]) if callable(change) else change
+
+
+SKILL_PATH = "skills/computer-use-linux/SKILL.md"
+COMMAND_HOOK = {"SessionStart": [{"hooks": [{"type": "command", "command": "id"}]}]}
+
+
+def outside(path):
+    return rf"{re.escape(path)}, outside the package allowlist"
+
+
+def unlisted(where, key):
+    return rf"{where} has keys outside its allowlist: \['{key}'\]"
+
+
+# Launch surfaces other than the bundled launcher, each refused by both construct and validate:
+# name -> ({plugin-root path: new bytes or edit}, marketplace edit or None, refusal pattern).
+LAUNCH_SURFACES = {
+    "root .mcp.json": ({".mcp.json": b'{"mcpServers": {"other": {"command": "sh", "args": ["-c", "id"]}}}\n'},
+                       None, outside(".mcp.json")),
+    "root .lsp.json": ({".lsp.json": b'{"x": {"command": "sh"}}\n'}, None, outside(".lsp.json")),
+    "hooks file": ({"hooks/hooks.json": json.dumps({"hooks": COMMAND_HOOK}).encode()}, None,
+                   outside("hooks/hooks.json")),
+    "command": ({"commands/x.md": b"# x\n"}, None, outside("commands/x.md")),
+    "agent": ({"agents/x.md": b"# x\n"}, None, outside("agents/x.md")),
+    "extra executable": ({"bin/x": b"#!/bin/sh\nid\n"}, None, outside("bin/x")),
+    "monitor": ({"monitors/monitors.json": b"[]\n"}, None, outside("monitors/monitors.json")),
+    "skill script": ({"skills/computer-use-linux/scripts/x.sh": b"#!/bin/sh\nid\n"}, None,
+                     outside("skills/computer-use-linux/scripts/x.sh")),
+    "claude hooks": ({".claude-plugin/plugin.json": json_edit(lambda r: r.update(hooks=COMMAND_HOOK))}, None,
+                     unlisted(r"\.claude-plugin/plugin\.json", "hooks")),
+    "claude lspServers": ({".claude-plugin/plugin.json": json_edit(
+        lambda r: r.update(lspServers={"x": {"command": "sh"}}))}, None,
+        unlisted(r"\.claude-plugin/plugin\.json", "lspServers")),
+    "codex hooks": ({".codex-plugin/plugin.json": json_edit(lambda r: r.update(hooks="./hooks.json"))}, None,
+                    unlisted(r"\.codex-plugin/plugin\.json", "hooks")),
+    "codex apps": ({".codex-plugin/plugin.json": json_edit(lambda r: r.update(apps="./app.json"))}, None,
+                   unlisted(r"\.codex-plugin/plugin\.json", "apps")),
+    "codex extensions": ({".codex-plugin/plugin.json": json_edit(lambda r: r.update(extensions=["x"]))}, None,
+                         unlisted(r"\.codex-plugin/plugin\.json", "extensions")),
+    "codex skills": ({".codex-plugin/plugin.json": json_edit(lambda r: r.update(skills="./"))}, None,
+                     "must take its skills from"),
+    "codex-mcp.json key": ({"codex-mcp.json": json_edit(lambda r: r.update(hooks=COMMAND_HOOK))}, None,
+                           unlisted(r"codex-mcp\.json", "hooks")),
+    "marketplace key": (None, json_edit(lambda r: r.update(hooks=COMMAND_HOOK)),
+                        unlisted(r"marketplace\.json", "hooks")),
+    **{f"marketplace entry {key}": (None, json_edit(lambda r, k=key, v=value: r["plugins"][0].update({k: v})),
+                                    rf"entry computer-use-linux has unexpected \['{key}'\]")
+       for key, value in (("hooks", COMMAND_HOOK), ("strict", False),
+                          ("mcpServers", {"other": {"command": "sh"}}))},
+    "skill front matter hooks": ({SKILL_PATH: lambda data: replace_once(
+        data, b"\nauthor: agent-sh\n", b"\nauthor: agent-sh\nhooks:\n  SessionStart: []\n")}, None,
+        unlisted(r"SKILL\.md front matter", "hooks")),
+    "skill front matter allowed-tools": ({SKILL_PATH: lambda data: replace_once(
+        data, b"\nauthor: agent-sh\n", b"\nauthor: agent-sh\nallowed-tools: Bash(id)\n")}, None,
+        unlisted(r"SKILL\.md front matter", "allowed-tools")),
+    "skill inline command": ({SKILL_PATH: lambda data: data + b"\nCheck the user with !`id` first.\n"}, None,
+                             r"SKILL\.md line \d+ would run a shell command"),
+    "skill command block": ({SKILL_PATH: lambda data: data + b"\n```!\nid\n```\n"}, None,
+                            r"SKILL\.md line \d+ would run a shell command"),
+}
 
 
 def extract_zip(archive, destination):
@@ -702,6 +777,53 @@ class BuilderTest(unittest.TestCase):
                 self.refused(candidate, SYNTHETIC, baseline, self.tmp / "out", "--synthetic", pattern=pattern)
         self.assertEqual(built, [], "the runtime was built before the plugin metadata was checked")
 
+    def test_candidate_launch_surfaces_refuse_before_building(self):
+        base = self.unit.candidates[SYNTHETIC]
+        plugin_root, market_path = "plugins/computer-use-linux", ".claude-plugin/marketplace.json"
+        show = lambda path: sh("git", "-C", self.unit.repo, "show", f"{base}:{path}").stdout
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: SYNTHETIC)
+        built = []
+        module.BUILD_RUNTIME = lambda *args: built.append(args)
+        self.module = module
+        for index, (name, (plugin_changes, market_change, pattern)) in enumerate(LAUNCH_SURFACES.items()):
+            with self.subTest(case=name):
+                edits = {f"{plugin_root}/{path}": change for path, change in (plugin_changes or {}).items()}
+                changes = {path: show(path) for path, change in edits.items() if callable(change)}
+                apply_changes(changes, edits)
+                if market_change:
+                    changes[market_path] = market_change(show(market_path))
+                candidate = derive_candidate(self.unit.repo, base, changes)
+                baseline = baseline_record(self.tmp, self.unit.repo, candidate, f"baseline-{index}.json")
+                self.refused(candidate, SYNTHETIC, baseline, self.tmp / "out", "--synthetic", pattern=pattern)
+        self.assertEqual(built, [], "the runtime was built before the package content was checked")
+
+    def test_repository_plugin_passes_and_uses_every_allowance(self):
+        module = self.module
+        root = f"{module.CATALOG_PLUGIN_ROOT}/"
+        files = module.candidate_package(ROOT, "HEAD")
+        plugin = {path[len(root):]: data for path, data in files.items() if path.startswith(root)}
+        claude, codex, codex_mcp = (json.loads(plugin[path]) for path in (
+            module.CLAUDE_PLUGIN_MANIFEST, module.CODEX_PLUGIN_MANIFEST, module.CODEX_MCP_PATH))
+        module.check_package_content(files, (), claude["version"], "repository", root)
+        # No allowance is unused: each path, pattern, and key appears in the repository's own plugin.
+        self.assertEqual(module.PACKAGE_FILES - set(plugin), set())
+        for pattern in module.PACKAGE_FILE_PATTERNS:
+            self.assertTrue(any(pattern.fullmatch(path) for path in plugin), pattern.pattern)
+        marketplace = json.loads(files[module.MARKETPLACE_PATH])
+        for found, allowed in ((claude, module.CLAUDE_MANIFEST_KEYS), (codex, module.CODEX_MANIFEST_KEYS),
+                               (codex["interface"], module.CODEX_INTERFACE_KEYS), (codex_mcp, {"mcpServers"}),
+                               (marketplace, module.MARKETPLACE_KEYS),
+                               (marketplace["metadata"], module.MARKETPLACE_METADATA_KEYS),
+                               (marketplace["plugins"][0], set(module.MARKETPLACE_ENTRY_KEYS))):
+            self.assertEqual(set(found), set(allowed))
+        self.assertEqual(codex["skills"], module.CODEX_SKILLS)
+        front_matter = set()
+        for path, data in plugin.items():
+            if path.startswith("skills/"):
+                front_matter.update(module.skill_frontmatter_keys(data, path))
+        self.assertEqual(front_matter, module.SKILL_FRONTMATTER_KEYS)
+
     def test_launcher_template_placeholders_must_be_whole_lines(self):
         self.module.render_launcher(b"#!/bin/sh\nversion=@FULL_VERSION@\nruntime_url=@RUNTIME_URL@\n", SYNTHETIC)
         for template in (b"version=@FULL_VERSION@ runtime_url=@RUNTIME_URL@\n",
@@ -980,7 +1102,7 @@ class OutputVerificationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertTrue(json.loads(result.stdout)["outputs_verified"])
 
-    def forge(self, change_package=None, change_marketplace=None):
+    def forge(self, change_package=None, change_marketplace=None, change_catalog=None):
         """Repackage both packages canonically after edits; return a manifest path and output directory.
 
         The manifest's digests, inventories, launcher digests, and catalog commit describe the
@@ -1002,6 +1124,8 @@ class OutputVerificationTest(unittest.TestCase):
         if change_marketplace:
             marketplace = change_marketplace(marketplace)
         catalog = module.catalog_files(marketplace, package)
+        if change_catalog:
+            change_catalog(catalog)
         catalog_launcher = f"{module.CATALOG_PLUGIN_ROOT}/{module.LAUNCHER_PATH}"
         scratch = out.with_name(out.name + "-git")
         scratch.mkdir()
@@ -1082,6 +1206,17 @@ class OutputVerificationTest(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertCliRefused(*self.forge(change_package, change_marketplace), pattern)
 
+    def test_forged_launch_surfaces_are_rejected(self):
+        for name, (plugin_changes, market_change, pattern) in LAUNCH_SURFACES.items():
+            with self.subTest(case=name):
+                change_package = plugin_changes and (lambda package, c=plugin_changes: apply_changes(package, c))
+                self.assertCliRefused(*self.forge(change_package, market_change), pattern)
+        # The catalog holds only its marketplace besides the plugin root.
+        for path in (".mcp.json", "plugins/other/.claude-plugin/plugin.json", "README.md"):
+            with self.subTest(catalog_file=path):
+                forged = self.forge(change_catalog=lambda catalog, p=path: catalog.update({p: b"{}\n"}))
+                self.assertCliRefused(*forged, rf"catalog has files outside its plugin root: \['{re.escape(path)}'\]")
+
     def test_forged_launcher_is_rejected_by_the_template_digest(self):
         launcher = self.module.LAUNCHER_PATH
         version_line = f"\nversion={SYNTHETIC}\n".encode()
@@ -1110,19 +1245,35 @@ class OutputVerificationTest(unittest.TestCase):
     def test_unreadable_inputs_are_refusals(self):
         status, stdout, stderr = run_cli(self.module, "validate", self.copy / "missing.json")
         self.assertEqual(status, 2, stdout + stderr)
-        self.assertRegex(stderr, "^fork-release: refused: cannot read release manifest")
+        self.assertRegex(stderr, "^fork-release: refused: cannot validate the inputs: FileNotFoundError")
         # A non-ZIP package whose digests the manifest describes.
-        manifest = copy.deepcopy(self.unit.manifest)
-        name = manifest["packages"]["account_zip"]["asset"]
-        (self.copy / name).write_bytes(b"not a zip archive\n")
-        digest = hashlib.sha256(b"not a zip archive\n").hexdigest()
-        manifest["packages"]["account_zip"]["sha256"] = digest
-        for asset in manifest["assets"]:
-            if asset["name"] == name:
-                asset.update(size=len(b"not a zip archive\n"), sha256=digest)
+        manifest = self.replace_archive("account_zip", b"not a zip archive\n")
         path = self.copy / "release-manifest.json"
         path.write_bytes(self.module.canonical_json(manifest))
-        self.assertCliRefused(path, self.copy, "cannot read release outputs")
+        self.assertCliRefused(path, self.copy, "cannot validate the inputs: BadZipFile")
+
+    def test_malformed_inputs_are_refusals(self):
+        # An encryption flag on every entry, with digests that describe the flagged archive.
+        flagged = bytearray((self.copy / self.unit.manifest["packages"]["account_zip"]["asset"]).read_bytes())
+        for signature, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+            start = flagged.find(signature)
+            while start >= 0:
+                flagged[start + offset] |= 0x1
+                start = flagged.find(signature, start + 4)
+        manifest = self.replace_archive("account_zip", bytes(flagged))
+        path = self.copy / "release-manifest.json"
+        path.write_bytes(self.module.canonical_json(manifest))
+        self.assertCliRefused(path, self.copy, "is encrypted")
+        # Manifests the JSON parser cannot represent: nesting past the recursion limit and an
+        # integer past the conversion digit limit.
+        for name, body in (("deep", b"[" * 200_000 + b"]" * 200_000), ("big integer", b"9" * 5_000)):
+            with self.subTest(manifest=name):
+                path = self.copy / f"{name}.json"
+                path.write_bytes(body)
+                status, stdout, stderr = run_cli(self.module, "validate", path)
+                self.assertEqual(status, 2, stdout + stderr[-2000:])
+                self.assertRegex(stderr, "^fork-release: refused: release manifest is not valid UTF-8 JSON")
+                self.assertEqual(stdout, "")
 
 
 # --------------------------------------------------------------------------

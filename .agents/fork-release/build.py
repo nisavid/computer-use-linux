@@ -53,17 +53,33 @@ MARKETPLACE_SOURCE = f"./{CATALOG_PLUGIN_ROOT}"
 CLAUDE_PLUGIN_MANIFEST = ".claude-plugin/plugin.json"
 CODEX_PLUGIN_MANIFEST = ".codex-plugin/plugin.json"
 CODEX_MCP_PATH = "codex-mcp.json"
-VERSION_SOURCES = (
-    ("Cargo.toml", "cargo"),
-    ("package.json", "json:version"),
-    (f"{PLUGIN_SOURCE}/{CLAUDE_PLUGIN_MANIFEST}", "json:version"),
-    (f"{PLUGIN_SOURCE}/{CODEX_PLUGIN_MANIFEST}", "json:version"),
-    (MARKETPLACE_PATH, "marketplace"),
-)
+# Version sources outside the package; check_package_content checks the packaged ones.
+VERSION_SOURCES = (("Cargo.toml", "cargo"), ("package.json", "json:version"))
 # The packaged MCP servers start the bundled launcher and nothing else.
 CLAUDE_MCP_SERVERS = {PLUGIN_NAME: {"command": "${CLAUDE_PLUGIN_ROOT}/" + LAUNCHER_PATH, "args": ["mcp"]}}
 CODEX_MCP_REFERENCE = f"./{CODEX_MCP_PATH}"
 CODEX_MCP_LAUNCH = {"command": f"./{LAUNCHER_PATH}", "args": ["mcp"], "cwd": "."}
+# Closed package-content allowlists, owned by check_package_content. Anything a host could load
+# besides these (a root .mcp.json or .lsp.json, hooks/, commands/, agents/, another manifest key,
+# a skill hook or shell command) is refused, so a package starts only its bundled launcher.
+# Paths are relative to the plugin root: the account ZIP root and the catalog's CATALOG_PLUGIN_ROOT.
+SKILL_DIR = "skills/computer-use-linux"
+PACKAGE_FILES = frozenset({CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST, CODEX_MCP_PATH, LAUNCHER_PATH, PIN_PATH,
+                           LICENSE_PATH, f"{SKILL_DIR}/SKILL.md"})
+PACKAGE_FILE_PATTERNS = (re.compile(rf"{re.escape(SKILL_DIR)}/references/[A-Za-z0-9][A-Za-z0-9._-]*\.md"),)
+CLAUDE_MANIFEST_KEYS = frozenset({"author", "description", "homepage", "keywords", "license", "mcpServers", "name",
+                                  "repository", "version"})
+CODEX_MANIFEST_KEYS = CLAUDE_MANIFEST_KEYS | {"interface", "skills"}
+CODEX_INTERFACE_KEYS = frozenset({"capabilities", "category", "defaultPrompt", "developerName", "displayName",
+                                  "longDescription", "shortDescription", "websiteURL"})
+CODEX_SKILLS = "./skills/"
+MARKETPLACE_KEYS = frozenset({"metadata", "name", "owner", "plugins"})
+MARKETPLACE_METADATA_KEYS = frozenset({"description"})
+MARKETPLACE_ENTRY_KEYS = ("category", "description", "name", "source", "version")
+SKILL_FRONTMATTER_KEYS = frozenset({"name", "description", "author", "license", "platforms", "compatibility"})
+FRONTMATTER_KEY = re.compile(r"([A-Za-z0-9_-]+):(?:\s|$)")
+SKILL_COMMAND = re.compile(r"(?:^|\s)!`")
+SKILL_COMMAND_FENCE = re.compile(r"\s*(?:`{3,}|~{3,})\s*!")
 # Archive construction inputs, declared in every package record.
 ARCHIVE_POLICY = {
     "format": "zip",
@@ -121,7 +137,9 @@ def load_json_bytes(data, what):
     try:
         text = data.decode("utf-8")
         return json.loads(text, object_pairs_hook=reject_duplicates)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    # ValueError covers undecodable bytes, malformed JSON, and integers past the digit limit;
+    # RecursionError, nesting too deep to parse.
+    except (ValueError, RecursionError) as error:
         raise Refusal(f"{what} is not valid UTF-8 JSON: {error}") from None
 
 
@@ -273,42 +291,94 @@ def read_source_version(repo, commit, path, kind):
         require(match is not None, "Cargo.toml has no package version")
         return match.group(1)
     record = load_json_bytes(data, path)
-    if kind == "marketplace":
-        return marketplace_entry(record, path).get("version")
     require(isinstance(record, dict), f"{path} must be a JSON object")
     return record.get("version")
 
 
-def marketplace_entry(record, where):
-    """Return the marketplace's one plugin entry, which must route to the catalog's plugin root."""
-    plugins = record.get("plugins") if isinstance(record, dict) else None
-    require(isinstance(plugins, list) and len(plugins) == 1 and isinstance(plugins[0], dict)
-            and plugins[0].get("name") == PLUGIN_NAME, f"{where} must list exactly one plugin, {PLUGIN_NAME}")
-    entry = plugins[0]
-    require(entry.get("source") == MARKETPLACE_SOURCE,
-            f"{where} must route {PLUGIN_NAME} to source {MARKETPLACE_SOURCE!r}, not {entry.get('source')!r}")
-    return entry
+def require_known_keys(record, allowed, where):
+    require(isinstance(record, dict), f"{where} must be a JSON object")
+    extra = sorted(set(record) - set(allowed))
+    require(not extra, f"{where} has keys outside its allowlist: {extra}")
 
 
-def check_plugin_metadata(files, full_version, where):
-    """Require the plugin manifests to name this plugin at this version and start the bundled launcher.
+def skill_frontmatter_keys(data, where):
+    """Return a skill file's front matter keys after refusing what could run a command.
 
-    `files` maps paths relative to the plugin root to their bytes.
+    Front matter is parsed conservatively, without YAML: top-level keys are unindented `key:` lines
+    up to the closing `---`, and indented lines continue the key above. Anything else is refused.
     """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refusal(f"{where} is not UTF-8") from None
+    lines = text.split("\n")
+    for number, line in enumerate(lines, 1):
+        require(SKILL_COMMAND.search(line) is None and SKILL_COMMAND_FENCE.match(line) is None,
+                f"{where} line {number} would run a shell command")
+    keys = []
+    if lines[0].rstrip() != "---":
+        # Text that opens like front matter later, or behind a byte-order mark, is ambiguous.
+        require(not text.lstrip().startswith(("---", "\ufeff")), f"{where} has front matter that cannot be parsed")
+        return keys
+    for number, line in enumerate(lines[1:], 2):
+        if line.rstrip() == "---":
+            break
+        if not line.strip() or (line.startswith(" ") and keys):
+            continue
+        match = FRONTMATTER_KEY.match(line)
+        require(match is not None, f"{where} front matter line {number} is not a top-level `key:` line")
+        require(match.group(1) not in keys, f"{where} front matter repeats {match.group(1)!r}")
+        keys.append(match.group(1))
+    else:
+        raise Refusal(f"{where} front matter has no closing ---")
+    extra = sorted(set(keys) - SKILL_FRONTMATTER_KEYS)
+    require(not extra, f"{where} front matter has keys outside its allowlist: {extra}")
+    return keys
+
+
+def check_package_content(files, directories, full_version, where, root=""):
+    """Enforce the closed package-content policy on one package; raise Refusal.
+
+    `files` maps package paths to bytes and `directories` lists the package's directory paths.
+    `root` is "" for the account ZIP, and for the catalog its plugin root with a trailing "/";
+    the catalog's only other file is its marketplace. The plugin manifests must name this plugin at
+    this version and start only the bundled launcher, and nothing outside the allowlists may be
+    packaged, so no other launch surface can load.
+    """
+    plugin = {path[len(root):]: data for path, data in files.items() if path.startswith(root)}
+    if root:
+        require(MARKETPLACE_PATH in files, f"{where} lacks {MARKETPLACE_PATH}")
+    others = sorted(set(files) - {root + path for path in plugin} - {MARKETPLACE_PATH})
+    require(not others, f"{where} has files outside its plugin root: {others}")
+    for path in sorted(plugin):
+        require(path in PACKAGE_FILES or any(pattern.fullmatch(path) for pattern in PACKAGE_FILE_PATTERNS),
+                f"{where} has {root}{path}, outside the package allowlist")
+    for directory in directories:
+        require(any(path.startswith(directory + "/") for path in files),
+                f"{where} has directory {directory}, which holds no allowed file")
+
     records = {}
     for path in (CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST, CODEX_MCP_PATH):
-        require(path in files, f"{where} lacks {path}")
-        records[path] = load_json_bytes(files[path], f"{where} {path}")
-        require(isinstance(records[path], dict), f"{where} {path} must be a JSON object")
+        require(path in plugin, f"{where} lacks {root}{path}")
+        records[path] = load_json_bytes(plugin[path], f"{where} {root}{path}")
+    for path, allowed in ((CLAUDE_PLUGIN_MANIFEST, CLAUDE_MANIFEST_KEYS), (CODEX_PLUGIN_MANIFEST, CODEX_MANIFEST_KEYS),
+                          (CODEX_MCP_PATH, {"mcpServers"})):
+        require_known_keys(records[path], allowed, f"{where} {root}{path}")
     for path in (CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST):
         record = records[path]
         require(record.get("name") == PLUGIN_NAME and record.get("version") == full_version,
-                f"{where} {path} names {record.get('name')!r} {record.get('version')!r}, "
+                f"{where} {root}{path} names {record.get('name')!r} {record.get('version')!r}, "
                 f"not {PLUGIN_NAME!r} {full_version!r}")
-    require(records[CLAUDE_PLUGIN_MANIFEST].get("mcpServers") == CLAUDE_MCP_SERVERS,
-            f"{where} {CLAUDE_PLUGIN_MANIFEST} must start only the bundled launcher")
-    require(records[CODEX_PLUGIN_MANIFEST].get("mcpServers") == CODEX_MCP_REFERENCE,
-            f"{where} {CODEX_PLUGIN_MANIFEST} must take its MCP servers from {CODEX_MCP_REFERENCE}")
+    claude, codex = records[CLAUDE_PLUGIN_MANIFEST], records[CODEX_PLUGIN_MANIFEST]
+    require(claude.get("mcpServers") == CLAUDE_MCP_SERVERS,
+            f"{where} {root}{CLAUDE_PLUGIN_MANIFEST} must start only the bundled launcher")
+    require(codex.get("mcpServers") == CODEX_MCP_REFERENCE,
+            f"{where} {root}{CODEX_PLUGIN_MANIFEST} must take its MCP servers from {CODEX_MCP_REFERENCE}")
+    require(codex.get("skills") == CODEX_SKILLS,
+            f"{where} {root}{CODEX_PLUGIN_MANIFEST} must take its skills from {CODEX_SKILLS}")
+    if "interface" in codex:
+        require_known_keys(codex["interface"], CODEX_INTERFACE_KEYS,
+                           f"{where} {root}{CODEX_PLUGIN_MANIFEST} interface")
     servers = records[CODEX_MCP_PATH].get("mcpServers")
     server = servers.get(PLUGIN_NAME) if isinstance(servers, dict) and set(servers) == {PLUGIN_NAME} else None
     # Besides the launch itself, only the names of host variables to pass through; no fixed values.
@@ -316,7 +386,54 @@ def check_plugin_metadata(files, full_version, where):
     require(isinstance(server, dict) and set(server) == {*CODEX_MCP_LAUNCH, "env_vars"}
             and {key: server[key] for key in CODEX_MCP_LAUNCH} == CODEX_MCP_LAUNCH
             and isinstance(passed, list) and all(isinstance(name, str) for name in passed),
-            f"{where} {CODEX_MCP_PATH} must start only the bundled launcher")
+            f"{where} {root}{CODEX_MCP_PATH} must start only the bundled launcher")
+
+    if root:
+        market_where = f"{where} {MARKETPLACE_PATH}"
+        marketplace = load_json_bytes(files[MARKETPLACE_PATH], market_where)
+        require_known_keys(marketplace, MARKETPLACE_KEYS, market_where)
+        if "metadata" in marketplace:
+            require_known_keys(marketplace["metadata"], MARKETPLACE_METADATA_KEYS, f"{market_where} metadata")
+        plugins = marketplace.get("plugins")
+        require(isinstance(plugins, list) and len(plugins) == 1 and isinstance(plugins[0], dict)
+                and plugins[0].get("name") == PLUGIN_NAME,
+                f"{market_where} must list exactly one plugin, {PLUGIN_NAME}")
+        entry = plugins[0]
+        check_keys(entry, MARKETPLACE_ENTRY_KEYS, f"{market_where} entry {PLUGIN_NAME}")
+        require(entry["source"] == MARKETPLACE_SOURCE,
+                f"{market_where} must route {PLUGIN_NAME} to source {MARKETPLACE_SOURCE!r}, not {entry['source']!r}")
+        require(entry["version"] == full_version,
+                f"{market_where} lists version {entry['version']!r}, not {full_version!r}")
+
+    for path in sorted(plugin):
+        if path.startswith("skills/"):
+            skill_frontmatter_keys(plugin[path], f"{where} {root}{path}")
+
+
+def candidate_package(repo, candidate):
+    """Return the catalog files a construction of `candidate` packages, read from raw Git blobs.
+
+    The builder later replaces the launcher and pin bodies; plugin_package adds LICENSE as it does then.
+    """
+    listing = git(repo, "ls-tree", "-r", "-z", "--full-tree", candidate, "--", PLUGIN_SOURCE)
+    oids = {}
+    for record in filter(None, listing.split(b"\0")):
+        meta, raw_path = record.split(b"\t", 1)
+        mode, _, oid = meta.decode("ascii").split()
+        try:
+            path = raw_path.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Refusal(f"candidate path is not UTF-8: {raw_path!r}") from None
+        if not path.startswith(PLUGIN_SOURCE + "/"):
+            continue
+        require(mode in ("100644", "100755"), f"candidate {path} is not a regular file")
+        oids[path[len(PLUGIN_SOURCE) + 1:]] = oid
+    require(oids, f"candidate lacks {PLUGIN_SOURCE}")
+    bodies = read_blobs(repo, oids.values(), None)
+    source = {path: bodies[oid] for path, oid in oids.items()}
+    package = plugin_package(source, show_blob(repo, candidate, LICENSE_PATH),
+                             source.get(LAUNCHER_PATH), source.get(PIN_PATH))
+    return catalog_files(show_blob(repo, candidate, MARKETPLACE_PATH), package)
 
 
 def cargo_lock_version(repo, commit):
@@ -337,9 +454,8 @@ def check_candidate(repo, candidate, full_version):
         require(found == full_version, f"{path} version {found!r} != full version {full_version!r}")
     found = cargo_lock_version(repo, candidate)
     require(found == full_version, f"Cargo.lock version {found!r} != full version {full_version!r}")
-    plugin_files = {path: show_blob(repo, candidate, f"{PLUGIN_SOURCE}/{path}")
-                    for path in (CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST, CODEX_MCP_PATH)}
-    check_plugin_metadata(plugin_files, full_version, f"candidate {PLUGIN_SOURCE}")
+    check_package_content(candidate_package(repo, candidate), (), full_version, "candidate",
+                          f"{CATALOG_PLUGIN_ROOT}/")
     return {
         "tree": git_text(repo, "rev-parse", f"{candidate}^{{tree}}"),
         "commit_time": int(git_text(repo, "show", "-s", "--format=%ct", candidate)),
@@ -1222,6 +1338,8 @@ def zip_inventory(path):
         # policy by comparing the archive with the canonical zip_bytes encoding.
         require(len(names) == len(set(names)), f"{path.name} repeats an entry")
         for info in archive.infolist():
+            require(not info.flag_bits & 0x1, f"{path.name} entry {info.filename!r} is encrypted")
+        for info in archive.infolist():
             directory = info.filename.endswith("/")
             name = info.filename[:-1] if directory else info.filename
             mode = info.external_attr >> 16
@@ -1273,14 +1391,9 @@ def verify_outputs(manifest, output):
                 f"package {role} launcher is not the launcher template rendered for {full_version}")
         launcher_expected = launcher_expected or launcher
         require(launcher == launcher_expected, "packages carry different launchers")
-        prefix = package["launcher_path"][:-len(LAUNCHER_PATH)]
-        plugin_files = {path[len(prefix):]: body for path, body in data.items() if path.startswith(prefix)}
-        check_plugin_metadata(plugin_files, full_version, f"package {role}")
-        if role == "catalog":
-            marketplace = load_json_bytes(data[MARKETPLACE_PATH], f"package {role} {MARKETPLACE_PATH}")
-            entry = marketplace_entry(marketplace, f"package {role} {MARKETPLACE_PATH}")
-            require(entry.get("version") == full_version,
-                    f"package {role} {MARKETPLACE_PATH} lists version {entry.get('version')!r}, not {full_version!r}")
+        directories = [entry["path"] for entry in entries if entry["type"] == "directory"]
+        check_package_content(data, directories, full_version, f"package {role}",
+                              package["launcher_path"][:-len(LAUNCHER_PATH)])
     bundle = output / f"computer-use-linux-{full_version}-catalog.bundle"
     require(bundle.is_file(), "missing catalog bundle")
     with tempfile.TemporaryDirectory(prefix="cul-catalog-verify-") as scratch:
@@ -1317,17 +1430,16 @@ def verify_outputs(manifest, output):
 
 
 def validate(args):
-    # Unreadable inputs are rejections too: report them as refusals, not tracebacks.
+    # Every failure is a rejection: unreadable or malformed inputs refuse too, never as a traceback.
     try:
         manifest, data = load_json_file(args.manifest, "release manifest")
-    except OSError as error:
-        raise Refusal(f"cannot read release manifest: {error}") from None
-    validate_manifest(manifest)
-    if args.outputs:
-        try:
+        validate_manifest(manifest)
+        if args.outputs:
             verify_outputs(manifest, args.outputs)
-        except (OSError, zipfile.BadZipFile, UnicodeDecodeError) as error:
-            raise Refusal(f"cannot read release outputs: {error}") from None
+    except Refusal:
+        raise
+    except Exception as error:
+        raise Refusal(f"cannot validate the inputs: {type(error).__name__}: {error}") from None
     print(json.dumps({
         "status": "valid",
         "manifest_sha256": sha256_bytes(data),

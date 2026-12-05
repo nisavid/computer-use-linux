@@ -131,24 +131,73 @@ A real construction passes `--allocation-receipt <receipt.json>` instead of
 `--synthetic`; `--latest-observation <record.json>` adds the comparison-only
 digest. `construct` builds from the committed builder only. It refuses with exit
 status 2 before writing a manifest when the builder files differ from its
-revision, a version source disagrees with the full version, the marketplace
-does not list exactly one plugin, `computer-use-linux` with source
-`./plugins/computer-use-linux`, a plugin manifest names another plugin or an
-MCP server that does not start the bundled launcher, the baseline binds another
-candidate, divergence digest, or version line, or the runtime's MCP
-`initialize` reports another version. It validates the manifest and every
-output, then writes `release-manifest.json` and its `.sha256` file.
+revision, `Cargo.toml`, `Cargo.lock`, or `package.json` disagrees with the full
+version, the candidate's plugin source or marketplace breaks the
+package-content policy below, the baseline binds another candidate, divergence
+digest, or version line, a real allocation receipt does not match the
+construction, or the runtime's MCP `initialize` reports another version. Every
+refusal in that list except the last comes before the build. It validates the
+manifest and every output, then writes `release-manifest.json` and its
+`.sha256` file.
 
-`validate` exits 2 on any refusal, unreadable input included. With `--outputs`
-it checks each output against the manifest: asset digests, canonical archives,
-the pin, both plugin manifests and `codex-mcp.json` in each package, the
-catalog's marketplace entry, and the launcher. With its one `version=` line and
+`construct` (on the candidate, before it builds, and on its outputs) and
+`validate --outputs` enforce one closed package-content policy, so a package can
+start nothing but its bundled launcher. Paths are relative to the plugin root:
+the account ZIP's root and the catalog's `plugins/computer-use-linux/`.
+
+- **Files.** Only `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`,
+  `codex-mcp.json`, `bin/computer-use-linux`, `release-sha256.txt`, `LICENSE`,
+  `skills/computer-use-linux/SKILL.md`, and
+  `skills/computer-use-linux/references/<name>.md`, where `<name>` starts with
+  a letter or digit and holds only letters, digits, `.`, `_`, and `-`.
+  Directories appear only as parents of these files. Besides its plugin root,
+  the catalog holds only `.claude-plugin/marketplace.json`. Any other path is
+  refused, among them `.mcp.json`, `.lsp.json`, `hooks/`, `commands/`,
+  `agents/`, `monitors/`, `output-styles/`, another `bin/` file, and any
+  non-Markdown file under `skills/`. The builder renders the launcher and pin
+  and adds `LICENSE`, so the candidate's plugin source must hold the first two
+  and must not hold `LICENSE`.
+- **Plugin manifests.** Both name `computer-use-linux` at the full version.
+  `.claude-plugin/plugin.json` has no keys besides `author`, `description`,
+  `homepage`, `keywords`, `license`, `mcpServers`, `name`, `repository`, and
+  `version`, and its `mcpServers` starts only the bundled launcher.
+  `.codex-plugin/plugin.json` may add only `interface` and `skills`; `skills`
+  is `./skills/`, `mcpServers` is `./codex-mcp.json`, and `interface` has no
+  keys besides `capabilities`, `category`, `defaultPrompt`, `developerName`,
+  `displayName`, `longDescription`, `shortDescription`, and `websiteURL`.
+  `codex-mcp.json` has only `mcpServers`, one server that runs
+  `./bin/computer-use-linux mcp` from `.` and names host variables to pass
+  through, with no fixed values.
+- **Marketplace.** No top-level keys besides `metadata` (holding only
+  `description`), `name`, `owner`, and `plugins`. `plugins` is one entry with
+  exactly `category`, `description`, `name` (`computer-use-linux`), `source`
+  (`./plugins/computer-use-linux`), and `version` (the full version).
+- **Skills.** A skill file that opens with a `---` front matter block has no
+  front matter keys besides `name`, `description`, `author`, `license`,
+  `platforms`, and `compatibility`. The block is read without YAML: top-level
+  keys are unindented `key:` lines up to the closing `---`, indented lines
+  continue the key above, and a block that cannot be read that way is refused.
+  No line may hold `!` followed by a backtick at its start or after whitespace,
+  and no fence of three or more backticks or tildes, indented or not, may be
+  followed by `!`, as in ```` ```! ```` or `~~~!`.
+
+A new component location, manifest key, or skill directive is refused until the
+builder's allowlists add it.
+
+`validate` exits 2 on any refusal, unreadable or malformed input included; an
+unexpected error is reported as a refusal that names its exception. With
+`--outputs` it checks each output against the manifest: asset digests,
+canonical archives with no encrypted entries, the pin, the package-content
+policy for each package, and the launcher. With its one `version=` line and
 one `runtime_url=` line restored to their placeholders, the launcher must hash
 to `build.locked_inputs.launcher_template_sha256`. `validate` proves only that
 the manifest is internally consistent and that the outputs agree with the
 manifest it is given. Before relying on its verdict, a consumer must compare
-the printed `manifest_sha256` with the digest retained from construction
-(`release-manifest.json.sha256`) or from review.
+the printed `manifest_sha256` with a digest held apart from the directory being
+validated: a copy of the digest retained from construction, kept outside that
+directory, or the digest recorded in review. The `release-manifest.json.sha256`
+file inside the directory under validation is not an independent anchor:
+whoever could change the manifest there could change it too.
 
 The builder encodes choices this interface leaves open:
 

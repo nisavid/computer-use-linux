@@ -160,9 +160,12 @@ installation packages, binds them in a manifest, and validates that manifest
 and every output before writing it. `validate` repeats the manifest checks and,
 with `--outputs`, the output checks for a consumer. It proves only internal
 consistency and agreement of the outputs with the manifest it is given; a
-consumer compares its printed `manifest_sha256` with the digest retained from
-construction or review before relying on the verdict. Neither command produces
-reproducibility, refusal/cache, or contained-start evidence for a unit;
+consumer compares its printed `manifest_sha256` with a digest held apart from
+the directory being validated (a copy retained from construction and kept
+outside that directory, or the digest recorded in review) before relying on the
+verdict. The `release-manifest.json.sha256` file inside that directory is not
+an independent anchor. Neither command produces reproducibility, refusal/cache,
+or contained-start evidence for a unit;
 `release-unit.md` gives the two-construction reproduction procedure and states
 which contained-start evidence is maintained. Construction and qualification
 consume the interfaces; neither operation allocates or publishes by itself.
