@@ -15,6 +15,10 @@ from urllib.parse import unquote
 
 OUT = Path("/out")
 PAIRS = (("CulTarget", "TARGET_FIELD"), ("CulDecoy", "DECOY_FIELD"))
+# Exit statuses that count as a clean shutdown. The server and the Qt fixtures
+# exit 0 or die by SIGTERM's default action (-15); KWin handles SIGTERM itself
+# and exits with status 15. Any other status, such as a crash, is unclean.
+CLEAN_EXIT = {"kwin": (0, 15, -15)}
 
 
 def require(condition, message):
@@ -288,10 +292,12 @@ def session():
                     cleanup.append(stop(name, process))
                 except Exception as error:
                     cleanup.append({"name": name, "reaped": False, "error": str(error)})
-            if any(not item["reaped"] or item.get("action") == "killed"
-                   or (item["name"] == "server"
-                       and item.get("returncode") not in (0, -15)) for item in cleanup):
-                verdict.update(status="fail", cleanup_error="child shutdown incomplete")
+            unclean = [item["name"] for item in cleanup
+                       if not item["reaped"] or item.get("action") == "killed"
+                       or item.get("returncode") not in CLEAN_EXIT.get(item["name"], (0, -15))]
+            if unclean:
+                verdict.update(status="fail",
+                               cleanup_error="child shutdown incomplete: " + ", ".join(unclean))
             record("children-cleanup.json", cleanup)
             verdict["finished_unix"] = time.time()
             record("assertions.json", verdict)

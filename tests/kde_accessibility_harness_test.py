@@ -128,6 +128,19 @@ def serve():
                 print("SERVED " + CASE + " " + app, file=sys.stderr, flush=True)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+    if CASE == "shutdown-crash":
+        # The harness closed stdin and is shutting down: make the target
+        # fixture die abnormally before the harness stops it.
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if argv[4:6] == [b"target", b"CulTarget"]:
+                os.kill(int(entry.name), signal.SIGKILL)
+                print("CRASHED CulTarget", file=sys.stderr, flush=True)
 
 status = 0
 try:
@@ -221,15 +234,19 @@ def main():
         name: os.readlink("/proc/self/ns/" + name)
         for name in ("user", "mnt", "pid", "net", "ipc")
     }
-    # Each case names the harness verdict it must produce. A failing case must
-    # fail for its own reason, so an unrelated failure cannot stand in for it.
-    for case, response_case, expected, stdin_kind in (
-        ("scoped-pair", "scoped-pair", None, "pipe"),
-        ("scoped-pair-pty", "scoped-pair", None, "pty"),
+    # Each case names the harness verdict it must produce: the observation
+    # error and the cleanup error. A failing case must fail for its own reason,
+    # so an unrelated failure cannot stand in for it.
+    for case, response_case, expected, expected_cleanup, stdin_kind in (
+        ("scoped-pair", "scoped-pair", None, None, "pipe"),
+        ("scoped-pair-pty", "scoped-pair", None, None, "pty"),
         ("extraction-failed", "extraction-failed",
-         "CulTarget: extraction failed: AT-SPI connection refused", "pipe"),
-        ("wrong-target", "wrong-target", "CulTarget: wrong target identity", "pipe"),
-        ("foreign-field", "foreign-field", "CulTarget: foreign marker in tree", "pipe"),
+         "CulTarget: extraction failed: AT-SPI connection refused", None, "pipe"),
+        ("wrong-target", "wrong-target", "CulTarget: wrong target identity", None, "pipe"),
+        ("foreign-field", "foreign-field", "CulTarget: foreign marker in tree", None,
+         "pipe"),
+        ("shutdown-crash", "shutdown-crash", None,
+         "child shutdown incomplete: CulTarget", "pipe"),
     ):
         directory = root / case
         directory.mkdir(mode=0o700)
@@ -285,12 +302,19 @@ def main():
         verdict_path = evidence / "assertions.json"
         assert verdict_path.is_file(), case + ": harness verdict missing"
         verdict = json.loads(verdict_path.read_text())
-        assert "cleanup_error" not in verdict, (
-            f"{case}: unclean shutdown {verdict.get('cleanup_error')!r}; see {directory}")
+        assert verdict.get("cleanup_error") == expected_cleanup, (
+            f"{case}: expected cleanup {expected_cleanup!r}, observed "
+            f"{verdict.get('cleanup_error')!r}; see {directory}")
+        if expected_cleanup is not None:
+            assert "CRASHED CulTarget" in log, case + ": fixture crash was not injected"
         if expected is None:
-            assert (code, verdict.get("status"), verdict.get("error")) == (0, "pass", None), (
-                f"{case}: expected a pass, observed exit {code} {verdict!r}; see {directory}")
-            assert "SERVED scoped-pair CulDecoy" in log, case + ": decoy was not queried"
+            # Both trees validated; only an unclean shutdown may fail the case.
+            want = (0, "pass") if expected_cleanup is None else (1, "fail")
+            assert (code, verdict.get("status"), verdict.get("error")) == (*want, None), (
+                f"{case}: expected {want[1]} without an observation error, observed "
+                f"exit {code} {verdict!r}; see {directory}")
+            assert "SERVED " + response_case + " CulDecoy" in log, (
+                case + ": decoy was not queried")
         else:
             assert (code, verdict.get("status"), verdict.get("error")) == (
                 1, "fail", expected), (
@@ -299,7 +323,8 @@ def main():
         (directory / "assertions-passed").write_text(str(code) + "\n")
         cases.append({"case": case, "response_case": response_case,
                       "stdin": stdin_kind, "harness_exit": code,
-                      "status": verdict["status"], "error": verdict.get("error")})
+                      "status": verdict["status"], "error": verdict.get("error"),
+                      "cleanup_error": verdict.get("cleanup_error")})
     # Written only after every case's assertions return. A case's exit file is
     # written before its assertions, so it cannot prove the control completed.
     (root / "completion.json").write_text(json.dumps({
@@ -311,7 +336,7 @@ def main():
         },
     }, indent=2) + "\n")
     print("PASS: stdin is isolated; harness accepts scoped trees and rejects "
-          "failed or mixed observations")
+          "failed or mixed observations and unclean shutdowns")
 
 
 if __name__ == "__main__":

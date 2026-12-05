@@ -38,14 +38,20 @@ its own fixture field and exclude the other fixture's field. The output
 directory holds:
 
 - `invocation.json`: arguments, input digests, and host namespace identities.
-- `executable`, `runner.py`, `invoke.sh`, `passwd`, and `group`: the input
-  snapshots the sandbox used.
+- `executable`, `runner.py` (from `scripts/kde_accessibility.py`), `invoke.sh`
+  (from `scripts/kde_accessibility_test.sh`), `passwd`, and `group`: the input
+  snapshots.
 - `preflight.json`: private namespaces, standard input, bus, Wayland, and
   accessibility sockets, and the environment-specific inputs above.
 - `mcp.stdin`, `mcp.stdout`, `initialize.json`, `result.json`, and
   `decoy-result.json`: the request and response frames.
 - `assertions.json`: `status` is `pass` only when both trees validated and
-  every owned child shut down cleanly; otherwise it holds the error.
+  every owned child shut down cleanly; otherwise it holds the observation
+  `error` or a `cleanup_error` naming the children that did not. A clean
+  shutdown means the child was reaped without SIGKILL and exited with its
+  expected status: the executable and the Qt fixtures exit 0 or die by SIGTERM
+  (return code -15), and KWin, which handles SIGTERM itself, exits with status
+  15. A crash or any other status during shutdown fails the run.
 - `children-cleanup.json`, `session-exit.json`, `cleanup.json`, and `exit`:
   process cleanup and exit status.
 - `run.log`, the `a11y-*` bus call replies, and per-process `.stdout` and
@@ -53,6 +59,9 @@ directory holds:
 
 The harness exits 0 only on a pass. A process exit or readiness flag alone
 does not prove that the expected trees were returned; check `assertions.json`.
+If the executable, the runner, `bwrap`, `timeout`, or `python3` is missing, the
+harness exits 1 before it creates the output directory. The sandbox is stopped
+after 60 seconds; a passing run takes a few seconds.
 
 Run the controlled response checks from the same checkout using another new
 output directory:
@@ -64,13 +73,17 @@ python3 -I -B tests/kde_accessibility_harness_test.py /absolute/path/to/new-cont
 The test requires a working private session. It supplies task-owned pipe and
 pseudoterminal endpoints as caller input, checks that the sandbox observes
 `/dev/null`, and proves that a non-`/dev/null` descriptor is rejected before
-the session spawn hook. It also checks a scoped pair, an extraction failure, a
-wrong target, and a foreign field; the foreign field is the negative control
-that proves a cross-target result fails. Each failing case must fail with its
-own error in the harness's `assertions.json` and shut down cleanly; a failure
-for any other reason fails the control. A missing prerequisite or an
-unanswered fake is not a behavioral pass. The control passed only when it
-exits 0, prints its `PASS` line, and leaves `completion.json` with `status`
+the session spawn hook; that case is judged from its `stderr` and recorded in
+`completion.json`. The session cases check a scoped pair, an extraction
+failure, a wrong target, a foreign field, and a target fixture that dies during
+shutdown; the foreign field is the negative control that proves a
+cross-target result fails. Each failing session case must fail in the
+harness's `assertions.json` with its own error, or, for the shutdown case,
+with a `cleanup_error` naming only `CulTarget`; a failure for any other reason
+fails the control. Each session case may take up to 70 seconds. A missing
+prerequisite or an unanswered fake is not a behavioral pass. The control
+passed only when it exits 0, prints its `PASS` line, and leaves
+`completion.json` with `status`
 `pass` and each case's observed result; that file is written after every
 case's assertions. A case's `exit` file is written before its assertions and
 does not prove completion. This control does not replace an observation using
