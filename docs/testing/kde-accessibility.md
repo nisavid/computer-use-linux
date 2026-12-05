@@ -12,10 +12,12 @@ virtual software-rendered session, `dbus-run-session`, `dbus-daemon`, AT-SPI,
 The runner sets these environment-specific inputs inside the private session
 only: `ATSPI_DBUS_IMPLEMENTATION=dbus-daemon` selects the AT-SPI bus daemon,
 `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` enables the Qt accessibility bridge, and
-`org.a11y.Status.IsEnabled` is set to true on the private session bus. They
-were the settings under which the method was observed on one KDE host, and
-`preflight.json` records the values used. They describe this fixture, not
-every KDE installation; another host may need different values.
+`org.a11y.Status.IsEnabled` is set to true on the private session bus and read
+back. On the host where the method was first observed, the AT-SPI launcher
+otherwise chose `dbus-broker`, which exited because it could not open the
+journal inside the namespace. `preflight.json` records all three values. They
+describe this fixture, not every KDE installation; another host may need
+different values.
 
 From the reviewed checkout, supply the executable to examine and a new output
 directory:
@@ -36,15 +38,18 @@ its own fixture field and exclude the other fixture's field. The output
 directory holds:
 
 - `invocation.json`: arguments, input digests, and host namespace identities.
+- `executable`, `runner.py`, `invoke.sh`, `passwd`, and `group`: the input
+  snapshots the sandbox used.
 - `preflight.json`: private namespaces, standard input, bus, Wayland, and
   accessibility sockets, and the environment-specific inputs above.
-- `mcp.stdin`, `mcp.stdout`, `result.json`, and `decoy-result.json`: the
-  request and response frames.
+- `mcp.stdin`, `mcp.stdout`, `initialize.json`, `result.json`, and
+  `decoy-result.json`: the request and response frames.
 - `assertions.json`: `status` is `pass` only when both trees validated and
   every owned child shut down cleanly; otherwise it holds the error.
 - `children-cleanup.json`, `session-exit.json`, `cleanup.json`, and `exit`:
   process cleanup and exit status.
-- `run.log` and per-process `.stdout` and `.stderr` logs.
+- `run.log`, the `a11y-*` bus call replies, and per-process `.stdout` and
+  `.stderr` logs.
 
 The harness exits 0 only on a pass. A process exit or readiness flag alone
 does not prove that the expected trees were returned; check `assertions.json`.
@@ -61,12 +66,15 @@ pseudoterminal endpoints as caller input, checks that the sandbox observes
 `/dev/null`, and proves that a non-`/dev/null` descriptor is rejected before
 the session spawn hook. It also checks a scoped pair, an extraction failure, a
 wrong target, and a foreign field; the foreign field is the negative control
-that proves a cross-target result fails. A missing prerequisite or an
+that proves a cross-target result fails. Each failing case must fail with its
+own error in the harness's `assertions.json` and shut down cleanly; a failure
+for any other reason fails the control. A missing prerequisite or an
 unanswered fake is not a behavioral pass. The control passed only when it
 exits 0, prints its `PASS` line, and leaves `completion.json` with `status`
-`pass`; that file is written after every case's assertions. A case's `exit`
-file is written before its assertions and does not prove completion. This
-control does not replace an observation using the candidate executable.
+`pass` and each case's observed result; that file is written after every
+case's assertions. A case's `exit` file is written before its assertions and
+does not prove completion. This control does not replace an observation using
+the candidate executable.
 
 Both live requests set `include_screenshot` to `false`. A null screenshot in
 the result does not prove that no incidental capture was attempted. The check
@@ -74,6 +82,6 @@ establishes scoped accessibility only for the recorded executable and private
 fixture; preserve any failure and cleanup evidence without inferring broader
 desktop support.
 
-This procedure succeeds a task-local paired observation that followed a failed
-broker attempt. Those records are kept outside the repository as historical
-evidence; their paths and runner are not part of this procedure.
+This procedure succeeds a task-local paired observation that followed the
+failed `dbus-broker` attempt. Those records are kept outside the repository as
+historical evidence; their paths and runner are not part of this procedure.

@@ -203,6 +203,8 @@ module.main()
     assert process.returncode != 0, "synthetic stdin was not rejected"
     assert "standard input is not /dev/null" in error, error
     assert not marker.exists(), "session spawn hook was reached after rejection"
+    return {"case": "stdin-rejection", "exit": process.returncode,
+            "error": "standard input is not /dev/null"}
 
 
 def main():
@@ -214,18 +216,20 @@ def main():
     if not harness.is_file():
         raise AssertionError("harness entry point missing; behavior unobserved")
     runner = harness.with_name("kde_accessibility.py")
-    check_rejection_before_spawn(root, runner)
-    cases = []
+    cases = [check_rejection_before_spawn(root, runner)]
     namespaces = {
         name: os.readlink("/proc/self/ns/" + name)
         for name in ("user", "mnt", "pid", "net", "ipc")
     }
+    # Each case names the harness verdict it must produce. A failing case must
+    # fail for its own reason, so an unrelated failure cannot stand in for it.
     for case, response_case, expected, stdin_kind in (
-        ("scoped-pair", "scoped-pair", 0, "pipe"),
-        ("scoped-pair-pty", "scoped-pair", 0, "pty"),
-        ("extraction-failed", "extraction-failed", 1, "pipe"),
-        ("wrong-target", "wrong-target", 1, "pipe"),
-        ("foreign-field", "foreign-field", 1, "pipe"),
+        ("scoped-pair", "scoped-pair", None, "pipe"),
+        ("scoped-pair-pty", "scoped-pair", None, "pty"),
+        ("extraction-failed", "extraction-failed",
+         "CulTarget: extraction failed: AT-SPI connection refused", "pipe"),
+        ("wrong-target", "wrong-target", "CulTarget: wrong target identity", "pipe"),
+        ("foreign-field", "foreign-field", "CulTarget: foreign marker in tree", "pipe"),
     ):
         directory = root / case
         directory.mkdir(mode=0o700)
@@ -278,13 +282,24 @@ def main():
             case + ": controlled target response was not supplied")
         assert "FAKE_EXIT 0" in log and "FIXTURE_ERROR" not in log, (
             case + ": fake MCP did not finish successfully")
-        assert code == expected, (
-            f"{case}: expected harness exit {expected}, observed {code}; see {directory}")
-        if response_case == "scoped-pair":
+        verdict_path = evidence / "assertions.json"
+        assert verdict_path.is_file(), case + ": harness verdict missing"
+        verdict = json.loads(verdict_path.read_text())
+        assert "cleanup_error" not in verdict, (
+            f"{case}: unclean shutdown {verdict.get('cleanup_error')!r}; see {directory}")
+        if expected is None:
+            assert (code, verdict.get("status"), verdict.get("error")) == (0, "pass", None), (
+                f"{case}: expected a pass, observed exit {code} {verdict!r}; see {directory}")
             assert "SERVED scoped-pair CulDecoy" in log, case + ": decoy was not queried"
+        else:
+            assert (code, verdict.get("status"), verdict.get("error")) == (
+                1, "fail", expected), (
+                f"{case}: expected failure {expected!r}, observed exit {code} "
+                f"{verdict!r}; see {directory}")
         (directory / "assertions-passed").write_text(str(code) + "\n")
         cases.append({"case": case, "response_case": response_case,
-                      "stdin": stdin_kind, "harness_exit": code})
+                      "stdin": stdin_kind, "harness_exit": code,
+                      "status": verdict["status"], "error": verdict.get("error")})
     # Written only after every case's assertions return. A case's exit file is
     # written before its assertions, so it cannot prove the control completed.
     (root / "completion.json").write_text(json.dumps({

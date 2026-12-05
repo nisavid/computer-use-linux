@@ -249,6 +249,10 @@ def session():
             require(display.is_socket(), "private Wayland socket unavailable")
             gdbus("a11y-setup", ["--method", "org.freedesktop.DBus.Properties.Set",
                                 "org.a11y.Status", "IsEnabled", "<true>"])
+            enabled = gdbus("a11y-status", [
+                "--method", "org.freedesktop.DBus.Properties.Get",
+                "org.a11y.Status", "IsEnabled"]).strip()
+            require(enabled == "(<true>,)", "accessibility status not enabled")
             answer = ast.literal_eval(gdbus(
                 "a11y-address", ["--method", "org.a11y.Bus.GetAddress"]).strip())
             require(isinstance(answer, tuple) and len(answer) == 1,
@@ -259,6 +263,7 @@ def session():
             preflight.update(
                 session_socket=session_endpoint, wayland_socket=str(display),
                 accessibility_socket=accessibility_endpoint,
+                org_a11y_status_is_enabled=True,
                 atspi_dbus_implementation=os.environ["ATSPI_DBUS_IMPLEMENTATION"],
                 qt_linux_accessibility_always_on=
                     os.environ["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"],
