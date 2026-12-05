@@ -3142,6 +3142,16 @@ impl ComputerUseLinux {
                                 }
                             };
                         }
+                        // The focus check can wait; observe cancellation that
+                        // arrived during it before any keysym is sent.
+                        if is_cancelled() {
+                            return Json(action_result_with_focus(
+                                "type_text",
+                                Err(TEXT_INPUT_CANCELLED.to_string()),
+                                received,
+                                focus,
+                            ));
+                        }
                         cleanup.lock().unwrap().session = Some(session.clone());
                         match type_text_with_keysyms(&session, &keysyms).await {
                             Ok(()) => {

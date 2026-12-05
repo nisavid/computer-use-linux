@@ -43,6 +43,11 @@ WINDOW_PATH = "/dev/avifenesh/ComputerUseLinux/WindowControl"
 TARGET_WINDOW = 1001
 OTHER_WINDOW = 1002
 OTHER_FIELD = "OTHER_ORIGINAL"
+# Targeted GNOME scenarios whose portal Start grants after moving focus away.
+GRANT_FOCUS_SCENARIOS = ("gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant")
+GNOME_SCENARIOS = ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe") + GRANT_FOCUS_SCENARIOS
+# Scenarios that register the constructed window-control service.
+WINDOW_SCENARIOS = ("wtype-after-portal-denial", "targeted-no-screenshot") + GRANT_FOCUS_SCENARIOS
 
 children: list[subprocess.Popen[bytes]] = []
 log_handles: list[Any] = []
@@ -85,7 +90,7 @@ def child_env(root: Path, *, bus_address: str = "", backend_path: str = "") -> d
         env["DBUS_SESSION_BUS_ADDRESS"] = bus_address
     if backend_path:
         env["PASTE_FIXTURE_STATE"] = backend_path
-    if env["PASTE_FIXTURE_SCENARIO"] in ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe"):
+    if env["PASTE_FIXTURE_SCENARIO"] in GNOME_SCENARIOS:
         env.update({
             "XDG_CURRENT_DESKTOP": "GNOME",
             "DESKTOP_SESSION": "gnome",
@@ -338,7 +343,7 @@ class FixtureState:
             # mean paste; physical evdev 47 maps to Programmer Dvorak's k.
             if (code == 118 and control) or (code == 65379 and shift):
                 self._replace_selection_from_clipboard()
-            elif not control and not shift and os.environ.get("PASTE_FIXTURE_SCENARIO") in ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe"):
+            elif not control and not shift and os.environ.get("PASTE_FIXTURE_SCENARIO") in GNOME_SCENARIOS:
                 # The tested repertoire uses Latin-1, Greek lambda's legacy
                 # X11 keysym, or the direct Unicode keysym encoding.
                 character = None
@@ -349,11 +354,17 @@ class FixtureState:
                 elif code & 0xFF000000 == 0x01000000:
                     character = chr(code & 0x00FFFFFF)
                 if character is not None:
-                    start, end = self.selection
-                    self.field = self.field[:start] + character + self.field[end:]
-                    caret = start + len(character)
-                    self.selection = [caret, caret]
-                    self.trace.append({"event": "literal_keysym", "text": character})
+                    if self.focused_window == OTHER_WINDOW:
+                        start, end = self.other_selection
+                        self.other_field = self.other_field[:start] + character + self.other_field[end:]
+                        caret = start + len(character)
+                        self.other_selection = [caret, caret]
+                    else:
+                        start, end = self.selection
+                        self.field = self.field[:start] + character + self.field[end:]
+                        caret = start + len(character)
+                        self.selection = [caret, caret]
+                    self.trace.append({"event": "literal_keysym", "text": character, "window_id": self.focused_window})
         self.save()
 
 
@@ -481,6 +492,18 @@ class _PortalObject(dbus.service.Object):
             self.state.save()
             self._schedule_response(request, dbus.Dictionary({}, signature="sv"), delay_ms=50, trace_event="StartDenied", response_code=2)
             return dbus.ObjectPath(request)
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") in GRANT_FOCUS_SCENARIOS:
+            # The consent dialog takes focus and the user grants access.
+            self.state.focused_window = OTHER_WINDOW
+            self.state.trace.append({"event": "portal_focus_change", "focused_window": OTHER_WINDOW})
+            self.state.save()
+            self._schedule_response(
+                request,
+                dbus.Dictionary({"devices": dbus.UInt32(1, variant_level=1)}, signature="sv"),
+                delay_ms=50,
+                trace_event="StartResponse",
+            )
+            return dbus.ObjectPath(request)
         self._schedule_response(
             request,
             dbus.Dictionary({"devices": dbus.UInt32(1, variant_level=1)}, signature="sv"),
@@ -598,14 +621,25 @@ class _WindowControlObject(dbus.service.Object):
             for window, title, app_id in ((TARGET_WINDOW, "Target field", "fixture-target"), (OTHER_WINDOW, "Other field", "fixture-other"))
         ])
 
-    @dbus.service.method(WINDOW_SERVICE, in_signature="t", out_signature="bs")
-    def ActivateWindow(self, window: int) -> tuple[bool, str]:
+    @dbus.service.method(WINDOW_SERVICE, in_signature="t", out_signature="bs", async_callbacks=("reply", "error"))
+    def ActivateWindow(self, window: int, reply: Any, error: Any) -> None:
         if int(window) not in (TARGET_WINDOW, OTHER_WINDOW):
-            return False, "unknown constructed window"
+            reply(False, "unknown constructed window")
+            return
         self.state.focused_window = int(window)
         self.state.trace.append({"event": "ActivateWindow", "window_id": int(window)})
         self.state.save()
-        return True, "activated constructed window"
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") == "gnome-cancel-focus-after-grant" and any(event["event"] == "StartResponse" for event in self.state.trace):
+            # Hold the post-grant focus check open so the runner can cancel
+            # the request while it is in progress.
+            def delayed() -> bool:
+                self.state.trace.append({"event": "ActivateWindowReply", "window_id": int(window)})
+                self.state.save()
+                reply(True, "activated constructed window")
+                return GLib.SOURCE_REMOVE
+            GLib.timeout_add(600, delayed)
+            return
+        reply(True, "activated constructed window")
 
 
 def backend_main(state_path: Path, ready_path: Path) -> int:
@@ -624,7 +658,7 @@ def backend_main(state_path: Path, ready_path: Path) -> int:
         _PortalObject(names[PORTAL_SERVICE], state, retained)
     _KlipperObject(names[KLIPPER_SERVICE], state)
     _FixtureControlObject(names[CONTROL_SERVICE], state)
-    if os.environ.get("PASTE_FIXTURE_SCENARIO") in ("wtype-after-portal-denial", "targeted-no-screenshot"):
+    if os.environ.get("PASTE_FIXTURE_SCENARIO") in WINDOW_SCENARIOS:
         # Window control belongs to the simulated GNOME Shell bus owner.
         names["org.gnome.Shell"] = dbus.service.BusName("org.gnome.Shell", bus=bus, do_not_queue=True)
         names[WINDOW_SERVICE] = dbus.service.BusName(WINDOW_SERVICE, bus=bus, do_not_queue=True)
@@ -652,7 +686,7 @@ def inspect_backend(env: dict[str, str]) -> dict[str, Any]:
         "held_keys": [str(key) for key in iface.GetHeldKeys()],
         "trace": trace,
     }
-    if os.environ.get("PASTE_FIXTURE_SCENARIO") in ("wtype-after-portal-denial", "targeted-no-screenshot"):
+    if os.environ.get("PASTE_FIXTURE_SCENARIO") in WINDOW_SCENARIOS:
         snapshot.update(json.loads(str(iface.GetWindowState())))
     return snapshot
 
@@ -739,8 +773,11 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
     if not initialized.get("protocolVersion"):
         raise RuntimeError("MCP initialize response omitted protocolVersion")
     client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    if env["PASTE_FIXTURE_SCENARIO"] in ("cancel-prepared", "cancel-dispatched", "gnome-cancel-start", "gnome-cancel-raw-probe"):
-        client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "type_text", "arguments": {"text": TEST_TEXT}}})
+    if env["PASTE_FIXTURE_SCENARIO"] in ("cancel-prepared", "cancel-dispatched", "gnome-cancel-start", "gnome-cancel-raw-probe", "gnome-cancel-focus-after-grant"):
+        cancel_arguments: dict[str, Any] = {"text": TEST_TEXT}
+        if env["PASTE_FIXTURE_SCENARIO"] in WINDOW_SCENARIOS:
+            cancel_arguments["window_id"] = TARGET_WINDOW
+        client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "type_text", "arguments": cancel_arguments}})
         state_path = root / "fixture-state.json"
         if env["PASTE_FIXTURE_SCENARIO"] == "cancel-prepared":
             wait_until("prepared clipboard", lambda: json.loads(state_path.read_text())["clipboard"] == TEST_TEXT)
@@ -756,6 +793,21 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
             atomic_json(root / "cancel-observation.json", {
                 "probe_before_notification": raw_before[-1],
                 "runtime_raw_before_notification": [],
+                "field_before_notification": before_cancel["field"],
+                "held_keys_before_notification": before_cancel["held_keys"],
+            })
+        elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-focus-after-grant":
+            def post_grant_activation(state: dict[str, Any]) -> bool:
+                events = [event["event"] for event in state["trace"]]
+                return "StartResponse" in events and "ActivateWindow" in events[events.index("StartResponse"):]
+            wait_until("post-grant target activation", lambda: post_grant_activation(json.loads(state_path.read_text())))
+            before_cancel = json.loads(state_path.read_text())
+            events = [event["event"] for event in before_cancel["trace"]]
+            assert "ActivateWindowReply" not in events, "post-grant focus check finished before the cancellation trigger"
+            assert "key" not in events and "literal_keysym" not in events, "portal input began before the cancellation trigger"
+            assert before_cancel["field"] == INITIAL_FIELD, "field changed before cancellation"
+            atomic_json(root / "cancel-observation.json", {
+                "trace_before_notification": events,
                 "field_before_notification": before_cancel["field"],
                 "held_keys_before_notification": before_cancel["held_keys"],
             })
@@ -794,6 +846,11 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
             # input operation that resumes after the delayed portal reply.
             wait_until("delayed portal Start response", lambda: any(event["event"] == "StartResponse" for event in json.loads(state_path.read_text())["trace"]))
             time.sleep(.25)
+        elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-focus-after-grant":
+            # Observe after the held focus check completes, so a prompt reply
+            # cannot conceal keysyms sent once focus is verified.
+            wait_until("delayed post-grant activation reply", lambda: any(event["event"] == "ActivateWindowReply" for event in json.loads(state_path.read_text())["trace"]))
+            time.sleep(1.5)
         elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-raw-probe":
             # Observe after support resolution as well as after the MCP reply,
             # so caller cancellation cannot conceal a detached typing command.
@@ -804,7 +861,7 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
             return {"rpc_error": response["error"]}
         return response.get("result", {})
     arguments: dict[str, Any] = {"text": TEST_TEXT}
-    if env["PASTE_FIXTURE_SCENARIO"] in ("wtype-after-portal-denial", "targeted-no-screenshot"):
+    if env["PASTE_FIXTURE_SCENARIO"] in WINDOW_SCENARIOS:
         arguments["window_id"] = TARGET_WINDOW
     return client.rpc(2, "tools/call", {"name": "type_text", "arguments": arguments})
 
@@ -878,13 +935,16 @@ def run(binary: Path, evidence_path: Path | None) -> int:
         install_recording_wtype_shim(root)
         report["claim_scope"] = "constructed window-control DBus and wtype routing after portal denial; no compositor qualification"
         report["expected"].update({"focused_window": TARGET_WINDOW, "other_field": OTHER_FIELD})
-    if scenario in ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe"):
+    if scenario in GNOME_SCENARIOS:
         report["claim_scope"] = "synthetic GNOME-style portal routing and field behavior; no compositor qualification"
         install_supported_raw_shim(root)
         raw_receiver = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         raw_receiver.bind(clean["YDOTOOL_SOCKET"])
         raw_receiver.setblocking(False)
-    if scenario in ("gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe"):
+    if scenario in GRANT_FOCUS_SCENARIOS:
+        report["claim_scope"] = "constructed GNOME-style portal grant with a dialog focus change and window-control DBus; no compositor qualification"
+        report["expected"].update({"focused_window": TARGET_WINDOW, "other_field": OTHER_FIELD})
+    if scenario in ("gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "gnome-cancel-focus-after-grant"):
         report["expected"]["field"] = INITIAL_FIELD
     if scenario in ("cancel-prepared", "write-error"):
         report["expected"]["field"] = INITIAL_FIELD
@@ -1003,7 +1063,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                 failures.append({"field": "target verification after denied portal", "expected": "target activated and freshly queried before and after portal focus change", "observed": trace})
             if any(event["event"] in ("key", "literal_keysym", "semantic_paste", "clipboard_set") for event in trace):
                 failures.append({"field": "denied portal dispatch", "expected": "only one wtype submission", "observed": trace})
-        if scenario in ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe"):
+        if scenario in GNOME_SCENARIOS:
             if scenario in ("gnome-portal-with-raw", "gnome-forced-raw") and not result.get("structuredContent", {}).get("ok"):
                 failures.append({"field": "MCP ok", "expected": True, "observed": result})
             raw_dispatch = [event for event in observed["raw_cli"] if not event["probe"]]
@@ -1031,6 +1091,33 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                     failures.append({"field": "MCP ok after raw-probe cancellation", "expected": False, "observed": result})
                 if raw_dispatch or observed["raw_datagrams"] or any(event["event"] in ("key", "literal_keysym", "semantic_paste", "clipboard_set") for event in observed["trace"]):
                     failures.append({"field": "cancelled raw probe dispatch", "expected": "no input or clipboard mutation",
+                                     "observed": {"portal_trace": observed["trace"], "raw_dispatch": raw_dispatch, "datagrams": observed["raw_datagrams"]}})
+            elif scenario == "gnome-portal-focus-after-grant":
+                trace = observed["trace"]
+                events = [event["event"] for event in trace]
+                if result.get("structuredContent", {}).get("ok") is not True:
+                    failures.append({"field": "MCP ok after granted portal", "expected": True, "observed": result})
+                literal_events = [event for event in trace if event["event"] == "literal_keysym"]
+                literal = "".join(event["text"] for event in literal_events)
+                if literal != TEST_TEXT or any(event["window_id"] != TARGET_WINDOW for event in literal_events):
+                    failures.append({"field": "literal keysym destination", "expected": {"text": TEST_TEXT, "window_id": TARGET_WINDOW}, "observed": literal_events})
+                try:
+                    start = events.index("Start")
+                    changed = events.index("portal_focus_change", start)
+                    granted = events.index("StartResponse", changed)
+                    first_literal = events.index("literal_keysym", granted)
+                    between = trace[granted + 1:first_literal]
+                    assert any(event["event"] == "ActivateWindow" and event["window_id"] == TARGET_WINDOW for event in between)
+                    assert any(event["event"] == "ListWindows" and event["focused_window"] == TARGET_WINDOW for event in between)
+                except (ValueError, AssertionError):
+                    failures.append({"field": "target verification after granted portal", "expected": "target activated and freshly queried between StartResponse and the first literal keysym", "observed": trace})
+                if raw_dispatch or observed["raw_datagrams"] or any(event["event"].startswith("clipboard_") or event["event"] == "semantic_paste" for event in trace):
+                    failures.append({"field": "granted portal path", "expected": "literal keysyms only", "observed": {"portal_trace": trace, "raw_dispatch": raw_dispatch, "datagrams": observed["raw_datagrams"]}})
+            elif scenario == "gnome-cancel-focus-after-grant":
+                if result.get("structuredContent", {}).get("ok") is not False:
+                    failures.append({"field": "MCP ok after cancellation during post-grant focus check", "expected": False, "observed": result})
+                if raw_dispatch or observed["raw_datagrams"] or any(event["event"] in ("key", "literal_keysym", "semantic_paste", "clipboard_set") for event in observed["trace"]):
+                    failures.append({"field": "cancelled post-grant dispatch", "expected": "no keyboard, raw, or clipboard input",
                                      "observed": {"portal_trace": observed["trace"], "raw_dispatch": raw_dispatch, "datagrams": observed["raw_datagrams"]}})
             elif scenario == "gnome-no-literal-backend":
                 if observed["portal_owner_present"]:
@@ -1068,7 +1155,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="path to computer-use-linux MCP binary")
     parser.add_argument("--save-evidence", type=Path, help="optional path for synthetic-only JSON result")
-    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot"), default="paste")
+    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant"), default="paste")
     parser.add_argument("--backend", nargs=2, metavar=("STATE", "READY"), help=argparse.SUPPRESS)
     parser.add_argument("--inspect", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

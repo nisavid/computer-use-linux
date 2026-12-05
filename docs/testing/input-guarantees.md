@@ -44,6 +44,11 @@ The scenarios that cover the fork's literal-input guarantees are:
   portal `Start` or the raw capability probe sends no input.
 - `wtype-after-portal-denial`: after a denied portal request moves focus, the
   target window is focused and verified again before wtype runs.
+- `gnome-portal-focus-after-grant`: after a granted portal request moves
+  focus, the target window is focused and verified again before the first
+  keysym, and the text lands only in the target.
+- `gnome-cancel-focus-after-grant`: cancellation while that check is in
+  progress sends no keysyms.
 - `release-delayed`: clipboard restoration waits until the paste chord's
   keys are released.
 - `paste`, `clipboard-changed`, `write-error`, `portal-error`,
