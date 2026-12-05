@@ -6,8 +6,8 @@ portal reply, or kernel acknowledgement does not establish application input.
 
 ## Operate a target
 
-Read this reference in a separate, completed tool call before operating the
-desktop. Discover arguments through tool schemas or documentation. For a task
+Read this reference before claiming that input landed, and preferably before
+operating the desktop. Discover arguments through tool schemas or documentation. For a task
 about one application, explicitly target that application in every
 `get_app_state` call, including calls made while diagnosing tool usage.
 

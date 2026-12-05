@@ -39,7 +39,7 @@ The fork carries these runtime behavior changes:
   coordinate conversion (portal-mapped click, scroll and drag, and
   window-relative or centered points) refuse without sending input until an
   explicit capture records the dimensions. `get_app_state` refuses an
-  unresolved or hidden window target before capture.
+  unresolved, hidden or unfocused window target before capture.
   `scripts/input_observation_test.py` covers the capture boundary.
 - `src/server.rs` and `src/atspi_tree.rs`: an explicit `get_app_state` scope
   must resolve, and element actions (including `set_value` and
@@ -55,8 +55,9 @@ The fork carries these runtime behavior changes:
   integration." where upstream reads "Action pasted through KDE clipboard
   integration.", and the server's MCP `instructions` say that a successful
   `type_text` result describes dispatch. The `instructions` also describe the
-  layout-safe literal routes and their refusal, and the strict accessibility
-  scope. Both skill copies carry the fork-added
+  layout-safe literal routes and their refusal, the strict accessibility
+  scope, and the refusal to capture an unresolved or hidden window target.
+  Both skill copies carry the fork-added
   `references/input-verification.md`, a step-10 pointer to it in `SKILL.md`,
   and gotchas for refused raw literal typing and unresolved accessibility
   scopes.

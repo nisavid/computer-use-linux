@@ -183,7 +183,7 @@ kind = "other"
 path = "src/server.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Process discovery exposes names rather than full argv. type_text bounds, layout-independent KDE paste with conditional restoration and terminal failures that report whether input was sent, refusal of automatic raw literal typing, cancellation observed by every literal route before dispatch (\"Text input cancelled before dispatch.\"), capture-free input geometry (coordinate conversion refuses until an explicit capture), strict accessibility scope with a 2-second application-discovery bound, and dispatch-only type_text success reporting (the KDE success message); MCP instructions sentences describe literal routing and refusal, strict scope, and dispatch reporting; see the divergence inventory in docs/agents/fork-stewardship.md."
+notes = "Process discovery exposes names rather than full argv. type_text bounds, layout-independent KDE paste with conditional restoration and terminal failures that report whether input was sent, refusal of automatic raw literal typing, cancellation observed by every literal route before dispatch (\"Text input cancelled before dispatch.\"), capture-free input geometry (coordinate conversion refuses until an explicit capture), strict accessibility scope with a 2-second application-discovery bound, and dispatch-only type_text success reporting (the KDE success message); MCP instructions sentences describe literal routing and refusal, strict scope, pre-capture refusal of an unresolved or hidden window target, and dispatch reporting; see the divergence inventory in docs/agents/fork-stewardship.md."
 
 [[local_surfaces]]
 kind = "other"
