@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Exercise the private KDE harness through its executable/output arguments."""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import pty
+import signal
+import stat
+import subprocess
+import sys
+
+FAKE = r'''#!/usr/bin/python3
+import ast
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+from urllib.parse import unquote
+
+CASE = @CASE@
+HOST_NS = @HOST_NS@
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+def socket_address(address):
+    match = re.fullmatch(r"unix:path=([^,;]+)(?:,guid=[0-9a-f]+)?", address)
+    assert match, "unsupported private bus address"
+    endpoint = Path(unquote(match[1]))
+    assert endpoint.is_absolute() and endpoint.is_socket(), "missing bus socket"
+
+def node(index, name, text=None):
+    return {
+        "index": index, "parent_index": None if index == 0 else 0,
+        "depth": 0 if index == 0 else 1,
+        "object_ref": ":1.4/org/a11y/atspi/accessible/" + str(index),
+        "role": "application" if index == 0 else "text",
+        "name": name, "description": None, "child_count": 1 if index == 0 else 0,
+        "bounds": None, "states": ["enabled", "visible"], "actions": [],
+        "value": None, "supports_editable_text": index != 0,
+        "text": None if text is None else {
+            "content": text, "character_count": len(text), "caret_offset": 0,
+            "truncated": False, "selections": [],
+        },
+    }
+
+def serve():
+    assert sys.argv[1:] == ["mcp"], "expected public MCP entry point"
+    for name, host in HOST_NS.items():
+        assert os.readlink("/proc/self/ns/" + name) != host, name + " is shared"
+    for path in ("/run/user", "/dev/input", "/dev/uinput", "/tmp/.X11-unix"):
+        assert not Path(path).exists(), "host endpoint visible: " + path
+    assert not os.environ.get("DISPLAY"), "X11 display inherited"
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    assert runtime.is_absolute() and runtime.stat().st_mode & 0o077 == 0
+    display = Path(os.environ["WAYLAND_DISPLAY"])
+    assert (display if display.is_absolute() else runtime / display).is_socket()
+    socket_address(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+    bus = subprocess.run(
+        ["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
+         "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress"],
+        check=True, capture_output=True, text=True, timeout=5)
+    socket_address(ast.literal_eval(bus.stdout.strip())[0])
+    print("PRIVATE_READY " + CASE, file=sys.stderr, flush=True)
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        if method == "notifications/initialized":
+            assert "id" not in request
+            continue
+        if method == "initialize":
+            result = {
+                "protocolVersion": request["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "controlled-a11y", "version": "1"},
+            }
+        elif method == "tools/call":
+            params = request["params"]
+            assert params["name"] == "get_app_state", "unexpected tool"
+            args = params["arguments"]
+            assert args["include_screenshot"] is False, "screenshot requested"
+            app = args["app_name_or_bundle_identifier"]
+            assert app in ("CulTarget", "CulDecoy"), "unexpected target"
+            field = "TARGET_FIELD" if app == "CulTarget" else "DECOY_FIELD"
+            state = {
+                "app_name_or_bundle_identifier": app,
+                "accessibility_error": None, "tree_scoped": True,
+                "accessibility_tree_truncated": False,
+                "accessibility_tree": [node(0, app), node(1, field, field)],
+                "screenshot": None, "screenshot_error": None,
+                "backend": "linux-atspi", "message": "Controlled accessibility response",
+                "window_context": None, "window_error": None,
+                "window_permissions_hint": None,
+                "readiness": {
+                    "can_register_mcp_tools": True, "can_build_accessibility_tree": True,
+                    "can_query_windows": True, "can_focus_apps": True,
+                    "can_focus_windows": True, "can_send_development_input": False,
+                    "can_capture_screenshots": False, "recommended_next_step": "",
+                    "blockers": [],
+                },
+            }
+            if app == "CulTarget":
+                if CASE == "extraction-failed":
+                    state.update(accessibility_error="AT-SPI connection refused",
+                                 accessibility_tree=[], tree_scoped=False)
+                elif CASE == "wrong-target":
+                    state["app_name_or_bundle_identifier"] = "CulDecoy"
+                    state["accessibility_tree"][0]["name"] = "CulDecoy"
+                elif CASE == "foreign-field":
+                    state["accessibility_tree"].append(
+                        node(2, "Other field", "DECOY_FIELD"))
+                    state["accessibility_tree"][0]["child_count"] = 2
+            state["accessibility_tree_raw_count"] = len(state["accessibility_tree"])
+            result = {
+                "isError": False, "structuredContent": state,
+                "content": [{"type": "text", "text": json.dumps(state)}],
+            }
+        else:
+            raise AssertionError("unexpected MCP method: " + method)
+        blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        try:
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                              "result": result}), flush=True)
+            if method == "tools/call":
+                print("SERVED " + CASE + " " + app, file=sys.stderr, flush=True)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+
+status = 0
+try:
+    serve()
+except Exception as error:
+    print("FIXTURE_ERROR " + repr(error), file=sys.stderr, flush=True)
+    status = 97
+finally:
+    print("FAKE_EXIT " + str(status), file=sys.stderr, flush=True)
+sys.exit(status)
+'''
+
+
+def descriptor_identity(fd):
+    value = os.fstat(fd)
+    return {
+        "device": value.st_dev,
+        "inode": value.st_ino,
+        "file_type": stat.S_IFMT(value.st_mode),
+        "rdev_major": os.major(value.st_rdev),
+        "rdev_minor": os.minor(value.st_rdev),
+    }
+
+
+@contextmanager
+def synthetic_stdin(kind):
+    if kind == "pipe":
+        read_fd, peer_fd = os.pipe()
+    elif kind == "pty":
+        peer_fd, read_fd = pty.openpty()
+    else:
+        raise AssertionError("unsupported synthetic stdin: " + kind)
+    try:
+        os.write(peer_fd, ("SYNTHETIC_" + kind.upper() + "_SENTINEL\n").encode())
+        yield read_fd, descriptor_identity(read_fd)
+    finally:
+        os.close(read_fd)
+        os.close(peer_fd)
+
+
+def check_rejection_before_spawn(root, runner):
+    directory = root / "stdin-rejection"
+    directory.mkdir(mode=0o700)
+    marker = directory / "spawned"
+    program = r'''
+import importlib.util
+from pathlib import Path
+import sys
+
+runner, marker = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("kde_accessibility", runner)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.isolation = lambda: ({}, module.standard_input_identity())
+def forbidden(*_args, **_kwargs):
+    Path(marker).write_text("spawned\n")
+    raise AssertionError("session spawn reached")
+module.subprocess.run = forbidden
+sys.argv = [runner]
+module.main()
+'''
+    command = [sys.executable, "-I", "-B", "-c", program,
+               str(runner), str(marker)]
+    (directory / "command.json").write_text(json.dumps(command) + "\n")
+    with synthetic_stdin("pipe") as (input_fd, identity), (
+            directory / "stdout").open("wb") as out, (
+            directory / "stderr").open("wb") as err:
+        (directory / "stdin.json").write_text(
+            json.dumps(identity, indent=2) + "\n")
+        process = subprocess.run(command, stdin=input_fd, stdout=out, stderr=err)
+    (directory / "exit").write_text(str(process.returncode) + "\n")
+    error = (directory / "stderr").read_text()
+    assert process.returncode != 0, "synthetic stdin was not rejected"
+    assert "standard input is not /dev/null" in error, error
+    assert not marker.exists(), "session spawn hook was reached after rejection"
+
+
+def main():
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: kde_accessibility_harness_test.py NEW_EVIDENCE_DIRECTORY")
+    root = Path(sys.argv[1]).resolve()
+    root.mkdir(mode=0o700)
+    harness = Path(__file__).resolve().parents[1] / "scripts/kde_accessibility_test.sh"
+    if not harness.is_file():
+        raise AssertionError("harness entry point missing; behavior unobserved")
+    runner = harness.with_name("kde_accessibility.py")
+    check_rejection_before_spawn(root, runner)
+    cases = []
+    namespaces = {
+        name: os.readlink("/proc/self/ns/" + name)
+        for name in ("user", "mnt", "pid", "net", "ipc")
+    }
+    for case, response_case, expected, stdin_kind in (
+        ("scoped-pair", "scoped-pair", 0, "pipe"),
+        ("scoped-pair-pty", "scoped-pair", 0, "pty"),
+        ("extraction-failed", "extraction-failed", 1, "pipe"),
+        ("wrong-target", "wrong-target", 1, "pipe"),
+        ("foreign-field", "foreign-field", 1, "pipe"),
+    ):
+        directory = root / case
+        directory.mkdir(mode=0o700)
+        fake = directory / "fake-mcp"
+        fake.write_text(
+            FAKE.replace("@CASE@", repr(response_case)).replace(
+                "@HOST_NS@", repr(namespaces)))
+        fake.chmod(0o700)
+        evidence = directory / "harness"
+        command = ["bash", str(harness), str(fake), str(evidence)]
+        (directory / "command.json").write_text(json.dumps(command) + "\n")
+        environment = os.environ.copy()
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                    "AT_SPI_BUS_ADDRESS", "XDG_RUNTIME_DIR", "SESSION_MANAGER"):
+            environment.pop(key, None)
+        with synthetic_stdin(stdin_kind) as (input_fd, input_identity), (
+                directory / "stdout").open("wb") as out, (
+                directory / "stderr").open("wb") as err:
+            (directory / "stdin.json").write_text(
+                json.dumps(input_identity, indent=2) + "\n")
+            process = subprocess.Popen(
+                command, stdin=input_fd, stdout=out, stderr=err, env=environment,
+                start_new_session=True)
+            try:
+                code = process.wait(timeout=40)
+            except subprocess.TimeoutExpired:
+                code = 124
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+        (directory / "exit").write_text(str(code) + "\n")
+        preflight_path = evidence / "preflight.json"
+        assert preflight_path.is_file(), case + ": preflight evidence missing"
+        standard_input = json.loads(preflight_path.read_text()).get("standard_input")
+        assert standard_input and standard_input.get("matches_dev_null") is True, (
+            case + ": sandbox did not observe /dev/null on standard input")
+        observed = {
+            key: standard_input[key]
+            for key in ("device", "inode", "file_type", "rdev_major", "rdev_minor")
+        }
+        assert observed != input_identity, case + ": caller stdin crossed the boundary"
+        log_path = evidence / "server.stderr"
+        log = log_path.read_text() if log_path.is_file() else ""
+        assert "PRIVATE_READY " + response_case in log, (
+            case + ": private prerequisites unproved; no behavioral result")
+        assert "SERVED " + response_case + " CulTarget" in log, (
+            case + ": controlled target response was not supplied")
+        assert "FAKE_EXIT 0" in log and "FIXTURE_ERROR" not in log, (
+            case + ": fake MCP did not finish successfully")
+        assert code == expected, (
+            f"{case}: expected harness exit {expected}, observed {code}; see {directory}")
+        if response_case == "scoped-pair":
+            assert "SERVED scoped-pair CulDecoy" in log, case + ": decoy was not queried"
+        (directory / "assertions-passed").write_text(str(code) + "\n")
+        cases.append({"case": case, "response_case": response_case,
+                      "stdin": stdin_kind, "harness_exit": code})
+    # Written only after every case's assertions return. A case's exit file is
+    # written before its assertions, so it cannot prove the control completed.
+    (root / "completion.json").write_text(json.dumps({
+        "status": "pass",
+        "cases": cases,
+        "sha256": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (Path(__file__).resolve(), harness, runner)
+        },
+    }, indent=2) + "\n")
+    print("PASS: stdin is isolated; harness accepts scoped trees and rejects "
+          "failed or mixed observations")
+
+
+if __name__ == "__main__":
+    main()

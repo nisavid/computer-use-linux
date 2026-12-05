@@ -575,6 +575,8 @@ comparing them with a widget-local target.
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the local development workflow, CI gates, and PR expectations. Report security vulnerabilities through [SECURITY.md](SECURITY.md), not public issues.
 
+For scoped KDE accessibility evidence in a private session, use the [isolated accessibility check](docs/testing/kde-accessibility.md).
+
 ## Credits
 
 Extracted from [`codex-desktop-linux`](https://github.com/avifenesh/codex-desktop-linux), the Linux distribution of Codex Desktop, which continues to ship this same binary as a bundled plugin. Maintained by [Avi Fenesh](https://github.com/avifenesh).
