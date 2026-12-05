@@ -506,7 +506,11 @@ class BuilderTest(unittest.TestCase):
     def test_candidate_export_ignores_ambient_attributes_and_filters(self):
         candidate = self.unit.candidates[SYNTHETIC]
         clone = self.tmp / "attributed"
-        sh("git", "clone", "--quiet", "--shared", "--no-checkout", str(self.unit.repo), str(clone))
+        # Borrow the fixture's objects directly. `git clone --shared` falls back to a
+        # fetch of branch tips when the fixture is shallow, as it is in a CI checkout,
+        # and the detached candidate commits would be missing.
+        sh("git", "init", "--quiet", str(clone), env=git_env())
+        (clone / ".git/objects/info/alternates").write_text(f"{self.unit.repo / '.git/objects'}\n")
         # A smudge filter in the repository's own config and attributes, and a global
         # attributes file asking for CRLF line endings.
         (clone / ".git/info").mkdir(exist_ok=True)
