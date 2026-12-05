@@ -7,7 +7,8 @@ qualification need their own evidence.
 
 The supported profile needs Linux, unprivileged Bubblewrap namespaces, KWin's
 virtual software-rendered session, `dbus-run-session`, `dbus-daemon`, AT-SPI,
-`gdbus`, Python 3, and PyQt6.
+`gdbus`, Python 3.9 or later (the runner uses `Path.is_relative_to`), and
+PyQt6. The control has run only on Python 3.14.6.
 
 The runner sets these environment-specific inputs inside the private session
 only: `ATSPI_DBUS_IMPLEMENTATION=dbus-daemon` selects the AT-SPI bus daemon,

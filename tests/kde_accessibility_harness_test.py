@@ -2,6 +2,7 @@
 """Exercise the private KDE harness through its executable/output arguments."""
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -81,8 +82,9 @@ def serve():
     if CASE == "hangup":
         # Hold the sandbox open until the control has sent the hangup and then
         # writes this file. The harness is still waiting for the first
-        # response, so none of its stop paths is running; its 12-second
-        # watchdog bounds this wait.
+        # response, so none of its stop paths is running. The fake's own
+        # 8-second deadline bounds this wait; the harness's 12-second
+        # watchdog is the later limit.
         release = Path("/out/hangup-release")
         deadline = time.monotonic() + 8
         while not release.is_file():
@@ -277,6 +279,129 @@ module.main()
             "error": "standard input is not /dev/null"}
 
 
+def load_runner(runner):
+    spec = importlib.util.spec_from_file_location("kde_accessibility", runner)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def checked_node(index, name, parent, text=None):
+    return {
+        "index": index, "parent_index": parent, "role": "text", "name": name,
+        "text": None if text is None else {
+            "content": text, "character_count": len(text), "caret_offset": 0,
+            "truncated": False, "selections": [],
+        },
+    }
+
+
+def checked_response(nodes, copy_edit=None, indent=None):
+    # A scoped state for CulTarget; nodes follow the application root, and the
+    # text copy is serialized separately so it can differ from the state.
+    tree = [{"index": 0, "parent_index": None, "role": "application",
+             "name": "CulTarget", "text": None}] + nodes
+    state = {
+        "app_name_or_bundle_identifier": "CulTarget",
+        "accessibility_error": None, "tree_scoped": True,
+        "accessibility_tree_truncated": False, "accessibility_tree": tree,
+        "accessibility_tree_raw_count": len(tree), "screenshot": None,
+    }
+    copy = json.loads(json.dumps(state))
+    if copy_edit:
+        copy_edit(copy)
+    return {"result": {
+        "isError": False, "structuredContent": state,
+        "content": [{"type": "text", "text": json.dumps(
+            copy, indent=indent, sort_keys=indent is not None)}]}}
+
+
+def check_validation(root, runner):
+    directory = root / "validate-direct"
+    directory.mkdir(mode=0o700)
+    validate = load_runner(runner).validate
+    field = [checked_node(1, "TARGET_FIELD", 0, "TARGET_FIELD")]
+
+    def with_extra(node):
+        return field + [node]
+
+    def set_value(key, value):
+        return lambda state: state.__setitem__(key, value)
+
+    marker_parent = lambda value: [checked_node(1, "TARGET_FIELD", value,
+                                                "TARGET_FIELD")]
+    detached = "CulTarget: node detached from application root"
+    missing = "CulTarget: expected field missing"
+    differs = "CulTarget: text copy differs from structured state"
+    # Each case is (name, response, expected error or None for accepted).
+    table = (
+        ("accepts-scoped-tree", checked_response(field), None),
+        ("accepts-reordered-spaced-copy",
+         checked_response(field, indent=4), None),
+        ("accepts-nested-marker-chain", checked_response([
+            checked_node(1, "group", 0), checked_node(2, "inner", 1),
+            checked_node(3, "TARGET_FIELD", 2, "TARGET_FIELD")]), None),
+        ("copy-true-as-1", checked_response(
+            field, copy_edit=set_value("tree_scoped", 1)), differs),
+        ("copy-false-as-0", checked_response(
+            field, copy_edit=set_value("accessibility_tree_truncated", 0)),
+         differs),
+        ("marker-parent-false", checked_response(marker_parent(False)), missing),
+        ("marker-parent-float", checked_response(marker_parent(0.0)), missing),
+        ("other-node-self-parent", checked_response(
+            with_extra(checked_node(2, "Other", 2))), detached),
+        ("other-node-missing-parent", checked_response(
+            with_extra(checked_node(2, "Other", 99))), detached),
+        ("other-node-parent-false", checked_response(
+            with_extra(checked_node(2, "Other", False))), detached),
+    )
+    results = []
+    for name, response, expected in table:
+        try:
+            validate(response, "CulTarget", "TARGET_FIELD", "DECOY_FIELD")
+            error = None
+        except RuntimeError as failure:
+            error = str(failure)
+        assert error == expected, (
+            f"validate-direct {name}: expected {expected!r}, observed {error!r}")
+        results.append({"name": name, "error": error})
+    (directory / "results.json").write_text(json.dumps(results, indent=2) + "\n")
+    return {"case": "validate-direct", "checked": len(results)}
+
+
+def check_stop_after_stdin_hangup(root, runner):
+    # A child that closed its end of standard input and keeps running makes the
+    # parent's flush and then close raise BrokenPipeError; stop() must still
+    # terminate and reap it.
+    directory = root / "stop-broken-pipe"
+    directory.mkdir(mode=0o700)
+    stop = load_runner(runner).stop
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c",
+         "import os, sys, time\nos.close(0)\nprint('ready', flush=True)\n"
+         "time.sleep(60)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert process.stdout.readline() == b"ready\n", "child did not close stdin"
+        process.stdin.write(b"pending\n")
+        try:
+            process.stdin.flush()
+        except BrokenPipeError:
+            pass
+        else:
+            raise AssertionError("flush into a closed pipe did not fail")
+        outcome = stop("child", process)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        process.stdout.close()
+    (directory / "outcome.json").write_text(json.dumps(outcome, indent=2) + "\n")
+    assert outcome.get("reaped") is True and outcome.get("action") == "terminated", (
+        f"stop-broken-pipe: observed {outcome!r}")
+    return {"case": "stop-broken-pipe", "outcome": outcome}
+
+
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("usage: kde_accessibility_harness_test.py NEW_EVIDENCE_DIRECTORY")
@@ -286,7 +411,9 @@ def main():
     if not harness.is_file():
         raise AssertionError("harness entry point missing; behavior unobserved")
     runner = harness.with_name("kde_accessibility.py")
-    cases = [check_rejection_before_spawn(root, runner)]
+    cases = [check_rejection_before_spawn(root, runner),
+             check_validation(root, runner),
+             check_stop_after_stdin_hangup(root, runner)]
     namespaces = {
         name: os.readlink("/proc/self/ns/" + name)
         for name in ("user", "mnt", "pid", "net", "ipc")

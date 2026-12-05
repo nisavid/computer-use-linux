@@ -107,7 +107,11 @@ def stop(name, process):
     action = "already-exited"
     if process.poll() is None:
         if process.stdin is not None:
-            process.stdin.close()
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                # The child already closed its end; still terminate and reap it.
+                pass
         try:
             process.wait(timeout=0.3)
             action = "closed-stdin"
@@ -150,7 +154,10 @@ def validate(response, app, marker, foreign):
             copy = json.loads(block.get("text"))
         except (TypeError, ValueError):
             copy = None
-        require(copy == state, app + ": text copy differs from structured state")
+        # Compare canonical JSON: Python equality would accept true as 1.
+        require(json.dumps(copy, sort_keys=True, separators=(",", ":"))
+                == json.dumps(state, sort_keys=True, separators=(",", ":")),
+                app + ": text copy differs from structured state")
     tree = state.get("accessibility_tree")
     require(isinstance(tree, list) and tree
             and all(isinstance(node, dict) for node in tree), app + ": missing tree")
@@ -169,7 +176,8 @@ def validate(response, app, marker, foreign):
         seen = set()
         while node.get("parent_index") is not None:
             parent = node["parent_index"]
-            if parent in seen or parent not in nodes:
+            # Only an integer is an index; False and 0.0 would equal 0.
+            if type(parent) is not int or parent in seen or parent not in nodes:
                 return False
             seen.add(parent)
             node = nodes[parent]
@@ -180,6 +188,8 @@ def validate(response, app, marker, foreign):
                 and node["text"].get("truncated") is False
                 and in_application(node) for node in tree),
             app + ": expected field missing")
+    require(all(in_application(node) for node in tree),
+            app + ": node detached from application root")
     require(foreign not in json.dumps(tree), app + ": foreign marker in tree")
 
 
