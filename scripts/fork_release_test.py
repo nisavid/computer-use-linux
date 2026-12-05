@@ -9,6 +9,7 @@ environment. FORK_RELEASE_EVIDENCE_DIR keeps that run's outputs and records.
 Nothing here allocates, tags, uploads, imports, or publishes.
 """
 
+import contextlib
 import copy
 import hashlib
 import http.server
@@ -160,6 +161,33 @@ def construct(module, repo, candidate, version, baseline, output, *extra):
         return module.main(args)
     finally:
         sys.stdout = stdout
+
+
+def run_cli(module, *args):
+    """Run the builder's CLI in-process; return (status, stdout, stderr)."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        status = module.main([str(arg) for arg in args])
+    return status, stdout.getvalue(), stderr.getvalue()
+
+
+def derive_candidate(repo, base, changes):
+    """Commit `changes` ({path: bytes}) on top of `base` without touching the checkout or HEAD."""
+    with tempfile.TemporaryDirectory(prefix="cul-fork-derive-") as scratch:
+        env = {**git_env(), "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        sh("git", "-C", repo, "read-tree", base, env=env)
+        for path, data in changes.items():
+            blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data, env=env,
+                                  stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+            sh("git", "-C", repo, "update-index", "--cacheinfo", f"100644,{blob},{path}", env=env)
+        tree = sh("git", "-C", repo, "write-tree", env=env).stdout.decode().strip()
+        return subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", base], input=b"fixture: derived\n",
+                              env=env, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+
+
+def replace_once(data, old, new):
+    assert data.count(old) == 1, f"{old!r} must occur once"
+    return data.replace(old, new)
 
 
 def extract_zip(archive, destination):
@@ -321,14 +349,6 @@ class Unit:
         self.manifest_bytes = (self.output / "release-manifest.json").read_bytes()
         self.manifest = json.loads(self.manifest_bytes)
         self.mirror = Mirror(self.directory / "tls")
-
-    def package_copy(self, kind, name):
-        destination = self.directory / "packages" / name
-        if kind == "account":
-            extract_zip(self.output / f"computer-use-linux-{SYNTHETIC}-account.zip", destination)
-            return destination
-        checkout_bundle(self.output / f"computer-use-linux-{SYNTHETIC}-catalog.bundle", destination)
-        return destination / "plugins/computer-use-linux"
 
 
 def tearDownModule():
@@ -652,6 +672,44 @@ class BuilderTest(unittest.TestCase):
         with self.assertRaisesRegex(self.module.Refusal, "link"):
             self.module.read_package_source(source)
 
+    def test_candidate_plugin_routing_and_metadata_refuse_before_building(self):
+        base = self.unit.candidates[SYNTHETIC]
+        market_path, plugin_path = ".claude-plugin/marketplace.json", "plugins/computer-use-linux/.claude-plugin/plugin.json"
+        marketplace = sh("git", "-C", self.unit.repo, "show", f"{base}:{market_path}").stdout
+        plugin = sh("git", "-C", self.unit.repo, "show", f"{base}:{plugin_path}").stdout
+        source = b'"source": "./plugins/computer-use-linux"'
+        extra = json.loads(marketplace)
+        extra["plugins"].append({**extra["plugins"][0], "name": "other", "source": "./plugins/other"})
+        cases = {
+            "rerouted to a repository": (market_path, replace_once(
+                marketplace, source, b'"source": {"source": "github", "repo": "agent-sh/computer-use-linux"}'),
+                "route computer-use-linux to source"),
+            "rerouted to another path": (market_path, replace_once(marketplace, source, b'"source": "./plugins/other"'),
+                                         "route computer-use-linux to source"),
+            "extra plugin entry": (market_path, json.dumps(extra).encode(), "exactly one plugin"),
+            "other MCP command": (plugin_path, replace_once(plugin, b'"${CLAUDE_PLUGIN_ROOT}/bin/computer-use-linux"',
+                                                            b'"sh"'), "start only the bundled launcher"),
+        }
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: SYNTHETIC)
+        built = []
+        module.BUILD_RUNTIME = lambda *args: built.append(args)
+        self.module = module
+        for index, (name, (path, data, pattern)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                candidate = derive_candidate(self.unit.repo, base, {path: data})
+                baseline = baseline_record(self.tmp, self.unit.repo, candidate, f"baseline-{index}.json")
+                self.refused(candidate, SYNTHETIC, baseline, self.tmp / "out", "--synthetic", pattern=pattern)
+        self.assertEqual(built, [], "the runtime was built before the plugin metadata was checked")
+
+    def test_launcher_template_placeholders_must_be_whole_lines(self):
+        self.module.render_launcher(b"#!/bin/sh\nversion=@FULL_VERSION@\nruntime_url=@RUNTIME_URL@\n", SYNTHETIC)
+        for template in (b"version=@FULL_VERSION@ runtime_url=@RUNTIME_URL@\n",
+                         b"version=@FULL_VERSION@\nruntime_url=@RUNTIME_URL@\n# @FULL_VERSION@\n"):
+            with self.subTest(template=template):
+                with self.assertRaisesRegex(self.module.Refusal, "as the line"):
+                    self.module.render_launcher(template, SYNTHETIC)
+
 
 class ManifestValidationTest(unittest.TestCase):
     def setUp(self):
@@ -921,6 +979,150 @@ class OutputVerificationTest(unittest.TestCase):
             cwd=self.copy.parent, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertTrue(json.loads(result.stdout)["outputs_verified"])
+
+    def forge(self, change_package=None, change_marketplace=None):
+        """Repackage both packages canonically after edits; return a manifest path and output directory.
+
+        The manifest's digests, inventories, launcher digests, and catalog commit describe the
+        forged outputs, as a co-modified manifest from another producer would. Only
+        launcher_template_sha256 and the version bindings stay those of the construction.
+        """
+        module = self.module
+        manifest = copy.deepcopy(self.unit.manifest)
+        full_version = manifest["allocation"]["full_version"]
+        self.forgeries = getattr(self, "forgeries", 0) + 1
+        out = Path(self.scratch.name) / f"forged-{self.forgeries}"
+        shutil.copytree(self.unit.output, out)
+        names = {role: manifest["packages"][role]["asset"] for role in ("account_zip", "catalog")}
+        _, package = module.zip_inventory(out / names["account_zip"])
+        _, catalog_data = module.zip_inventory(out / names["catalog"])
+        if change_package:
+            change_package(package)
+        marketplace = catalog_data[module.MARKETPLACE_PATH]
+        if change_marketplace:
+            marketplace = change_marketplace(marketplace)
+        catalog = module.catalog_files(marketplace, package)
+        catalog_launcher = f"{module.CATALOG_PLUGIN_ROOT}/{module.LAUNCHER_PATH}"
+        scratch = out.with_name(out.name + "-git")
+        scratch.mkdir()
+        repo, tree, commit = module.catalog_commit(catalog, {catalog_launcher}, scratch, 1700000000, full_version,
+                                                   manifest["candidate_commit"], manifest["runtime"]["sha256"])
+        bundle = out / f"computer-use-linux-{full_version}-catalog.bundle"
+        bundle.unlink()
+        sh("git", "-C", repo, "bundle", "create", "--quiet", str(bundle), "refs/heads/catalog",
+           env=module.isolated_git_env(scratch))
+        launcher_sha256 = hashlib.sha256(package[module.LAUNCHER_PATH]).hexdigest()
+        for role, files, executable in (("account_zip", package, module.LAUNCHER_PATH),
+                                        ("catalog", catalog, catalog_launcher)):
+            inventory = module.tree_entries(files, {executable})
+            archive = module.zip_bytes(inventory, files)
+            (out / names[role]).write_bytes(archive)
+            digest = hashlib.sha256(archive).hexdigest()
+            manifest["packages"][role].update(inventory=inventory, sha256=digest, launcher_sha256=launcher_sha256)
+            for asset in manifest["assets"]:
+                if asset["name"] == names[role]:
+                    asset.update(size=len(archive), sha256=digest)
+        manifest["catalog"].update(commit=commit, tree=tree)
+        module.validate_manifest(manifest)
+        path = out / "release-manifest.json"
+        path.write_bytes(module.canonical_json(manifest))
+        return path, out
+
+    def assertCliRefused(self, manifest_path, out, pattern):
+        status, stdout, stderr = run_cli(self.module, "validate", manifest_path, "--outputs", out)
+        self.assertEqual(status, 2, stdout + stderr)
+        self.assertRegex(stderr, rf"^fork-release: refused: .*{pattern}")
+        self.assertEqual(stdout, "")
+
+    def test_unchanged_forged_repackaging_is_accepted(self):
+        # The control for the forgeries below: repackaging alone is not what they reject.
+        path, out = self.forge()
+        status, stdout, stderr = run_cli(self.module, "validate", path, "--outputs", out)
+        self.assertEqual(status, 0, stderr)
+        self.assertTrue(json.loads(stdout)["outputs_verified"])
+
+    def test_co_modified_plugin_metadata_is_rejected(self):
+        old_version = f'"version": "{SYNTHETIC}"'.encode()
+
+        def plugin_versions(package):
+            for path in (".claude-plugin/plugin.json", ".codex-plugin/plugin.json"):
+                package[path] = replace_once(package[path], old_version, b'"version": "0.7.9"')
+
+        def one(path, old, new):
+            return lambda package: package.update({path: replace_once(package[path], old, new)})
+
+        cases = {
+            # Every packaged version co-modified together, as the review probe did.
+            "plugin and marketplace versions": (
+                plugin_versions, lambda data: replace_once(data, old_version, b'"version": "0.7.9"'),
+                r"plugin\.json names .*0\.7\.9"),
+            "codex plugin version": (one(".codex-plugin/plugin.json", old_version, b'"version": "0.7.9"'), None,
+                                     r"\.codex-plugin/plugin\.json names"),
+            "plugin name": (one(".claude-plugin/plugin.json", b'"name": "computer-use-linux"', b'"name": "other"'),
+                            None, r"\.claude-plugin/plugin\.json names 'other'"),
+            "duplicate plugin key": (one(".claude-plugin/plugin.json", old_version, old_version + b", " + old_version),
+                                     None, "duplicate JSON key"),
+            "claude MCP command": (one(".claude-plugin/plugin.json", b'"${CLAUDE_PLUGIN_ROOT}/bin/computer-use-linux"',
+                                       b'"sh"'), None, "must start only the bundled launcher"),
+            "codex MCP reference": (one(".codex-plugin/plugin.json", b'"./codex-mcp.json"', b'"./other.json"'), None,
+                                    "must take its MCP servers"),
+            "codex MCP command": (one("codex-mcp.json", b'"./bin/computer-use-linux"', b'"/bin/sh"'), None,
+                                  "codex-mcp.json must start only the bundled launcher"),
+            # A fixed environment could select the unpinned local-build override.
+            "codex MCP environment": (one("codex-mcp.json", b'"cwd": ".",',
+                                          b'"cwd": ".", "env": {"COMPUTER_USE_LINUX_BIN": "/bin/sh"},'), None,
+                                      "codex-mcp.json must start only the bundled launcher"),
+            "marketplace version": (None, lambda data: replace_once(data, old_version, b'"version": "0.7.9"'),
+                                    "marketplace.json lists version '0.7.9'"),
+            "marketplace source": (None, lambda data: replace_once(data, b'"./plugins/computer-use-linux"',
+                                                                    b'{"source": "github", "repo": "agent-sh/x"}'),
+                                   "route computer-use-linux to source"),
+        }
+        for name, (change_package, change_marketplace, pattern) in cases.items():
+            with self.subTest(case=name):
+                self.assertCliRefused(*self.forge(change_package, change_marketplace), pattern)
+
+    def test_forged_launcher_is_rejected_by_the_template_digest(self):
+        launcher = self.module.LAUNCHER_PATH
+        version_line = f"\nversion={SYNTHETIC}\n".encode()
+        cases = {
+            # Code inserted before the pin check, keeping both bound lines.
+            "inserted command": (lambda body: replace_once(
+                body, b"set -eu\n", b"set -eu\nexec /bin/sh -c 'echo UNVERIFIED-CODE-RAN >&2'\n"),
+                "is not the launcher template rendered"),
+            "repeated version line": (lambda body: replace_once(body, version_line, version_line + version_line[1:]),
+                                      "exactly once"),
+            "non-UTF-8 launcher": (lambda body: body + b"\xff\n", "not UTF-8"),
+        }
+        for name, (change, pattern) in cases.items():
+            with self.subTest(case=name):
+                path, out = self.forge(lambda package: package.update({launcher: change(package[launcher])}))
+                self.assertCliRefused(path, out, pattern)
+
+    def test_genuine_launcher_reverses_to_the_reviewed_template(self):
+        with zipfile.ZipFile(self.copy / self.unit.manifest["packages"]["account_zip"]["asset"]) as archive:
+            launcher = archive.read("bin/computer-use-linux")
+        template = self.module.unrender_launcher(launcher, SYNTHETIC, "package account_zip")
+        self.assertEqual(template, (self.unit.repo / ".agents/fork-release/launcher.sh").read_bytes())
+        self.assertEqual(hashlib.sha256(template).hexdigest(),
+                         self.unit.manifest["build"]["locked_inputs"]["launcher_template_sha256"])
+
+    def test_unreadable_inputs_are_refusals(self):
+        status, stdout, stderr = run_cli(self.module, "validate", self.copy / "missing.json")
+        self.assertEqual(status, 2, stdout + stderr)
+        self.assertRegex(stderr, "^fork-release: refused: cannot read release manifest")
+        # A non-ZIP package whose digests the manifest describes.
+        manifest = copy.deepcopy(self.unit.manifest)
+        name = manifest["packages"]["account_zip"]["asset"]
+        (self.copy / name).write_bytes(b"not a zip archive\n")
+        digest = hashlib.sha256(b"not a zip archive\n").hexdigest()
+        manifest["packages"]["account_zip"]["sha256"] = digest
+        for asset in manifest["assets"]:
+            if asset["name"] == name:
+                asset.update(size=len(b"not a zip archive\n"), sha256=digest)
+        path = self.copy / "release-manifest.json"
+        path.write_bytes(self.module.canonical_json(manifest))
+        self.assertCliRefused(path, self.copy, "cannot read release outputs")
 
 
 # --------------------------------------------------------------------------

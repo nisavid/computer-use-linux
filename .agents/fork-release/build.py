@@ -43,16 +43,27 @@ PLUGIN_SOURCE = "plugins/computer-use-linux"
 MARKETPLACE_PATH = ".claude-plugin/marketplace.json"
 DIVERGENCE_RECORD_PATH = "docs/agents/fork-stewardship.md"
 LAUNCHER_PATH = "bin/computer-use-linux"
+# Launcher template lines that construct renders and validate reverses: (prefix, placeholder).
+LAUNCHER_BINDINGS = (("version=", "@FULL_VERSION@"), ("runtime_url=", "@RUNTIME_URL@"))
 PIN_PATH = "release-sha256.txt"
 LICENSE_PATH = "LICENSE"
 CATALOG_PLUGIN_ROOT = "plugins/computer-use-linux"
+# The catalog's marketplace entry must route to the plugin root the catalog carries.
+MARKETPLACE_SOURCE = f"./{CATALOG_PLUGIN_ROOT}"
+CLAUDE_PLUGIN_MANIFEST = ".claude-plugin/plugin.json"
+CODEX_PLUGIN_MANIFEST = ".codex-plugin/plugin.json"
+CODEX_MCP_PATH = "codex-mcp.json"
 VERSION_SOURCES = (
     ("Cargo.toml", "cargo"),
     ("package.json", "json:version"),
-    (f"{PLUGIN_SOURCE}/.claude-plugin/plugin.json", "json:version"),
-    (f"{PLUGIN_SOURCE}/.codex-plugin/plugin.json", "json:version"),
+    (f"{PLUGIN_SOURCE}/{CLAUDE_PLUGIN_MANIFEST}", "json:version"),
+    (f"{PLUGIN_SOURCE}/{CODEX_PLUGIN_MANIFEST}", "json:version"),
     (MARKETPLACE_PATH, "marketplace"),
 )
+# The packaged MCP servers start the bundled launcher and nothing else.
+CLAUDE_MCP_SERVERS = {PLUGIN_NAME: {"command": "${CLAUDE_PLUGIN_ROOT}/" + LAUNCHER_PATH, "args": ["mcp"]}}
+CODEX_MCP_REFERENCE = f"./{CODEX_MCP_PATH}"
+CODEX_MCP_LAUNCH = {"command": f"./{LAUNCHER_PATH}", "args": ["mcp"], "cwd": "."}
 # Archive construction inputs, declared in every package record.
 ARCHIVE_POLICY = {
     "format": "zip",
@@ -67,7 +78,8 @@ ARCHIVE_POLICY = {
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 SYNTHETIC_ROUTE_RESULT = "synthetic-unallocated"
 TARGET = "x86_64-unknown-linux-gnu"
-# Exact key sets of the build sub-records that construct writes and validate requires.
+# Exact key sets of the build sub-records. validate_manifest owns them; the producers in
+# construct do not use them and rely on construct's self-validation to catch drift.
 TOOLCHAIN_KEYS = ("channel", "rustc", "rustc_commit", "llvm", "cargo", "cargo_commit", "host", "target")
 RUNTIME_INPUT_KEYS = ("elf_interpreter", "needed_libraries", "minimum_glibc")
 REPRODUCTION_KEYS = ("commands", "environment", "source", "host_tools", "equivalence")
@@ -262,10 +274,49 @@ def read_source_version(repo, commit, path, kind):
         return match.group(1)
     record = load_json_bytes(data, path)
     if kind == "marketplace":
-        entries = [p for p in record.get("plugins", []) if p.get("name") == PLUGIN_NAME]
-        require(len(entries) == 1, f"{path} must list {PLUGIN_NAME} exactly once")
-        return entries[0].get("version")
+        return marketplace_entry(record, path).get("version")
+    require(isinstance(record, dict), f"{path} must be a JSON object")
     return record.get("version")
+
+
+def marketplace_entry(record, where):
+    """Return the marketplace's one plugin entry, which must route to the catalog's plugin root."""
+    plugins = record.get("plugins") if isinstance(record, dict) else None
+    require(isinstance(plugins, list) and len(plugins) == 1 and isinstance(plugins[0], dict)
+            and plugins[0].get("name") == PLUGIN_NAME, f"{where} must list exactly one plugin, {PLUGIN_NAME}")
+    entry = plugins[0]
+    require(entry.get("source") == MARKETPLACE_SOURCE,
+            f"{where} must route {PLUGIN_NAME} to source {MARKETPLACE_SOURCE!r}, not {entry.get('source')!r}")
+    return entry
+
+
+def check_plugin_metadata(files, full_version, where):
+    """Require the plugin manifests to name this plugin at this version and start the bundled launcher.
+
+    `files` maps paths relative to the plugin root to their bytes.
+    """
+    records = {}
+    for path in (CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST, CODEX_MCP_PATH):
+        require(path in files, f"{where} lacks {path}")
+        records[path] = load_json_bytes(files[path], f"{where} {path}")
+        require(isinstance(records[path], dict), f"{where} {path} must be a JSON object")
+    for path in (CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST):
+        record = records[path]
+        require(record.get("name") == PLUGIN_NAME and record.get("version") == full_version,
+                f"{where} {path} names {record.get('name')!r} {record.get('version')!r}, "
+                f"not {PLUGIN_NAME!r} {full_version!r}")
+    require(records[CLAUDE_PLUGIN_MANIFEST].get("mcpServers") == CLAUDE_MCP_SERVERS,
+            f"{where} {CLAUDE_PLUGIN_MANIFEST} must start only the bundled launcher")
+    require(records[CODEX_PLUGIN_MANIFEST].get("mcpServers") == CODEX_MCP_REFERENCE,
+            f"{where} {CODEX_PLUGIN_MANIFEST} must take its MCP servers from {CODEX_MCP_REFERENCE}")
+    servers = records[CODEX_MCP_PATH].get("mcpServers")
+    server = servers.get(PLUGIN_NAME) if isinstance(servers, dict) and set(servers) == {PLUGIN_NAME} else None
+    # Besides the launch itself, only the names of host variables to pass through; no fixed values.
+    passed = server.get("env_vars") if isinstance(server, dict) else None
+    require(isinstance(server, dict) and set(server) == {*CODEX_MCP_LAUNCH, "env_vars"}
+            and {key: server[key] for key in CODEX_MCP_LAUNCH} == CODEX_MCP_LAUNCH
+            and isinstance(passed, list) and all(isinstance(name, str) for name in passed),
+            f"{where} {CODEX_MCP_PATH} must start only the bundled launcher")
 
 
 def cargo_lock_version(repo, commit):
@@ -286,6 +337,9 @@ def check_candidate(repo, candidate, full_version):
         require(found == full_version, f"{path} version {found!r} != full version {full_version!r}")
     found = cargo_lock_version(repo, candidate)
     require(found == full_version, f"Cargo.lock version {found!r} != full version {full_version!r}")
+    plugin_files = {path: show_blob(repo, candidate, f"{PLUGIN_SOURCE}/{path}")
+                    for path in (CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST, CODEX_MCP_PATH)}
+    check_plugin_metadata(plugin_files, full_version, f"candidate {PLUGIN_SOURCE}")
     return {
         "tree": git_text(repo, "rev-parse", f"{candidate}^{{tree}}"),
         "commit_time": int(git_text(repo, "show", "-s", "--format=%ct", candidate)),
@@ -649,15 +703,37 @@ def read_package_source(source):
     return files
 
 
+def launcher_values(full_version):
+    return {"@FULL_VERSION@": full_version, "@RUNTIME_URL@": runtime_url(full_version)}
+
+
 def render_launcher(template, full_version):
-    url = runtime_url(full_version)
-    require(URL_SAFE.fullmatch(url) is not None, "runtime URL has unsafe characters")
+    """Replace each bound template line, which must be the placeholder's only occurrence."""
+    values = launcher_values(full_version)
+    require(URL_SAFE.fullmatch(values["@RUNTIME_URL@"]) is not None, "runtime URL has unsafe characters")
     text = template.decode("utf-8")
-    for placeholder in ("@FULL_VERSION@", "@RUNTIME_URL@"):
-        require(text.count(placeholder) == 1, f"launcher template must contain {placeholder} once")
-    text = text.replace("@FULL_VERSION@", full_version).replace("@RUNTIME_URL@", url)
+    lines = text.split("\n")
+    for prefix, placeholder in LAUNCHER_BINDINGS:
+        require(text.count(placeholder) == 1 and lines.count(prefix + placeholder) == 1,
+                f"launcher template must contain {placeholder} once, as the line {prefix}{placeholder}")
+        lines[lines.index(prefix + placeholder)] = prefix + values[placeholder]
+    text = "\n".join(lines)
     require(PLACEHOLDER.search(text) is None, "launcher template has an unknown placeholder")
     return text.encode("utf-8")
+
+
+def unrender_launcher(launcher, full_version, where):
+    """Invert render_launcher: restore each bound line, which must occur exactly once, to its placeholder."""
+    try:
+        lines = launcher.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        raise Refusal(f"{where} launcher is not UTF-8") from None
+    values = launcher_values(full_version)
+    for prefix, placeholder in LAUNCHER_BINDINGS:
+        rendered = prefix + values[placeholder]
+        require(lines.count(rendered) == 1, f"{where} launcher must hold the line {rendered} exactly once")
+        lines[lines.index(rendered)] = prefix + placeholder
+    return "\n".join(lines).encode("utf-8")
 
 
 def pin_record(full_version, runtime_sha256):
@@ -1142,6 +1218,8 @@ def zip_inventory(path):
     entries, data = [], {}
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
+        # These policy checks give specific diagnostics; verify_outputs enforces the
+        # policy by comparing the archive with the canonical zip_bytes encoding.
         require(len(names) == len(set(names)), f"{path.name} repeats an entry")
         for info in archive.infolist():
             directory = info.filename.endswith("/")
@@ -1189,11 +1267,20 @@ def verify_outputs(manifest, output):
         launcher = data[package["launcher_path"]]
         pin = data[package["pin_path"]]
         require(pin == pin_record(full_version, manifest["runtime"]["sha256"]), f"package {role} pin record differs")
-        text = launcher.decode("utf-8")
-        require(f"\nversion={full_version}\n" in text and f"\nruntime_url={runtime_url(full_version)}\n" in text,
-                f"package {role} launcher binds another version or runtime URL")
+        # The launcher must be the reviewed template rendered for this version, byte for byte.
+        template = unrender_launcher(launcher, full_version, f"package {role}")
+        require(sha256_bytes(template) == manifest["build"]["locked_inputs"]["launcher_template_sha256"],
+                f"package {role} launcher is not the launcher template rendered for {full_version}")
         launcher_expected = launcher_expected or launcher
         require(launcher == launcher_expected, "packages carry different launchers")
+        prefix = package["launcher_path"][:-len(LAUNCHER_PATH)]
+        plugin_files = {path[len(prefix):]: body for path, body in data.items() if path.startswith(prefix)}
+        check_plugin_metadata(plugin_files, full_version, f"package {role}")
+        if role == "catalog":
+            marketplace = load_json_bytes(data[MARKETPLACE_PATH], f"package {role} {MARKETPLACE_PATH}")
+            entry = marketplace_entry(marketplace, f"package {role} {MARKETPLACE_PATH}")
+            require(entry.get("version") == full_version,
+                    f"package {role} {MARKETPLACE_PATH} lists version {entry.get('version')!r}, not {full_version!r}")
     bundle = output / f"computer-use-linux-{full_version}-catalog.bundle"
     require(bundle.is_file(), "missing catalog bundle")
     with tempfile.TemporaryDirectory(prefix="cul-catalog-verify-") as scratch:
@@ -1230,10 +1317,17 @@ def verify_outputs(manifest, output):
 
 
 def validate(args):
-    manifest, data = load_json_file(args.manifest, "release manifest")
+    # Unreadable inputs are rejections too: report them as refusals, not tracebacks.
+    try:
+        manifest, data = load_json_file(args.manifest, "release manifest")
+    except OSError as error:
+        raise Refusal(f"cannot read release manifest: {error}") from None
     validate_manifest(manifest)
     if args.outputs:
-        verify_outputs(manifest, args.outputs)
+        try:
+            verify_outputs(manifest, args.outputs)
+        except (OSError, zipfile.BadZipFile, UnicodeDecodeError) as error:
+            raise Refusal(f"cannot read release outputs: {error}") from None
     print(json.dumps({
         "status": "valid",
         "manifest_sha256": sha256_bytes(data),

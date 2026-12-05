@@ -131,10 +131,24 @@ A real construction passes `--allocation-receipt <receipt.json>` instead of
 `--synthetic`; `--latest-observation <record.json>` adds the comparison-only
 digest. `construct` builds from the committed builder only. It refuses with exit
 status 2 before writing a manifest when the builder files differ from its
-revision, a version source disagrees with the full version, the baseline binds
-another candidate, divergence digest, or version line, or the runtime's MCP
+revision, a version source disagrees with the full version, the marketplace
+does not list exactly one plugin, `computer-use-linux` with source
+`./plugins/computer-use-linux`, a plugin manifest names another plugin or an
+MCP server that does not start the bundled launcher, the baseline binds another
+candidate, divergence digest, or version line, or the runtime's MCP
 `initialize` reports another version. It validates the manifest and every
 output, then writes `release-manifest.json` and its `.sha256` file.
+
+`validate` exits 2 on any refusal, unreadable input included. With `--outputs`
+it checks each output against the manifest: asset digests, canonical archives,
+the pin, both plugin manifests and `codex-mcp.json` in each package, the
+catalog's marketplace entry, and the launcher. With its one `version=` line and
+one `runtime_url=` line restored to their placeholders, the launcher must hash
+to `build.locked_inputs.launcher_template_sha256`. `validate` proves only that
+the manifest is internally consistent and that the outputs agree with the
+manifest it is given. Before relying on its verdict, a consumer must compare
+the printed `manifest_sha256` with the digest retained from construction
+(`release-manifest.json.sha256`) or from review.
 
 The builder encodes choices this interface leaves open:
 
@@ -214,6 +228,9 @@ directories. Two overrides change what a run proves:
 - `COMPUTER_USE_LINUX_DOWNLOAD_BASE` replaces the download base URL, as
   `<base>/<asset>`; the bundled pin still decides. Use it for draft
   qualification and record it, because it proves nothing about public download.
+  Draft assets cannot be fetched anonymously at `<base>/<asset>`, so draft
+  qualification serves the retrieved draft bytes from a re-serving HTTPS mirror
+  whose identity and CA are recorded.
 - `COMPUTER_USE_LINUX_BIN` executes a local build and skips the pin, download,
   and cache. Evidence observed through it qualifies neither the launcher nor
   the released runtime.

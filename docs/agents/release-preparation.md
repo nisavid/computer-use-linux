@@ -158,7 +158,10 @@ The builder described in `release-unit.md` covers part of these steps. One
 `construct` run builds the runtime and records its locked inputs, packages both
 installation packages, binds them in a manifest, and validates that manifest
 and every output before writing it. `validate` repeats the manifest checks and,
-with `--outputs`, the output checks for a consumer. Neither command produces
+with `--outputs`, the output checks for a consumer. It proves only internal
+consistency and agreement of the outputs with the manifest it is given; a
+consumer compares its printed `manifest_sha256` with the digest retained from
+construction or review before relying on the verdict. Neither command produces
 reproducibility, refusal/cache, or contained-start evidence for a unit;
 `release-unit.md` gives the two-construction reproduction procedure and states
 which contained-start evidence is maintained. Construction and qualification

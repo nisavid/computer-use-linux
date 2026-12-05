@@ -78,7 +78,7 @@ pinned_digest() {
 expected=$(pinned_digest)
 
 if [ -n "${COMPUTER_USE_LINUX_DOWNLOAD_BASE:-}" ]; then
-  # Origin override for mirrors and local tests; the bundled pin still decides.
+  # Download-base override (`<base>/<asset>`) for mirrors and local tests; the bundled pin still decides.
   runtime_url="$COMPUTER_USE_LINUX_DOWNLOAD_BASE/$asset"
 fi
 
