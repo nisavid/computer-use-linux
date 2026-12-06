@@ -51,7 +51,7 @@ The scenarios that cover the fork's literal-input guarantees are:
 - `gnome-cancel-focus-after-grant`: cancellation while that check is in
   progress sends no keysyms.
 - `release-delayed`: clipboard restoration waits until the paste chord's
-  keys are released.
+  keys are released, here by the fake portal's session close.
 - `paste`, `clipboard-changed`, `write-error`, `portal-error`,
   `cancel-prepared`, `cancel-dispatched`, and `targeted-no-screenshot`: KDE
   paste, cleanup, and targeted input without screenshots.
