@@ -19,8 +19,13 @@ The fork carries these runtime behavior changes:
   permit path, not as physical keycodes. It observes request cancellation
   before its first paste key submission. It restores the previous clipboard
   text only while Klipper still holds the pasted text, in-band and in bounded
-  cleanup, and only after the chord's keys are released. The release wait is
-  bounded: if it times out in-band and again in cleanup, the conditional
+  cleanup, and only once the portal input lock is free. A chord that completes
+  frees it after its keys' releases are confirmed. A chord that fails or is
+  dropped with keys held frees it when its release task ends: the task sends
+  the held keys' releases and then closes the portal session, bounds each step
+  at 1 second, and does not check whether either succeeded, so restoration
+  after such a chord can run while a key is still held. The wait for the lock
+  is bounded: if it times out in-band and again in cleanup, the conditional
   restoration proceeds after the portal session is invalidated, without
   waiting for it to close. Cleanup bounds the Klipper read and the restoring
   write at 3 seconds each, so a slow read cannot spend the write's bound; a
