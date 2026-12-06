@@ -140,9 +140,11 @@ python3 .agents/fork-release/build.py validate <directory>/release-manifest.json
 
 A real construction passes `--allocation-receipt <receipt.json>` and
 `--publication-state <record.json>` instead of `--synthetic`;
-`--latest-observation <record.json>` adds the comparison-only digest.
+`--latest-observation <record.json>` adds the comparison-only digest of that
+file, which `construct` reads but does not parse.
 `construct` builds from the committed builder only. It refuses with exit status
-2 before writing a manifest when an input record cannot be read or parsed, the
+2 before writing a manifest when an input record cannot be read, the baseline,
+allocation receipt, or publication-state record cannot be parsed, the
 builder files differ from its revision, `Cargo.toml`, `Cargo.lock`, or
 `package.json` disagrees with the full version, the candidate's plugin source,
 `LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`, or marketplace is not a regular
