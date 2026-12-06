@@ -100,6 +100,8 @@ class Service:
         self.hold_actions = False
         self.pending_actions = []
         self.accessibility_reads = 0
+        self.delay_next_registry_child = False
+        self.delayed_registry_children = 0
 
     def export(self, path, interfaces):
         Gio, _ = gio()
@@ -135,6 +137,13 @@ class Service:
                 invocation.return_dbus_error('org.a11y.atspi.Error', 'no child at index')
                 return
             result = GLib.Variant('((so))', (children[args[0]],))
+            if self.label is None and path == ROOT and self.delay_next_registry_child:
+                # Hold one registry read past the server's 2-second discovery
+                # bound; later reads, such as the snapshot's, answer at once.
+                self.delay_next_registry_child = False
+                self.delayed_registry_children += 1
+                GLib.timeout_add(2500, lambda: invocation.return_value(result) and False)
+                return
         elif method == 'GetInterfaces':
             result = GLib.Variant('(as)', (self.interfaces(path),))
         elif method == 'GetRoleName':
@@ -607,6 +616,13 @@ else:
                 assert observed_reads > previous_reads, 'the concurrent snapshot did not reach application B'
                 assert pending_actions == 1 and not action_returned_early, 'the delayed action reply was not still in flight'
                 assert not snapshot_returned_early, 'snapshot replacement returned before the in-flight element action completed'
+            elif case == 'discovery-miss':
+                service.delay_next_registry_child = True
+                state = call('get_app_state', {'window_id': 1, 'include_screenshot': False})
+                assert service.delayed_registry_children == 1, 'discovery did not reach the registry'
+                assert state['accessibility_error'] is None and state['tree_scoped'], state
+                names = {node.get('name') for node in state['accessibility_tree']}
+                assert 'Fixture A button' in names and 'Fixture B button' not in names, state
             elif case == 'screenshot-target':
                 state = call('get_app_state', {'title': 'Missing fixture title', 'include_screenshot': True})
                 assert state['screenshot'] is None and state['screenshot_error'], state
@@ -629,7 +645,8 @@ def main():
     parser.add_argument('binary', nargs='?')
     parser.add_argument('--case', default='all', choices=['all', 'unresolved-title', 'missing-pid',
         'unknown-owner', 'window-without-pid', 'scope-and-cache', 'failed-scope-cache', 'stale-owner',
-        'owner-timeout', 'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target'])
+        'owner-timeout', 'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target',
+        'discovery-miss'])
     parser.add_argument('--private', action='store_true')
     parser.add_argument('--application', nargs=2, metavar=('ADDRESS', 'LABEL'))
     args = parser.parse_args()
@@ -643,7 +660,8 @@ def main():
     else:
         cases = ['unresolved-title', 'missing-pid', 'unknown-owner', 'window-without-pid',
                  'scope-and-cache', 'failed-scope-cache', 'stale-owner', 'owner-timeout',
-                 'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target'] if args.case == 'all' else [args.case]
+                 'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target',
+                 'discovery-miss'] if args.case == 'all' else [args.case]
         for case in cases:
             subprocess.run(['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                             '--unshare-pid', '--unshare-net', '--unshare-ipc', '--die-with-parent',

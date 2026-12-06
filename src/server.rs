@@ -3696,7 +3696,10 @@ impl ComputerUseLinux {
             }
         }
 
-        Ok(candidates.into_iter().next())
+        // When discovery misses, the pid alone scopes the snapshot: a window
+        // title or class rarely names the application's root, and a filter no
+        // root of the pid matches would refuse a scope the pid resolves.
+        Ok(None)
     }
 
     async fn focus_target_for_input(
