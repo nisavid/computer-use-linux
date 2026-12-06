@@ -3153,19 +3153,20 @@ impl ComputerUseLinux {
                                 }
                             };
                         }
-                        // The focus check can wait; observe cancellation that
-                        // arrived during it before any keysym is sent.
-                        if is_cancelled() {
-                            return Json(action_result_with_focus(
-                                "type_text",
-                                Err(TEXT_INPUT_CANCELLED.to_string()),
-                                received,
-                                focus,
-                            ));
-                        }
                         cleanup.lock().unwrap().session = Some(session.clone());
-                        match type_text_with_keysyms(&session, &keysyms).await {
-                            Ok(()) => {
+                        // The focus check and the helper's lock and owner waits
+                        // can all wait; the helper observes cancellation after
+                        // them, before the first keysym is sent.
+                        match type_text_with_keysyms(&session, &keysyms, || !is_cancelled()).await {
+                            Ok(false) => {
+                                return Json(action_result_with_focus(
+                                    "type_text",
+                                    Err(TEXT_INPUT_CANCELLED.to_string()),
+                                    received,
+                                    focus,
+                                ));
+                            }
+                            Ok(true) => {
                                 let notes = self.input_landing_notes(focus.as_ref(), true).await;
                                 return Json(with_notes(
                                     successful_action_with_focus(

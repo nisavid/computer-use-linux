@@ -38,8 +38,13 @@ The fork carries these runtime behavior changes:
   verified again after a portal request before dispatch or fallback. Every
   literal route, not only the KDE route, observes request cancellation before
   dispatch; the non-KDE routes report an observed cancellation as "Text input
-  cancelled before dispatch." `scripts/paste_backend_test.py` covers these
-  routes.
+  cancelled before dispatch." On both portal routes, the check is a one-shot
+  permit inside the helper that sends the keys, after its input-lock wait and
+  portal-owner lookup and before the first key: the non-KDE keysym helper
+  takes the KDE chord's permit in place of a last check in its caller, so a
+  wait added before dispatch cannot reopen the gap. Cancellation after the
+  first keysym does not stop the rest of the text; that stays a follow-up.
+  `scripts/paste_backend_test.py` covers these routes.
 - Input and window geometry, absolute pointer setup and drag use cached
   dimensions only (no screenshots), from an earlier explicit capture. Without
   them, optional feedback is omitted, the uinput absolute pointer is not
