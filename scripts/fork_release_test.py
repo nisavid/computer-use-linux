@@ -887,31 +887,31 @@ class BuilderTest(unittest.TestCase):
         secret = self.tmp / "host-secret.txt"
         secret.write_bytes(b"HOST-SECRET-token=FAKE_FOR_TEST\n")
         hop = {"fixture-links/hop": ("120000", b"..")}  # resolves to the export's root: inside
+        outside, unusable = "resolves outside the exported tree", "has an empty or NUL-bearing target"
         cases = {
             "absolute host path": ({"fixture-links/host.rs": ("120000", str(secret).encode())},
-                                   "fixture-links/host.rs", "resolves outside the exported tree"),
+                                   f"candidate link fixture-links/host.rs {outside}"),
             "relative escape": ({"fixture-links/up": ("120000", b"../../host-secret.txt")},
-                                "fixture-links/up", "resolves outside the exported tree"),
+                                f"candidate link fixture-links/up {outside}"),
             # Each link alone stays inside lexically; through the first, the second leaves the tree.
             "escape through another link": ({**hop, "fixture-links/escape": ("120000", b"hop/..")},
-                                            "fixture-links/escape", "resolves outside the exported tree"),
-            "empty target": ({"fixture-links/empty": ("120000", b"")},
-                             "fixture-links/empty", "has an empty or NUL-bearing target"),
+                                            f"candidate link fixture-links/escape {outside}"),
+            "empty target": ({"fixture-links/empty": ("120000", b"")}, f"candidate link fixture-links/empty {unusable}"),
+            "NUL-bearing target": ({"fixture-links/nul": ("120000", b"LICENSE\0x")},
+                                   f"candidate link fixture-links/nul {unusable}"),
+            # Longer than any link target Linux stores: the export refuses rather than raising.
+            "unstorable target": ({"fixture-links/long": ("120000", b"x" * 5000)},
+                                  "cannot write candidate entry fixture-links/long"),
         }
-        module = load_builder(self.unit.repo / ".agents/fork-release")
-        stub_builder(module, reported=lambda command: SYNTHETIC)
-        built = []
-        module.BUILD_RUNTIME = lambda *args: built.append(args)
-        self.module = module
-        for index, (name, (changes, path, message)) in enumerate(cases.items()):
+        self.module = self.recording_builder(SYNTHETIC)
+        for index, (name, (changes, message)) in enumerate(cases.items()):
             with self.subTest(case=name):
                 candidate = derive_candidate(self.unit.repo, base, changes)
                 baseline = baseline_record(self.tmp, self.unit.repo, candidate, f"baseline-{index}.json")
                 out = self.tmp / f"out-{index}"
-                self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic",
-                             pattern=rf"refused: candidate link {re.escape(path)} {message}")
+                self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic", pattern=rf"refused: {re.escape(message)}")
                 self.assertFalse(out.exists() and any(out.iterdir()), "construct wrote outputs")
-        self.assertEqual(built, [], "the runtime was built from a tree with an escaping link")
+        self.assertEqual(self.built, [], "the runtime was built from a tree with an escaping link")
 
     def test_candidate_links_inside_the_export_still_export(self):
         candidate = derive_candidate(self.unit.repo, self.unit.candidates[SYNTHETIC], {
@@ -927,6 +927,80 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual((exported / "fixture-links/hop").resolve(), exported.resolve())
         self.assertEqual((exported / "fixture-links/license").read_bytes(), (exported / "LICENSE").read_bytes())
 
+    def test_candidate_trees_that_repeat_a_path_refuse_before_writing(self):
+        # Git writes no such tree, but `hash-object --literally` stores one and `ls-tree` lists both entries.
+        # Exported in order, the second entry would be written through a link the first created.
+        base = self.unit.candidates[SYNTHETIC]
+        repo = self.unit.repo
+        victim = self.tmp / "host-victim.txt"
+        victim.write_bytes(b"HOST FILE\n")
+        victim.chmod(0o600)
+
+        def git_stdin(data, *args):
+            return subprocess.run(["git", "-C", str(repo), *args], input=data, env=git_env(), stdout=subprocess.PIPE,
+                                  check=True).stdout.decode().strip()
+
+        def with_root_entries(*entries):
+            raw = sh("git", "-C", repo, "cat-file", "tree", f"{base}^{{tree}}").stdout + b"".join(
+                f"{mode} {name}".encode() + b"\0" + bytes.fromhex(git_stdin(data, "hash-object", "-w", "--stdin"))
+                for mode, name, data in entries)
+            tree = git_stdin(raw, "hash-object", "-t", "tree", "--literally", "-w", "--stdin")
+            return git_stdin(b"fixture: repeated path\n", "commit-tree", tree, "-p", base)
+
+        link = ("120000", "zz-dup", str(victim).encode())
+        written = ("100755", "zz-dup", b"WRITTEN THROUGH A CANDIDATE LINK\n")
+        cases = {
+            "link, then a file": ((link, written), "zz-dup"),
+            "file, then a link": ((written, link), "zz-dup"),
+            "a second Cargo.lock": ((("100644", "Cargo.lock", b"# another lock file\n"),), "Cargo.lock"),
+        }
+        self.module = self.recording_builder(SYNTHETIC)
+        for index, (name, (entries, path)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                candidate = with_root_entries(*entries)
+                listed = sh("git", "-C", repo, "ls-tree", "--name-only", candidate).stdout.decode().splitlines()
+                self.assertEqual(listed.count(path), 2)
+                baseline = baseline_record(self.tmp, repo, candidate, f"baseline-{index}.json")
+                out = self.tmp / f"out-{index}"
+                self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic",
+                             pattern=re.escape(f"refused: candidate tree repeats a path: ['{path}']"))
+                self.assertFalse(out.exists() and any(out.iterdir()), "construct wrote outputs")
+                self.assertEqual(victim.read_bytes(), b"HOST FILE\n")
+                self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.built, [], "the runtime was built from a tree that repeats a path")
+
+    def test_candidate_links_are_checked_under_the_resolved_root(self):
+        # The export's root is reached through a short alias of a longer real directory. A link whose aliased
+        # path fits the path limit but whose real path does not cannot be examined by realpath, which would then
+        # treat it as no link at all. Written under the resolved root, the entry cannot be created instead.
+        real = self.tmp.joinpath(*["R" * 200] * 3)
+        real.mkdir(parents=True)
+        alias = self.tmp / "a"
+        alias.symlink_to(real)
+        secret = self.tmp / "host-secret.txt"
+        secret.write_bytes(b"HOST-SECRET-token=FAKE_FOR_TEST\n")
+        exported = alias / "exported"
+        names, room = [], 4095 - len(str(exported)) - 1  # the longest in-tree path whose aliased path fits
+        while room > 0:
+            names.append("d" * min(200, room))
+            room -= len(names[-1]) + 1
+        path = "/".join(names)
+        self.assertGreater(len(str(real / "exported" / path)), 4095)
+        candidate = derive_candidate(self.unit.repo, self.unit.candidates[SYNTHETIC],
+                                     {path: ("120000", str(secret).encode())})
+        (self.tmp / "scratch").mkdir()
+        with self.assertRaisesRegex(self.module.Refusal, re.escape(f"cannot write candidate entry {path}")):
+            self.module.export_candidate(self.unit.repo, candidate, exported, self.tmp / "scratch")
+
+    def test_unreadable_latest_observation_refuses_before_building(self):
+        self.module = self.recording_builder(SYNTHETIC)
+        out = self.tmp / "out"
+        self.refused(self.unit.candidates[SYNTHETIC], SYNTHETIC, self.unit.baseline, out, "--synthetic",
+                     "--latest-observation", str(self.tmp / "missing.json"),
+                     pattern="refused: cannot read the latest observation: .*No such file")
+        self.assertFalse(out.exists(), "construct wrote outputs")
+        self.assertEqual(self.built, [])
+
     def test_real_receipt_route_shape_refuses_before_building(self):
         candidate = self.unit.candidates[REAL]
         baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
@@ -938,7 +1012,7 @@ class BuilderTest(unittest.TestCase):
             "missing key": {"rule": "fixture", "identity": identity},
             "synthetic result": {**good, "result": "synthetic-unallocated"},
         }
-        self.module = self.real_builder()
+        self.module = self.recording_builder(REAL)
         for index, (name, route) in enumerate(cases.items()):
             with self.subTest(case=name):
                 path = allocation_receipt(self.tmp / f"allocation-{index}.json", candidate, baseline,
@@ -947,10 +1021,10 @@ class BuilderTest(unittest.TestCase):
                              pattern="route catalog")
         self.assertEqual(self.built, [], "the runtime was built before the receipt routes were checked")
 
-    def real_builder(self):
-        """A builder for REAL whose runtime build only records that it was called, in self.built."""
+    def recording_builder(self, version):
+        """A builder for `version` whose runtime build only records that it was called, in self.built."""
         module = load_builder(self.unit.repo / ".agents/fork-release")
-        stub_builder(module, reported=lambda command: REAL)
+        stub_builder(module, reported=lambda command: version)
         self.built = []
         module.BUILD_RUNTIME = lambda *args: self.built.append(args)
         return module
@@ -967,7 +1041,7 @@ class BuilderTest(unittest.TestCase):
         baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
         path = allocation_receipt(self.tmp / "allocation.json", candidate, baseline, full_version="0.7.12+from.0.7.10")
         state = publication_state_record(self.tmp / "state.json")
-        self.module = self.real_builder()
+        self.module = self.recording_builder(REAL)
         self.refused(candidate, REAL, baseline, self.tmp / "real-2", "--allocation-receipt", str(path),
                      "--publication-state", str(state), pattern="full_version does not match")
         self.assertEqual(self.built, [])
@@ -993,7 +1067,7 @@ class BuilderTest(unittest.TestCase):
                                   "mirror": {"repository": "someone-else/other-repo"}},
             "extra key": {"release": {**release, "draft": True}, "catalog": catalog},
         }
-        self.module = self.real_builder()
+        self.module = self.recording_builder(REAL)
         for index, (name, destinations) in enumerate(cases.items()):
             with self.subTest(case=name):
                 path = allocation_receipt(self.tmp / f"allocation-{index}.json", candidate, baseline,
@@ -1033,7 +1107,7 @@ class BuilderTest(unittest.TestCase):
             "tag without a type": (state("untyped.json", tag_object="b" * 40),
                                    "tag object and type must both be present or both null"),
         }
-        self.module = self.real_builder()
+        self.module = self.recording_builder(REAL)
         for index, (name, (arguments, pattern)) in enumerate(cases.items()):
             with self.subTest(case=name):
                 out = self.tmp / f"real-{index}"
@@ -1061,11 +1135,7 @@ class BuilderTest(unittest.TestCase):
             "marketplace": (".claude-plugin/marketplace.json", str(secret).encode()),
             "plugin file": (reference, b"../SKILL.md"),
         }
-        module = load_builder(self.unit.repo / ".agents/fork-release")
-        stub_builder(module, reported=lambda command: SYNTHETIC)
-        built = []
-        module.BUILD_RUNTIME = lambda *args: built.append(args)
-        self.module = module
+        self.module = self.recording_builder(SYNTHETIC)
         for index, (name, (path, target)) in enumerate(cases.items()):
             with self.subTest(case=name):
                 candidate = derive_candidate(self.unit.repo, base, {path: ("120000", target)})
@@ -1076,7 +1146,7 @@ class BuilderTest(unittest.TestCase):
                 self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic",
                              pattern=rf"refused: candidate {re.escape(path)} is not a regular file")
                 self.assertFalse(out.exists() and any(out.iterdir()), "construct wrote outputs")
-        self.assertEqual(built, [], "the runtime was built before the package inputs were checked")
+        self.assertEqual(self.built, [], "the runtime was built before the package inputs were checked")
 
     def test_packages_hold_the_checked_candidate_blobs_even_if_the_build_alters_its_tree(self):
         candidate = self.unit.candidates[SYNTHETIC]
@@ -1122,11 +1192,7 @@ class BuilderTest(unittest.TestCase):
         base = self.unit.candidates[SYNTHETIC]
         plugin_root, market_path = "plugins/computer-use-linux", ".claude-plugin/marketplace.json"
         show = lambda path: sh("git", "-C", self.unit.repo, "show", f"{base}:{path}").stdout
-        module = load_builder(self.unit.repo / ".agents/fork-release")
-        stub_builder(module, reported=lambda command: SYNTHETIC)
-        built = []
-        module.BUILD_RUNTIME = lambda *args: built.append(args)
-        self.module = module
+        self.module = self.recording_builder(SYNTHETIC)
         for index, (name, (plugin_changes, market_change, pattern)) in enumerate(PACKAGE_POLICY_CASES.items()):
             with self.subTest(case=name):
                 edits = {f"{plugin_root}/{path}": change for path, change in (plugin_changes or {}).items()}
@@ -1137,7 +1203,7 @@ class BuilderTest(unittest.TestCase):
                 candidate = derive_candidate(self.unit.repo, base, changes)
                 baseline = baseline_record(self.tmp, self.unit.repo, candidate, f"baseline-{index}.json")
                 self.refused(candidate, SYNTHETIC, baseline, self.tmp / "out", "--synthetic", pattern=pattern)
-        self.assertEqual(built, [], "the runtime was built before the package content was checked")
+        self.assertEqual(self.built, [], "the runtime was built before the package content was checked")
 
     def test_candidate_notices_must_all_be_packaged_before_building(self):
         base = self.unit.candidates[SYNTHETIC]
@@ -1159,11 +1225,7 @@ class BuilderTest(unittest.TestCase):
             "plugin source holds the AT-SPI notice": ({f"plugins/computer-use-linux/{ATSPI_NOTICE}": b"x\n"},
                                                       re.escape(f"package source already has ['{ATSPI_NOTICE}']")),
         }
-        module = load_builder(self.unit.repo / ".agents/fork-release")
-        stub_builder(module, reported=lambda command: SYNTHETIC)
-        built = []
-        module.BUILD_RUNTIME = lambda *args: built.append(args)
-        self.module = module
+        self.module = self.recording_builder(SYNTHETIC)
         for index, (name, (changes, pattern)) in enumerate(cases.items()):
             with self.subTest(case=name):
                 candidate = derive_candidate(self.unit.repo, base, changes)
@@ -1171,7 +1233,7 @@ class BuilderTest(unittest.TestCase):
                 out = self.tmp / f"out-{index}"
                 self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic", pattern=pattern)
                 self.assertFalse(out.exists(), "construct wrote outputs")
-        self.assertEqual(built, [], "the runtime was built before the notices were checked")
+        self.assertEqual(self.built, [], "the runtime was built before the notices were checked")
 
     def test_repository_plugin_passes_and_uses_every_allowance(self):
         module = self.module
@@ -1771,6 +1833,16 @@ class PublicationStateTest(unittest.TestCase):
                     self.assertEqual(status, 2, stdout + stderr)
                     self.assertRegex(stderr, rf"^fork-release: refused: .*{pattern}")
                     self.assertEqual(stdout, "")
+
+    def test_an_empty_path_refuses_instead_of_skipping_the_check(self):
+        # An unset shell variable passed as the path must not turn a check into a silent pass.
+        manifest = self.output / "release-manifest.json"
+        for flag in ("--publication-state", "--outputs"):
+            with self.subTest(flag=flag):
+                status, stdout, stderr = run_cli(self.module, "validate", manifest, flag, "")
+                self.assertEqual(status, 2, stdout + stderr)
+                self.assertRegex(stderr, "^fork-release: refused: ")
+                self.assertEqual(stdout, "")
 
 
 # --------------------------------------------------------------------------

@@ -476,8 +476,8 @@ def check_notice_coverage(repo, candidate):
     """Refuse a candidate holding or citing a third-party notice that the packages would not carry.
 
     Every entry under NOTICE_DIR, and every NOTICE_DIR/<name> that any blob in the candidate tree
-    cites, must be one of NOTICE_PATHS, so vendored code cannot ship without its notice. A new notice
-    is refused until NOTICE_PATHS adds it.
+    cites, must be one of NOTICE_PATHS, so vendored code that cites a notice there cannot ship without
+    it. A new notice is refused until NOTICE_PATHS adds it.
     """
     with tempfile.TemporaryDirectory(prefix="cul-fork-release-git-") as home:
         env = isolated_git_env(home)
@@ -702,6 +702,12 @@ def tree_listing(repo, commit, env, *paths):
         except UnicodeDecodeError:
             raise Refusal(f"candidate path is not UTF-8: {raw_path!r}") from None
         entries.append((mode, oid, path))
+    # Git writes no such tree, but one can be made by hand. Every reader here would see the first entry
+    # while the export writes both, the second through a link the first created.
+    seen, repeated = set(), set()
+    for _, _, path in entries:
+        (repeated if path in seen else seen).add(path)
+    require(not repeated, f"candidate tree repeats a path: {sorted(repeated)}")
     return entries
 
 
@@ -727,21 +733,29 @@ def export_candidate(repo, candidate, destination, scratch):
                 f"candidate tree entry {path} lies beneath another entry")
     bodies = read_blobs(repo, [oid for _, oid, _ in entries], env)
     destination.mkdir(parents=True)
-    for mode, oid, path in entries:
-        target = destination / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if mode == "120000":
-            require(bodies[oid] and b"\0" not in bodies[oid], f"candidate link {path} has an empty or NUL-bearing target")
-            os.symlink(os.fsdecode(bodies[oid]), target)
-        else:
-            target.write_bytes(bodies[oid])
-            os.chmod(target, EXPORT_MODES[mode])
-    # Resolve only once every entry exists, so a link through another link resolves as the build sees it.
-    # Nothing reads through a link before this check: no entry lies beneath another.
+    # Write under the resolved root. Every entry's real path then fits the path limit, so the realpath check
+    # below can examine each one; under an alias, a real path too long to examine would pass as no link.
     root = Path(os.path.realpath(destination))
     for mode, oid, path in entries:
+        target = root / path
         if mode == "120000":
-            require(Path(os.path.realpath(destination / path)).is_relative_to(root),
+            require(bodies[oid] and b"\0" not in bodies[oid], f"candidate link {path} has an empty or NUL-bearing target")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if mode == "120000":
+                os.symlink(os.fsdecode(bodies[oid]), target)
+            else:
+                # Exclusive creation never follows an existing entry.
+                with open(target, "xb") as handle:
+                    handle.write(bodies[oid])
+                os.chmod(target, EXPORT_MODES[mode])
+        except OSError as error:
+            raise Refusal(f"cannot write candidate entry {path}: {error.strerror or error}") from None
+    # Resolve only once every entry exists, so a link through another link resolves as the build sees it.
+    # Nothing reads through a link before this check: no path repeats, and no entry lies beneath another.
+    for mode, oid, path in entries:
+        if mode == "120000":
+            require(Path(os.path.realpath(root / path)).is_relative_to(root),
                     f"candidate link {path} resolves outside the exported tree: {os.fsdecode(bodies[oid])!r}")
 
 
@@ -1118,8 +1132,11 @@ def construct(args):
                 f"{tag_for(full_version)} or a release of it already exists ({observed}); "
                 "construct refuses to renew a unit after a tag or release exists")
     latest = None
-    if args.latest_observation:
-        latest = sha256_file(args.latest_observation)
+    if args.latest_observation is not None:
+        try:
+            latest = sha256_file(args.latest_observation)
+        except OSError as error:
+            raise Refusal(f"cannot read the latest observation: {error}") from None
 
     output = Path(args.output).resolve()
     require(not output.exists() or not any(output.iterdir()), f"output directory is not empty: {output}")
@@ -1584,9 +1601,10 @@ def validate(args):
     try:
         manifest, data = load_json_file(args.manifest, "release manifest")
         validate_manifest(manifest)
-        if args.publication_state:
+        # An empty path is a path, not an absent flag: it refuses rather than skipping the check.
+        if args.publication_state is not None:
             check_publication_state(manifest, args.publication_state)
-        if args.outputs:
+        if args.outputs is not None:
             verify_outputs(manifest, args.outputs)
     except Refusal:
         raise
@@ -1597,8 +1615,8 @@ def validate(args):
         "manifest_sha256": sha256_bytes(data),
         "synthetic": manifest["allocation"]["synthetic"],
         "full_version": manifest["allocation"]["full_version"],
-        "outputs_verified": bool(args.outputs),
-        "publication_state_checked": bool(args.publication_state),
+        "outputs_verified": args.outputs is not None,
+        "publication_state_checked": args.publication_state is not None,
     }, indent=2))
 
 

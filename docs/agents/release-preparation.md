@@ -136,8 +136,11 @@ operation that reobserves the inventory and retains its receipt.
 Changed exposed content keeps the old exposure and starts a new identity;
 changed unexposed content needs renewed construction/review evidence. Until
 reconciliation can bind an existing tag or draft (#69, for #56), the builder
-refuses renewed construction once the version's tag or any release of it,
-draft included, exists: its manifest would omit their identities.
+refuses real construction unless a passing publication-state record, observed
+just before construction with access that lists drafts, shows that neither the
+version's tag nor any release of it, draft included, exists: otherwise its
+manifest would omit their identities. The builder trusts that record; see the
+[release-unit interfaces](release-unit.md).
 
 ## Construct and qualify one release unit
 

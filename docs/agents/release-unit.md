@@ -140,7 +140,8 @@ builder files differ from its revision, `Cargo.toml`, `Cargo.lock`, or
 `package.json` disagrees with the full version, the candidate's plugin source,
 `LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`, or marketplace is not a
 regular file or breaks the package-content policy below, the candidate holds or
-cites a third-party notice that the packages do not carry, a candidate link
+cites a third-party notice that the packages do not carry, the candidate tree
+repeats a path or holds an entry the export cannot write, a candidate link
 has an empty or NUL-bearing target or resolves outside the exported tree, the
 baseline binds another candidate, divergence digest, or version line, a real
 allocation receipt does not match the construction or its destinations, a real
@@ -220,10 +221,14 @@ canonical archives with no encrypted entries, the pin, the package-content
 policy for each package, both notices included, and the launcher. With
 `--publication-state <record.json>` it also refuses a manifest whose
 `tag_object`, `tag_object_type`, or `release_id` differs from what a passing
-publication-state record (below) observed, so a manifest cannot leave out a
-tag or release that exists. With its one `version=` line and
-one `runtime_url=` line restored to their placeholders, the launcher must hash
-to `build.locked_inputs.launcher_template_sha256`. `validate` proves only that
+publication-state record (below) reports. That comparison is for the
+construction-time record, observed before the unit's own tag and draft exist.
+Once a publisher creates them from the manifest, their identities belong in
+its receipts, not the manifest, so validating against a record observed later
+refuses by design; comparing one is reconciliation (#69, for #56). With its
+one `version=` line and one `runtime_url=` line restored to their
+placeholders, the launcher must hash to
+`build.locked_inputs.launcher_template_sha256`. `validate` proves only that
 the manifest is internally consistent and that the outputs agree with the
 manifest it is given. Before relying on its verdict, a consumer must compare
 the printed `manifest_sha256` with a digest held apart from the directory being
@@ -260,7 +265,7 @@ The builder encodes choices this interface leaves open:
   A `+from.` suffix requires a numeric version above the suffix version,
   synthetic versions included.
 - **Publication state.** A real construction also needs a builder-defined
-  publication-state record, observed at the version's release destination:
+  publication-state record of the version's release destination:
   exactly `schema` (`computer-use-linux/publication-state/v1`), `status`,
   `repository`, `tag_ref`, `tag_object`, `tag_object_type`, and `release_id`,
   the last three spelled as in the manifest's `publication` and each null when
@@ -271,6 +276,12 @@ The builder encodes choices this interface leaves open:
   release of the version, draft or published, exists. Renewed construction
   after a tag or draft exists is refused until reconciliation can bind their
   identities (#69, for #56). A synthetic construction takes no such record.
+  The builder observes nothing itself: it trusts the record and does not bind
+  its digest, so the refusal is only as true and fresh as the record. Observe
+  it immediately before `construct`, with access that lists draft releases;
+  without that access the state is unknown, no passing record can be written,
+  and `construct` refuses. Until #69, the record's truth and freshness are the
+  supplier's responsibility.
 - **Publication identities.** `tag_object_type` is `tag`, `commit`, or null,
   and null exactly when `tag_object` is. A `commit` tag object is the source
   commit itself (a lightweight tag); a `tag` tag object is an annotated tag
