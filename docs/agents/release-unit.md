@@ -119,7 +119,9 @@ profile. `inputs.json` pins the Rust toolchain, target, and profile claims;
 `launcher.sh` is the package launcher template. It needs Python 3.11 or newer,
 Git, rustup with the pinned toolchain, a C toolchain, and `readelf`.
 `construct` builds candidate code and runs the runtime it builds with the
-invoking account's authority, so run it only on reviewed source.
+invoking account's authority, so run it only on reviewed source. It refuses a
+candidate link that resolves outside the exported tree, so the build cannot
+read a host file through one; that check is not confinement (#76).
 
 ```sh
 python3 .agents/fork-release/build.py construct --candidate <commit> \
@@ -138,9 +140,10 @@ builder files differ from its revision, `Cargo.toml`, `Cargo.lock`, or
 `package.json` disagrees with the full version, the candidate's plugin source,
 `LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`, or marketplace is not a
 regular file or breaks the package-content policy below, the candidate holds or
-cites a third-party notice that the packages do not carry, the baseline binds
-another candidate, divergence digest, or version line, a real allocation
-receipt does not match the construction or its destinations, a real
+cites a third-party notice that the packages do not carry, a candidate link
+has an empty or NUL-bearing target or resolves outside the exported tree, the
+baseline binds another candidate, divergence digest, or version line, a real
+allocation receipt does not match the construction or its destinations, a real
 construction's publication-state record does not show that neither the
 version's tag nor any release of it exists, or the runtime does not answer MCP
 `initialize` (request ID 1) with a result reporting the full version. Every

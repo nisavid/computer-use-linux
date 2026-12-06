@@ -881,6 +881,52 @@ class BuilderTest(unittest.TestCase):
         with self.assertRaisesRegex(self.module.Refusal, "submodule"):
             self.module.export_candidate(repo, commit, self.tmp / "exported", self.tmp / "scratch")
 
+    def test_candidate_links_that_resolve_outside_the_export_refuse_before_building(self):
+        base = self.unit.candidates[SYNTHETIC]
+        # A host file the build could read through a link, for example with include_bytes!.
+        secret = self.tmp / "host-secret.txt"
+        secret.write_bytes(b"HOST-SECRET-token=FAKE_FOR_TEST\n")
+        hop = {"fixture-links/hop": ("120000", b"..")}  # resolves to the export's root: inside
+        cases = {
+            "absolute host path": ({"fixture-links/host.rs": ("120000", str(secret).encode())},
+                                   "fixture-links/host.rs", "resolves outside the exported tree"),
+            "relative escape": ({"fixture-links/up": ("120000", b"../../host-secret.txt")},
+                                "fixture-links/up", "resolves outside the exported tree"),
+            # Each link alone stays inside lexically; through the first, the second leaves the tree.
+            "escape through another link": ({**hop, "fixture-links/escape": ("120000", b"hop/..")},
+                                            "fixture-links/escape", "resolves outside the exported tree"),
+            "empty target": ({"fixture-links/empty": ("120000", b"")},
+                             "fixture-links/empty", "has an empty or NUL-bearing target"),
+        }
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: SYNTHETIC)
+        built = []
+        module.BUILD_RUNTIME = lambda *args: built.append(args)
+        self.module = module
+        for index, (name, (changes, path, message)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                candidate = derive_candidate(self.unit.repo, base, changes)
+                baseline = baseline_record(self.tmp, self.unit.repo, candidate, f"baseline-{index}.json")
+                out = self.tmp / f"out-{index}"
+                self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic",
+                             pattern=rf"refused: candidate link {re.escape(path)} {message}")
+                self.assertFalse(out.exists() and any(out.iterdir()), "construct wrote outputs")
+        self.assertEqual(built, [], "the runtime was built from a tree with an escaping link")
+
+    def test_candidate_links_inside_the_export_still_export(self):
+        candidate = derive_candidate(self.unit.repo, self.unit.candidates[SYNTHETIC], {
+            "fixture-links/hop": ("120000", b".."),
+            "fixture-links/license": ("120000", b"hop/LICENSE"),
+        })
+        exported = self.tmp / "exported"
+        (self.tmp / "scratch").mkdir()
+        self.module.export_candidate(self.unit.repo, candidate, exported, self.tmp / "scratch")
+        skills = exported / ".agents/skills/computer-use-linux"
+        self.assertTrue(skills.is_symlink())
+        self.assertEqual(skills.resolve(), (exported / "skills/computer-use-linux").resolve())
+        self.assertEqual((exported / "fixture-links/hop").resolve(), exported.resolve())
+        self.assertEqual((exported / "fixture-links/license").read_bytes(), (exported / "LICENSE").read_bytes())
+
     def test_real_receipt_route_shape_refuses_before_building(self):
         candidate = self.unit.candidates[REAL]
         baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")

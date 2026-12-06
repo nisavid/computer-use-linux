@@ -710,6 +710,9 @@ def export_candidate(repo, candidate, destination, scratch):
 
     No checkout runs, so no attributes (in-tree, `$GIT_DIR/info/attributes`, or
     `core.attributesFile`), filters, line-ending conversion, or local files apply.
+    Every link must resolve inside the exported tree, so the build cannot read a
+    host file through one. This is not confinement: build-time code still runs
+    with the invoking account's authority.
     """
     env = isolated_git_env(scratch)
     entries = tree_listing(repo, candidate, env)
@@ -728,10 +731,18 @@ def export_candidate(repo, candidate, destination, scratch):
         target = destination / path
         target.parent.mkdir(parents=True, exist_ok=True)
         if mode == "120000":
+            require(bodies[oid] and b"\0" not in bodies[oid], f"candidate link {path} has an empty or NUL-bearing target")
             os.symlink(os.fsdecode(bodies[oid]), target)
         else:
             target.write_bytes(bodies[oid])
             os.chmod(target, EXPORT_MODES[mode])
+    # Resolve only once every entry exists, so a link through another link resolves as the build sees it.
+    # Nothing reads through a link before this check: no entry lies beneath another.
+    root = Path(os.path.realpath(destination))
+    for mode, oid, path in entries:
+        if mode == "120000":
+            require(Path(os.path.realpath(destination / path)).is_relative_to(root),
+                    f"candidate link {path} resolves outside the exported tree: {os.fsdecode(bodies[oid])!r}")
 
 
 def refuse_ambient_cargo_config(source):
