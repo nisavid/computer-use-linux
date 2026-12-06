@@ -804,7 +804,7 @@ class BuilderTest(unittest.TestCase):
             self.module.build_environment(Path("/scratch\x1fsource"), cargo_home, source / "target", "1.100.1", 0)
 
     def test_a_python_without_allow_missing_refuses_to_run(self):
-        # Distributions backport os.path.ALLOW_MISSING, so the builder tests for it rather than for a version.
+        # Distributions backport os.path.ALLOW_MISSING, so the builder tests for the attribute, not a patch version.
         hide = "import os, runpy, sys; del os.path.ALLOW_MISSING; runpy.run_path(sys.argv[1], run_name='__main__')"
         run = sh(sys.executable, "-I", "-c", hide, BUILDER / "build.py", "--help", check=False)
         self.assertEqual(run.returncode, 1)
@@ -942,7 +942,7 @@ class BuilderTest(unittest.TestCase):
         self.assertTrue((exported / "fixture-links/dangling").is_symlink())
         self.assertFalse((exported / "fixture-links/dangling").exists())
 
-    def test_a_chain_of_links_this_python_cannot_resolve_refuses_instead_of_crashing(self):
+    def test_a_long_chain_of_links_refuses_cleanly_or_resolves_inside(self):
         # Before 3.13, realpath follows a chain of links recursively, so a long one exceeds the recursion limit.
         # Later versions resolve it, and it stays inside (the kernel would stop following it after 40 links).
         entries = [("120000", f"oid-{index}", f"chain/l{index}") for index in range(1100)]
@@ -1124,7 +1124,7 @@ class BuilderTest(unittest.TestCase):
             with self.subTest(case=name):
                 result, escapes = results[name]
                 self.assertTrue(result.startswith(message), result)
-                # The fixture is a real escape on this filesystem, so the refusal is what keeps the build out.
+                # A row with a link really escapes on this filesystem, so its refusal is what keeps the build out.
                 self.assertEqual(escapes, link is not None)
                 if name in victims:
                     self.assertEqual(list(victims[name].iterdir()), [])

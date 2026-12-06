@@ -347,10 +347,12 @@ python3 .agents/fork-release/build.py validate <second>/release-manifest.json \
 
 `<arguments>` are the candidate, full version, baseline, and either
 `--synthetic` or the same allocation receipt, plus the same
-`--latest-observation` if one is used. `diff -r` compares the runtime, both
-ZIPs, the manifest and its `.sha256` file, and the catalog bundle byte for byte,
-and reports any file present in only one directory; reproduction holds only
-when it prints nothing and exits 0.
+`--latest-observation` if one is used. A real unit also passes
+`--publication-state` with a passing record observed immediately before each
+construction, as **Publication state** above requires. `diff -r` compares the
+runtime, both ZIPs, the manifest and its `.sha256` file, and the catalog bundle
+byte for byte, and reports any file present in only one directory;
+reproduction holds only when it prints nothing and exits 0.
 
 Contained starts are maintained only by the real-build test below, which builds
 and starts its own synthetic fixture. Contained starts of a supplied unit, real
