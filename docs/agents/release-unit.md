@@ -123,10 +123,11 @@ and `readelf`. `construct` builds candidate code and runs the runtime it builds
 with the invoking account's authority, so run it only on reviewed source. It
 refuses a candidate link that resolves outside the exported tree, so the build
 cannot read a host file through one; that check is not confinement (#76).
-`construct` exports the candidate under its temporary directory (`TMPDIR`), so
-keep that on a filesystem that neither folds case nor normalizes names. The
-builder does not detect one that does. On it, distinct candidate directories
-can merge into one, and a hostile candidate can make the export create files
+`construct` exports the candidate under its temporary directory (`TMPDIR`, or
+else Python's default temporary directory), so keep that on a filesystem or
+directory that neither folds case nor normalizes names. The builder does not
+detect one that does. On it, distinct candidate directories can merge into one,
+and a hostile candidate can make the export create files, directories, and links
 through one of the candidate's own links, possibly outside the export, before
 `construct` refuses.
 
@@ -143,8 +144,8 @@ A real construction passes `--allocation-receipt <receipt.json>` and
 `--latest-observation <record.json>` adds the comparison-only digest of that
 file, which `construct` reads but does not parse.
 `construct` builds from the committed builder only. It refuses with exit status
-2 before writing a manifest when an input record cannot be read, the baseline,
-allocation receipt, or publication-state record cannot be parsed, the
+2 before writing a manifest when an input record cannot be read (or, for the
+baseline, allocation receipt, and publication-state record, parsed), the
 builder files differ from its revision, `Cargo.toml`, `Cargo.lock`, or
 `package.json` disagrees with the full version, the candidate's plugin source,
 `LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`, or marketplace is not a regular
@@ -159,12 +160,15 @@ not match the construction or its destinations, a real construction's
 publication-state record does not show that neither the version's tag nor any
 release of it exists, or the runtime does not answer MCP `initialize` (request
 ID 1) with a result reporting the full version. Every refusal in that list
-except the last comes before the build. On Python 3.11 and 3.12, a link through
-a regular file followed by `..` (such as `LICENSE/..`) is not refused: Python
-resolves it without examining the file, so it exports as a broken link, as a
-dangling link does, and nothing can be read through it. `construct` validates
-the manifest and every output, then writes `release-manifest.json` and its
-`.sha256` file.
+except the last comes before the build. Python 3.11 and 3.12 do not check that
+a regular file in a link's target is a directory; they fail on one only when
+they look up a name beneath it. So on those versions, a link that uses a regular
+file as a directory without naming anything beneath it (such as `LICENSE/..`,
+`LICENSE/.`, or `LICENSE/`) is not refused as a file used as a directory. Unless
+it resolves outside the exported tree or cannot be resolved for another reason,
+it exports as a broken link, as a dangling link does, and nothing can be read
+through it. `construct` validates the manifest and every output, then writes
+`release-manifest.json` and its `.sha256` file.
 
 `construct` (on the candidate, before it builds, and on its outputs) and
 `validate --outputs` enforce one closed package-content policy, so a package can

@@ -769,9 +769,11 @@ def export_candidate(repo, candidate, destination, scratch):
     # On supported scratch, nothing is written or read through a link before this check: each entry's
     # parents held no link when it was created, and each entry was created anew. A link that cannot be
     # resolved (a loop, a file used as a directory, or a spelling too long to examine) refuses, since the
-    # check cannot say where it leads. One exception: before 3.13, realpath drops a regular file followed
-    # by ".." without examining it, so such a link exports broken, as a dangling one does, and nothing can
-    # be read through it.
+    # check cannot say where it leads. Before 3.13, realpath does not check that a regular file is a
+    # directory, and fails on one only when it looks up a name beneath it. So a link that uses a file as a
+    # directory without naming anything beneath it ("f/..", "f/.", "f/") is not refused for that: unless it
+    # resolves outside or cannot be resolved otherwise, it exports broken, as a dangling one does, and
+    # nothing can be read through it.
     for mode, oid, path in entries:
         if mode == "120000":
             try:
