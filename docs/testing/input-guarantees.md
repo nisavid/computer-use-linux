@@ -73,12 +73,17 @@ and launch no capture command, including denied or failed attempts. The
 
 `python3 scripts/accessibility_scope_test.py "$CANDIDATE_BINARY" --case CASE` runs one
 case in a private PID, network, and IPC namespace; `--case all` stops at the
-first failure. The cases cover unresolved window and pid scopes, a window
+first failure. It also needs `busctl` or `gdbus` in `/usr/bin` or `/bin` (the
+fixture's `PATH`): the server's AT-SPI readiness check uses one of them. The
+cases cover unresolved window and pid scopes, a window
 without a pid, scoped and failed-scope caches, stale and unverifiable owners,
 the owner lookup deadline, partial-coordinate scrolls, snapshot serialization,
 refusing to capture for an unresolved target, a window scope whose
 application discovery misses, which must still return the pid's own tree, and
-an earlier `get_app_state` that finishes after a later one, which must be
-refused without element indices. The fork's AT-SPI bus
+an earlier `get_app_state` that finishes after a later-started one has
+returned, which must be refused without element indices. No case covers an
+earlier result that finished first: its indices carry no snapshot identity
+and, once a newer `get_app_state` commits, resolve against the newer snapshot
+(#83). The fork's AT-SPI bus
 connection can time out before the owner lookup's own deadline, so
 `owner-timeout` accepts either bound as long as the action refuses.

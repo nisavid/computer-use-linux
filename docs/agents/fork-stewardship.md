@@ -61,11 +61,19 @@ The fork carries these runtime behavior changes:
 - `src/server.rs` and `src/atspi_tree.rs`: an explicit `get_app_state` scope
   must resolve; unresolved window and pid scopes refuse, with no fallback
   roots. Element actions (click, scroll, `set_value` and `perform_action`)
-  refuse when the latest requested `get_app_state` scope failed or does not
-  contain the element, and require a verified current AT-SPI owner, with a
-  2-second lookup bound. When `get_app_state` calls overlap, only the last
-  requested one's element indices stay valid; an earlier one that finishes
-  later is refused. Application discovery for a window or pid scope is
+  refuse when the scope of the most recently committed `get_app_state`
+  snapshot failed or does not contain the element, and require a verified
+  current AT-SPI owner, with a 2-second lookup bound. A `get_app_state` that
+  finishes after one that started later has committed is refused and returns
+  no element indices. Element indices carry no per-response snapshot identity
+  and resolve against the most recently committed snapshot: an index from an
+  earlier result that finished first resolves, once a newer `get_app_state`
+  commits, to whichever element has that index in the newer snapshot, and the
+  owner check passes against the newer scope. Only a `click` or `scroll` that
+  names a target whose pid does not own that element catches the mismatch;
+  `perform_action` and `set_value` have no target field. Upstream's
+  `snapshot_id` handles (`d58a1e1`) add snapshot identity; porting them is
+  tracked in #83. Application discovery for a window or pid scope is
   bounded at 2 seconds; when it misses, a scope with no explicit application
   name selects the pid's own roots.
   A window target with no known process id gets an

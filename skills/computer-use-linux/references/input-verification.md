@@ -20,7 +20,15 @@ about one application, explicitly target that application in every
 2. Require the requested scope to resolve. An empty tree or scope error is a
    reason to diagnose that target's accessibility support. Refresh the target
    before using its indices. Element identifiers and indices require a current
-   owner matching the requested scope.
+   owner matching the scope of the most recently committed snapshot: that of
+   the most recent `get_app_state` to finish without being refused as
+   superseded. Indices carry no per-response snapshot identity and resolve
+   against that snapshot, so once a newer `get_app_state` finishes, an index
+   from an older result resolves to whichever element has that index in the
+   newer snapshot. Only a `click` or `scroll` that names a target whose pid
+   does not own that element catches the mismatch; `perform_action` and
+   `set_value` have no target field. Use indices only from the last
+   `get_app_state` you called, after it returns.
 3. Use `type_text` for text and `press_key` for a deliberate key or chord.
    Keep terminal targets explicit: terminal paste bindings can differ from
    ordinary editable widgets in the same window.
