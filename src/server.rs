@@ -4016,11 +4016,6 @@ impl ComputerUseLinux {
         }
     }
 
-    #[cfg(test)]
-    fn clear_cached_nodes(&self) {
-        self.cache_snapshot(&[], CachedAccessibilityScope::Unscoped);
-    }
-
     /// Verify the current bus owner against the cached scope and action target.
     async fn check_node_target(
         &self,
@@ -9945,20 +9940,25 @@ mod node_target_scope_tests {
         assert_eq!(snapshot.nodes[0].object_ref, later.object_ref);
     }
 
-    #[test]
-    fn a_new_snapshot_replaces_the_recorded_pid() {
+    #[tokio::test]
+    async fn a_new_snapshot_replaces_the_recorded_pid() {
         let backend = ComputerUseLinux::default();
-        backend.cache_snapshot(&[], CachedAccessibilityScope::Scoped { pid: Some(10) });
-        backend.cache_snapshot(&[], CachedAccessibilityScope::Unscoped);
+        backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Scoped { pid: Some(10) }, 1)
+            .await;
+        backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Unscoped, 2)
+            .await;
         assert!(matches!(
             backend.last_snapshot.lock().unwrap().scope,
             CachedAccessibilityScope::Unscoped
         ));
-        backend.cache_snapshot(&[], CachedAccessibilityScope::Scoped { pid: Some(11) });
-        backend.clear_cached_nodes();
+        backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Scoped { pid: Some(11) }, 3)
+            .await;
         assert!(matches!(
             backend.last_snapshot.lock().unwrap().scope,
-            CachedAccessibilityScope::Unscoped
+            CachedAccessibilityScope::Scoped { pid: Some(11) }
         ));
     }
 }
