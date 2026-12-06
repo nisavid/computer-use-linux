@@ -154,7 +154,7 @@ kind = "other"
 path = "src/atspi_tree.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Bounded AT-SPI discovery and provider metadata."
+notes = "Bounded AT-SPI discovery and provider metadata; explicit pid or application scopes never fall back to other roots, and object-owner lookups have a 2-second deadline."
 
 [[local_surfaces]]
 kind = "other"
@@ -183,7 +183,70 @@ kind = "other"
 path = "src/server.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Process discovery exposes names rather than full argv."
+notes = "Process discovery exposes names rather than full argv. type_text bounds, KDE paste through a keysym chord with conditional restoration and terminal failures that report whether input was sent, refusal of automatic raw literal typing, cancellation observed by every literal route before dispatch (the non-KDE routes report \"Text input cancelled before dispatch.\"; on both portal routes a one-shot permit inside the key-sending helper, after its lock and owner waits, so a later wait cannot reopen the gap; cancellation after the first keysym does not stop the rest of the text, a follow-up), capture-free input geometry (coordinate conversion that needs desktop dimensions refuses until an explicit capture), strict accessibility scope with a 2-second application-discovery bound, refusal of a get_app_state that finishes after one that started later has committed, element indices that resolve against the most recently committed get_app_state snapshot with no per-response snapshot identity (an older result's index resolves to the newer snapshot's element; only a click or scroll naming a target whose pid does not own it catches the mismatch; snapshot identity tracked in #83), and dispatch-only type_text success reporting (the KDE success message); MCP instructions sentences describe literal routing and refusal, strict scope, pre-capture refusal of an unresolved or hidden window target, and dispatch reporting; see the divergence inventory in docs/agents/fork-stewardship.md."
+
+[[local_surfaces]]
+kind = "other"
+path = "src/remote_desktop.rs"
+domain = "runtime"
+portability_hint = "fork-specific"
+notes = "Portal owner pinning and a conditional key chord that commits dispatch once before the first press."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/kde_paste_cancellation_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Isolated public-MCP regression for KDE paste layout independence, clipboard restoration, refusal, and cancellation."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/paste_backend_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Public-MCP regression for literal routing, refusal, focus re-verification, cancellation, and paste cleanup ordering."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/input_observation_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Isolated public-MCP regression requiring zero incidental capture requests from input and window actions."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/accessibility_scope_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Isolated public-MCP regression for strict accessibility scope and element owner verification."
+
+[[local_surfaces]]
+kind = "doc"
+path = "skills/computer-use-linux/references/input-verification.md"
+domain = "product-skill"
+portability_hint = "fork-specific"
+notes = "Fork-added skill reference: a successful input result establishes dispatch, not application effect, so read the target back before claiming insertion. Kept identical to the plugin copy."
+
+[[local_surfaces]]
+kind = "doc"
+path = "plugins/computer-use-linux/skills/computer-use-linux/references/input-verification.md"
+domain = "product-skill"
+portability_hint = "fork-specific"
+notes = "Plugin copy of skills/computer-use-linux/references/input-verification.md."
+
+[[local_surfaces]]
+kind = "doc"
+path = "skills/computer-use-linux/SKILL.md"
+domain = "product-skill"
+portability_hint = "fork-specific"
+notes = "Upstream-owned. The fork carries a step-10 pointer to references/input-verification.md and gotchas for refused raw literal typing and unresolved accessibility scopes."
+
+[[local_surfaces]]
+kind = "doc"
+path = "plugins/computer-use-linux/skills/computer-use-linux/SKILL.md"
+domain = "product-skill"
+portability_hint = "fork-specific"
+notes = "Upstream-owned plugin copy of skills/computer-use-linux/SKILL.md, carrying the same fork changes."
 
 [[local_surfaces]]
 kind = "other"

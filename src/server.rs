@@ -8,7 +8,7 @@ use crate::diagnostics::{doctor_report, setup_accessibility_report, DoctorReport
 use crate::gnome_extension::{setup_window_targeting_report, WindowTargetingSetupReport};
 use crate::remote_desktop::{
     click as portal_click, drag as portal_drag, keysyms_for_text, press_key_chord,
-    press_keycode_chord, scroll as portal_scroll, start_portal_keyboard_session,
+    press_key_chord_if, scroll as portal_scroll, start_portal_keyboard_session,
     start_portal_pointer_session, type_text_with_keysyms, PointerButton, PortalKey,
     PortalKeyboardSession, PortalPointerSession, ScrollDirection,
 };
@@ -40,7 +40,10 @@ use std::{
     future::Future,
     path::Path,
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -59,6 +62,9 @@ const MAX_SCROLL_PAGES: f64 = 100.0;
 const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 const KDE_PASTE_CANCELLED: &str = "Text input cancelled before paste dispatch.";
+const TEXT_INPUT_CANCELLED: &str = "Text input cancelled before dispatch.";
+/// The refusal for a `get_app_state` whose snapshot a newer request replaced.
+const SUPERSEDED_APP_STATE_MESSAGE: &str = "This get_app_state request was superseded by a newer get_app_state request; use that request's result.";
 const KDE_KLIPPER_SERVICE: &str = "org.kde.klipper";
 const KDE_KLIPPER_PATH: &str = "/klipper";
 const KDE_KLIPPER_INTERFACE: &str = "org.kde.klipper.klipper";
@@ -72,16 +78,31 @@ const SHELL_MAX_ENV_ENTRIES: usize = 64;
 const SHELL_MAX_ENV_BYTES: usize = 64 * 1024;
 const SHELL_RESPONSE_STREAM_BYTES: usize = 512 * 1024;
 
-/// Nodes and their app ownership must come from the same snapshot.
+/// Nodes and their requested scope must come from the same snapshot.
 #[derive(Default)]
 struct CachedAccessibilitySnapshot {
     nodes: Vec<AccessibilityNode>,
-    pid: Option<u32>,
+    scope: CachedAccessibilityScope,
+    /// The `get_app_state` request that produced this snapshot, in start order.
+    request: u64,
+}
+
+#[derive(Clone, Default)]
+enum CachedAccessibilityScope {
+    #[default]
+    Unscoped,
+    Scoped {
+        pid: Option<u32>,
+    },
+    Unresolved,
 }
 
 #[derive(Clone, Default)]
 pub struct ComputerUseLinux {
     last_snapshot: Arc<Mutex<CachedAccessibilitySnapshot>>,
+    /// The last `get_app_state` request number handed out, so that a request
+    /// that started earlier cannot replace a later request's snapshot.
+    snapshot_requests: Arc<AtomicU64>,
     portal_pointer_session: Arc<Mutex<Option<PortalPointerSession>>>,
     portal_keyboard_session: Arc<Mutex<Option<PortalKeyboardSession>>>,
     /// Lazily-created uinput absolute pointer (preferred coordinate backend).
@@ -436,6 +457,11 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<GetAppStateParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        // Number the request when it starts, so that a request that started
+        // earlier cannot replace the snapshot of one that started later.
+        // Element actions use the most recently committed snapshot, which
+        // stays in use while a newer request is still in flight.
+        let snapshot_request = self.snapshot_requests.fetch_add(1, Ordering::SeqCst) + 1;
         let verbose = params.verbose.unwrap_or(false);
         let diagnostics = tokio::task::spawn_blocking(doctor_report)
             .await
@@ -455,15 +481,28 @@ impl ComputerUseLinux {
                 .app_name_or_bundle_identifier
                 .as_deref()
                 .is_some_and(|name| !name.trim().is_empty());
-        let app_filter = self
+        let (app_filter, accessibility_scope_error) = match self
             .resolve_accessibility_app_filter(&params, window_context.as_ref())
-            .await;
+            .await
+        {
+            Ok(filter) => (filter, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
         let (screenshot, screenshot_error) = if include_screenshot {
             let result: Result<ScreenshotCapture> = async {
+                // Refuse before capture: an unresolved or hidden target must
+                // not cost an unrelated full-desktop observation.
+                if screenshot_target_requested && window_context.is_none() {
+                    anyhow::bail!(
+                        "the requested window could not be resolved; refusing to capture unrelated desktop pixels"
+                    );
+                }
+                if let Some(window) = window_context.as_ref() {
+                    ensure_readonly_screenshot_target_is_visible(window)?;
+                }
                 let raw = capture_screenshot_raw().await?;
                 self.cache_desktop_size(raw.width, raw.height);
                 if let Some(window) = window_context.as_ref() {
-                    ensure_readonly_screenshot_target_is_visible(window)?;
                     let crop = self.window_crop_rect_for_capture(window, &raw).await?;
                     prepare_app_state_screenshot(
                         raw,
@@ -492,8 +531,13 @@ impl ComputerUseLinux {
         let mut tree_root_pid = None;
         let mut accessibility_tree_truncated = false;
         let (accessibility_tree, accessibility_tree_raw_count, accessibility_error) =
-            if diagnostics.readiness.can_build_accessibility_tree {
-                let target_pid = window_context.as_ref().and_then(|window| window.pid);
+            if let Some(error) = accessibility_scope_error {
+                (Vec::new(), 0, Some(error))
+            } else if diagnostics.readiness.can_build_accessibility_tree {
+                let target_pid = window_context
+                    .as_ref()
+                    .and_then(|window| window.pid)
+                    .or(params.pid);
                 match snapshot_accessibility_tree(
                     app_filter.as_deref(),
                     target_pid,
@@ -521,16 +565,25 @@ impl ComputerUseLinux {
                     ),
                 )
             };
-        if accessibility_error.is_none() {
-            // Record a pid only when the tree's roots were matched by it. A pid
-            // with no AT-SPI root falls back to every app, or to an app-name
-            // match that can be another app entirely; recording the pid then
-            // would let that app's index pass the target check instead of
-            // taking the per-node owner lookup.
-            self.commit_snapshot(&accessibility_tree, tree_root_pid)
-                .await;
+        // A failed requested scope must not leave an earlier snapshot usable.
+        let snapshot_scope = if accessibility_target_requested {
+            if accessibility_error.is_some() {
+                CachedAccessibilityScope::Unresolved
+            } else {
+                CachedAccessibilityScope::Scoped { pid: tree_root_pid }
+            }
         } else {
-            self.commit_snapshot(&[], None).await;
+            CachedAccessibilityScope::Unscoped
+        };
+        // A newer request has already committed its snapshot, so this
+        // response's indices would resolve against that snapshot; refuse it.
+        if !self
+            .commit_snapshot(&accessibility_tree, snapshot_scope, snapshot_request)
+            .await
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                SUPERSEDED_APP_STATE_MESSAGE,
+            )]));
         }
         let mut message = if let Some(error) = &accessibility_error {
             format!("MCP registration is working, but AT-SPI tree extraction failed: {error}")
@@ -704,9 +757,9 @@ impl ComputerUseLinux {
         ]))
     }
 
-    /// Lazily create the uinput absolute pointer, sizing its ABS range to the
-    /// logical desktop (the portal screenshot dimensions). Returns `false` if it
-    /// can't be created or is disabled via `CU_DISABLE_ABS_POINTER`.
+    /// Lazily create the uinput absolute pointer from desktop dimensions already
+    /// known from an explicit capture. Unknown dimensions, unavailable devices,
+    /// and `CU_DISABLE_ABS_POINTER` leave the other input backends in use.
     async fn ensure_abs_pointer(&self) -> bool {
         if env_flag_enabled("CU_DISABLE_ABS_POINTER") {
             return false;
@@ -719,12 +772,11 @@ impl ComputerUseLinux {
         {
             return true;
         }
-        let Ok(cap) = capture_screenshot_raw().await else {
+        let Some((_, _, width, height)) = self.capture_space_rect() else {
             return false;
         };
-        self.cache_desktop_size(cap.width, cap.height);
         match tokio::task::spawn_blocking(move || {
-            crate::abs_pointer::AbsPointer::create(cap.width as i32, cap.height as i32)
+            crate::abs_pointer::AbsPointer::create(width, height)
         })
         .await
         {
@@ -805,6 +857,18 @@ impl ComputerUseLinux {
                 }
             };
             target_pid = focus_target_pid(focus.as_ref()).or(target_pid);
+            if target_pid.is_none()
+                && params.x.zip(params.y).is_none()
+                && (params.element_index.is_some() || !params.selector().is_empty())
+            {
+                return Json(ActionOutput {
+                    ok: false,
+                    implemented: true,
+                    action: "click".to_string(),
+                    message: "The requested window has no known process id; refusing to click an accessibility element.".to_string(),
+                    received,
+                });
+            }
             tokio::time::sleep(Duration::from_millis(120)).await;
             // Window-relative coordinates: translate by the window's top-left so
             // the agent can click the pixel it saw in a window-cropped screenshot.
@@ -1153,6 +1217,15 @@ impl ComputerUseLinux {
             }
         };
 
+        if let Err(message) = self.check_object_ref_target(&object_ref, None).await {
+            return Json(ActionOutput {
+                ok: false,
+                implemented: true,
+                action: "set_value".to_string(),
+                message,
+                received,
+            });
+        }
         match set_element_value(&object_ref, &params.value).await {
             Ok(ValueSetInvocation::Numeric { value }) => Json(ActionOutput {
                 ok: true,
@@ -1231,6 +1304,18 @@ impl ComputerUseLinux {
                 }
             };
             target_pid = focus_target_pid(focus.as_ref()).or(target_pid);
+            if target_pid.is_none()
+                && params.x.zip(params.y).is_none()
+                && params.element_index.is_some()
+            {
+                return Json(ActionOutput {
+                    ok: false,
+                    implemented: true,
+                    action: "scroll".to_string(),
+                    message: "The requested window has no known process id; refusing to scroll an accessibility element.".to_string(),
+                    received,
+                });
+            }
             tokio::time::sleep(Duration::from_millis(120)).await;
             if params.relative == Some(true) {
                 let Some(focus) = focus.as_ref() else {
@@ -1316,7 +1401,7 @@ impl ComputerUseLinux {
                     .and_then(|(x, y)| coordinate_map.portal_point(x, y));
             }
         }
-        if params.x.is_none() && params.y.is_none() {
+        if params.x.zip(params.y).is_none() {
             if let Some(node) = self.cached_node_for(
                 params.element_index,
                 &ElementSelector::default(),
@@ -1537,7 +1622,6 @@ impl ComputerUseLinux {
             }
         }
         if let Some(session) = self.cached_portal_pointer_session() {
-            let _ = self.capture_space_rect().await;
             let Some((start_x, start_y)) =
                 self.logical_portal_point(&session, params.start_x, params.start_y)
             else {
@@ -1566,7 +1650,6 @@ impl ComputerUseLinux {
                 }
             }
         } else if self.should_prefer_portal_pointer_backend().await {
-            let _ = self.capture_space_rect().await;
             match self.ensure_portal_pointer_session().await {
                 Ok(Some(session)) => {
                     let Some((start_x, start_y)) =
@@ -1838,7 +1921,7 @@ impl ComputerUseLinux {
     // can't be env!("CARGO_PKG_VERSION"); the MCP safety check (CI) fails the
     // build if it drifts from the Cargo version.
     version = "0.7.10",
-    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If diagnostics report windowing.can_list_windows=false on GNOME, call setup_window_targeting to install the optional GNOME Shell extension backend, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend can capture size-bounded screenshots through GNOME Shell or XDG Desktop Portal, read AT-SPI trees with action/value metadata, invoke native AT-SPI actions, set AT-SPI values or editable text, list/focus compositor windows through registered Linux window backends when the session permits it, attach best-effort terminal tty/process metadata to terminal windows, send coordinate or element-targeted click/scroll/drag input through the Wayland remote desktop portal when available, and send layout-safe literal type_text through KDE clipboard integration on Plasma Wayland or through portal keysyms on other Wayland sessions before falling back to ydotool. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus — treat that warning as the input not landing. Screenshot, click, and input results warn when the target window or coordinate is partially or fully off-screen; use move_window/resize_window (GNOME Shell extension backend) to bring a window fully on-screen before retrying. scroll accepts the same window targeting and relative coordinates as click. get_app_state returns a compact readiness block by default; pass verbose=true for the full diagnostics dump. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, or read budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 2000 and 64), not by lowering max_nodes. Electron apps expose no AT-SPI tree unless launched with --force-renderer-accessibility."
+    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If diagnostics report windowing.can_list_windows=false on GNOME, call setup_window_targeting to install the optional GNOME Shell extension backend, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend can capture size-bounded screenshots through GNOME Shell or XDG Desktop Portal, read AT-SPI trees with action/value metadata, invoke native AT-SPI actions, set AT-SPI values or editable text, list/focus compositor windows through registered Linux window backends when the session permits it, attach best-effort terminal tty/process metadata to terminal windows, send coordinate or element-targeted click/scroll/drag input through the Wayland remote desktop portal when available, and send literal type_text through KDE clipboard integration with a semantic paste shortcut on Plasma Wayland, through portal keysyms on other Wayland sessions, through xdotool on X11, or through wtype on compatible Wayland desktops. When none of these is available, type_text refuses without sending input; raw ydotool typing is layout-dependent and runs only when COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1 is set. A successful type_text result describes dispatch; read the application value back before claiming insertion. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus — treat that warning as the input not landing. Screenshot, click, and input results warn when the target window or coordinate is partially or fully off-screen; use move_window/resize_window (GNOME Shell extension backend) to bring a window fully on-screen before retrying. scroll accepts the same window targeting and relative coordinates as click. get_app_state returns a compact readiness block by default; pass verbose=true for the full diagnostics dump. An explicit get_app_state scope that does not resolve returns an accessibility error instead of an unrelated tree, and an unresolved or hidden window target refuses capture; element actions require the scope of the most recently committed get_app_state snapshot to have resolved and the element's current AT-SPI owner to be verified. A get_app_state commits its snapshot, including a failed scope, when it finishes, unless a get_app_state that started later has already committed; the earlier one is then refused and returns no element indices. Element indices carry no per-response snapshot identity and resolve against the most recently committed snapshot: after a newer get_app_state commits, an index from an older result resolves to whichever element has that index in the newer snapshot, and the owner check passes against the newer scope. That mismatch is caught only when click or scroll names a target whose pid does not own the element; perform_action and set_value have no target field. Use element indices only from the last get_app_state you called, after it returns. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, or read budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 2000 and 64), not by lowering max_nodes. Electron apps expose no AT-SPI tree unless launched with --force-renderer-accessibility."
 )]
 impl ServerHandler for ComputerUseLinux {}
 
@@ -2887,14 +2970,9 @@ impl ComputerUseLinux {
         if self.should_prefer_xdotool_keyboard() {
             return false;
         }
-        if env_flag_enabled("COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD") {
-            return self.is_wayland_session() && !self.is_kde_wayland_session();
-        }
-        !self.is_kde_wayland_session()
-            && should_prefer_portal_backend_by_default(
-                self.is_wayland_session(),
-                ydotool_backend_available().await,
-            )
+        // Literal text needs layout-safe input; automatic raw ydotool typing
+        // is refused, so ydotool's presence no longer displaces the portal.
+        self.is_wayland_session() && !self.is_kde_wayland_session()
     }
 
     /// Portal keyboard policy for `press_key` chords. Unlike literal text
@@ -3006,6 +3084,17 @@ impl ComputerUseLinux {
         if let Err(message) = validate_type_text(&params.text) {
             return Json(typing_error(message));
         }
+        // An empty KDE clipboard write may leave the previous clipboard in
+        // place for the paste chord, so empty text reaches no input route.
+        if params.text.is_empty() {
+            return Json(ActionOutput {
+                ok: true,
+                implemented: true,
+                action: "type_text".to_string(),
+                message: "No text to type. No input was sent.".to_string(),
+                received: Some(serde_json::json!(params)),
+            });
+        }
         let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         let deadline = Instant::now() + TYPE_TEXT_TIMEOUT;
         let server = self.clone();
@@ -3046,86 +3135,61 @@ impl ComputerUseLinux {
                 });
             }
         };
-        let kde_paste = self.should_prefer_kde_clipboard_text_backend();
-        let paste_cancelled = || kde_paste && is_cancelled();
-        if kde_paste && !is_cancelled() {
-            match self.ensure_portal_keyboard_session().await {
-                Ok(Some(session)) if !is_cancelled() => {
-                    cleanup.lock().unwrap().session = Some(session.clone());
-                    let kde_focus = if window_target.has_target() {
-                        match self.focus_target_for_input(&window_target).await {
-                            Ok(focus) => focus,
-                            Err(message) => {
-                                return Json(ActionOutput {
-                                    ok: false,
-                                    implemented: true,
-                                    action: "type_text".to_string(),
-                                    message,
-                                    received,
-                                });
-                            }
-                        }
-                    } else {
-                        focus.clone()
-                    };
-                    let paste_shortcut =
-                        kde_clipboard_paste_shortcut(&window_target, kde_focus.as_ref()).await;
-                    let _clipboard_guard = self.kde_clipboard_lock.lock().await;
-                    match run_kde_clipboard_paste_text(
-                        &session,
-                        &params.text,
-                        paste_shortcut,
-                        &cleanup,
-                        is_cancelled,
-                    )
-                    .await
-                    {
-                        Ok(message) => {
-                            let notes = self.input_landing_notes(kde_focus.as_ref(), true).await;
-                            return Json(with_notes(
-                                successful_action_with_focus(
-                                    "type_text",
-                                    &message,
-                                    received,
-                                    kde_focus,
-                                ),
-                                notes,
-                            ));
-                        }
-                        Err(error) => {
-                            if error.clear_portal_keyboard_session {
-                                self.clear_portal_keyboard_session(&session);
-                            }
-                            if !error.can_fallback_to_ydotool {
-                                return Json(action_result_with_focus(
-                                    "type_text",
-                                    Err(error.message),
-                                    received,
-                                    kde_focus,
-                                ));
-                            }
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => {}
-            }
+        if self.should_prefer_kde_clipboard_text_backend() {
+            return self
+                .type_text_through_kde_clipboard(
+                    &params.text,
+                    &window_target,
+                    focus,
+                    received,
+                    &cleanup,
+                    is_cancelled,
+                )
+                .await;
         }
-        if paste_cancelled() {
-            return Json(action_result_with_focus(
-                "type_text",
-                Err(KDE_PASTE_CANCELLED.to_string()),
-                received,
-                focus,
-            ));
-        }
+        let mut focus = focus;
+        let mut portal_attempted = false;
         if self.should_prefer_portal_keyboard_backend().await {
             if let Ok(keysyms) = keysyms_for_text(&params.text) {
+                portal_attempted = true;
                 match self.ensure_portal_keyboard_session().await {
                     Ok(Some(session)) => {
+                        if is_cancelled() {
+                            return Json(action_result_with_focus(
+                                "type_text",
+                                Err(TEXT_INPUT_CANCELLED.to_string()),
+                                received,
+                                focus,
+                            ));
+                        }
+                        // A consent dialog can move focus; verify it again.
+                        if window_target.has_target() {
+                            focus = match self.focus_target_for_input(&window_target).await {
+                                Ok(focus) => focus,
+                                Err(message) => {
+                                    return Json(action_result_with_focus(
+                                        "type_text",
+                                        Err(message),
+                                        received,
+                                        focus,
+                                    ));
+                                }
+                            };
+                        }
                         cleanup.lock().unwrap().session = Some(session.clone());
-                        match type_text_with_keysyms(&session, &keysyms).await {
-                            Ok(()) => {
+                        // The focus check and the helper's lock and owner waits
+                        // can all wait; the helper observes cancellation after
+                        // them, before the first keysym is sent.
+                        match type_text_with_keysyms(&session, &keysyms, || !is_cancelled()).await {
+                            Ok(false) => {
+                                return Json(action_result_with_focus(
+                                    "type_text",
+                                    Err(TEXT_INPUT_CANCELLED.to_string()),
+                                    received,
+                                    focus,
+                                ));
+                            }
+                            Ok(true) => {
                                 let notes = self.input_landing_notes(focus.as_ref(), true).await;
                                 return Json(with_notes(
                                     successful_action_with_focus(
@@ -3153,6 +3217,21 @@ impl ComputerUseLinux {
                 }
             }
         }
+        // A denied or failed portal request can leave its dialog's focus
+        // change behind; verify the target before another route dispatches.
+        if portal_attempted && window_target.has_target() {
+            focus = match self.focus_target_for_input(&window_target).await {
+                Ok(focus) => focus,
+                Err(message) => {
+                    return Json(action_result_with_focus(
+                        "type_text",
+                        Err(message),
+                        received,
+                        focus,
+                    ));
+                }
+            };
+        }
         // X11: xdotool type resolves keysyms against the live XKB layout.
         // ydotool's raw scancodes get re-mapped by X11 and mangle symbols and
         // digits (`_` → `%`, `1` → `+`) even on a plain US layout (issue #58).
@@ -3173,17 +3252,16 @@ impl ComputerUseLinux {
                     ))
                 }
             };
-            let text = params.text.clone();
             let result = async {
-                if paste_cancelled() {
-                    return Err(KDE_PASTE_CANCELLED.to_string());
+                if is_cancelled() {
+                    return Err(TEXT_INPUT_CANCELLED.to_string());
                 }
                 run_xdotool_or_fallback_with_timeout_checked(
                     Path::new("xdotool"),
                     &args,
                     command_timeout,
-                    &paste_cancelled,
-                    || run_ydotool_type_text(&text, deadline, &paste_cancelled),
+                    is_cancelled,
+                    || async { Err(literal_fallback_refused("xdotool is unavailable")) },
                 )
                 .await
             }
@@ -3209,15 +3287,15 @@ impl ComputerUseLinux {
         if self.should_prefer_wtype_keyboard() {
             let text = params.text.clone();
             let result = async {
-                if paste_cancelled() {
-                    return Err(KDE_PASTE_CANCELLED.to_string());
+                if is_cancelled() {
+                    return Err(TEXT_INPUT_CANCELLED.to_string());
                 }
                 run_wtype_type_text_or_fallback_checked(
                     Path::new("wtype"),
                     &text,
                     deadline,
-                    &paste_cancelled,
-                    || run_ydotool_type_text(&text, deadline, &paste_cancelled),
+                    is_cancelled,
+                    || async { Err(literal_fallback_refused("wtype became unavailable")) },
                 )
                 .await
             }
@@ -3241,9 +3319,19 @@ impl ComputerUseLinux {
             }
             return Json(output);
         }
+        if !env_flag_enabled("COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD") {
+            return Json(action_result_with_focus(
+                "type_text",
+                Err(literal_fallback_refused(
+                    "no layout-safe literal text backend is available for this session",
+                )),
+                received,
+                focus,
+            ));
+        }
         let text = params.text.clone();
         let result = async {
-            run_ydotool_type_text(&text, deadline, &paste_cancelled)
+            run_ydotool_type_text(&text, deadline, is_cancelled)
                 .await
                 .map(|output| vec![output])
         }
@@ -3254,6 +3342,87 @@ impl ComputerUseLinux {
             output = with_notes(output, notes);
         }
         Json(output)
+    }
+
+    /// KDE literal text: every failure is terminal. A raw keyboard fallback
+    /// would resolve keycodes through the active layout, and a clipboard
+    /// write that failed may still have taken effect, so no other route may
+    /// replay the text.
+    async fn type_text_through_kde_clipboard(
+        &self,
+        text: &str,
+        window_target: &WindowTarget,
+        focus: Option<WindowFocusResult>,
+        received: Option<serde_json::Value>,
+        cleanup: &Arc<Mutex<TypingCleanup>>,
+        is_cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Json<ActionOutput> {
+        let session = if is_cancelled() {
+            Err(KdeClipboardPasteError::cancelled())
+        } else {
+            match self.ensure_portal_keyboard_session().await {
+                _ if is_cancelled() => Err(KdeClipboardPasteError::cancelled()),
+                Ok(Some(session)) => Ok(session),
+                Ok(None) => Err(KdeClipboardPasteError::before_text_input(
+                    "the remote desktop portal keyboard is unavailable".to_string(),
+                )),
+                Err(error) => Err(KdeClipboardPasteError::before_text_input(format!(
+                    "{error:#}"
+                ))),
+            }
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(error) => {
+                return Json(action_result_with_focus(
+                    "type_text",
+                    Err(error.message),
+                    received,
+                    focus,
+                ))
+            }
+        };
+        cleanup.lock().unwrap().session = Some(session.clone());
+        let kde_focus = if window_target.has_target() {
+            match self.focus_target_for_input(window_target).await {
+                Ok(focus) => focus,
+                Err(message) => {
+                    return Json(ActionOutput {
+                        ok: false,
+                        implemented: true,
+                        action: "type_text".to_string(),
+                        message,
+                        received,
+                    });
+                }
+            }
+        } else {
+            focus
+        };
+        let paste_shortcut = kde_clipboard_paste_shortcut(window_target, kde_focus.as_ref()).await;
+        let _clipboard_guard = self.kde_clipboard_lock.lock().await;
+        match run_kde_clipboard_paste_text(&session, text, paste_shortcut, cleanup, is_cancelled)
+            .await
+        {
+            Ok(message) => {
+                let notes = self.input_landing_notes(kde_focus.as_ref(), true).await;
+                Json(with_notes(
+                    successful_action_with_focus("type_text", &message, received, kde_focus),
+                    notes,
+                ))
+            }
+            Err(error) => {
+                if error.clear_portal_keyboard_session {
+                    self.clear_portal_keyboard_session(&session);
+                }
+                Json(action_result_with_focus(
+                    "type_text",
+                    Err(error.message),
+                    received,
+                    kde_focus,
+                ))
+            }
+        }
     }
 
     fn cached_portal_keyboard_session(&self) -> Option<PortalKeyboardSession> {
@@ -3497,7 +3666,7 @@ impl ComputerUseLinux {
                 portal_rect: None,
             });
         }
-        let (_, _, width, height) = self.capture_space_rect().await.ok_or_else(|| {
+        let (_, _, width, height) = self.capture_space_rect().ok_or_else(|| {
             "Could not determine screenshot dimensions for window-relative coordinates.".to_string()
         })?;
         self.window_coordinate_map_for_dimensions(window, width as u32, height as u32)
@@ -3509,25 +3678,40 @@ impl ComputerUseLinux {
         &self,
         params: &GetAppStateParams,
         window_context: Option<&WindowInfo>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>> {
+        let mut non_pid_target = params.window_target();
+        non_pid_target.pid = None;
+        if non_pid_target.has_target() && window_context.is_none() {
+            anyhow::bail!(
+                "the requested window could not be resolved; refusing to return unrelated accessibility roots"
+            );
+        }
+        if window_context.is_some_and(|window| window.pid.is_none()) {
+            anyhow::bail!(
+                "the requested window has no known process id; refusing to return unrelated accessibility roots"
+            );
+        }
         if let Some(explicit) = trimmed_nonempty(params.app_name_or_bundle_identifier.as_deref()) {
-            return Some(explicit.to_string());
+            return Ok(Some(explicit.to_string()));
         }
 
         let target_pid = window_context.and_then(|window| window.pid).or(params.pid);
         let candidates = accessibility_filter_candidates(window_context);
 
         if let Some(target_pid) = target_pid {
-            if let Ok(apps) = list_accessible_apps(200).await {
+            if let Ok(Ok(apps)) = timeout(Duration::from_secs(2), list_accessible_apps(200)).await {
                 if let Some(object_ref) =
                     select_accessibility_object_ref(&apps, target_pid, &candidates)
                 {
-                    return Some(object_ref);
+                    return Ok(Some(object_ref));
                 }
             }
         }
 
-        candidates.into_iter().next()
+        // When discovery misses, the pid alone scopes the snapshot: a window
+        // title or class rarely names the application's root, and a filter no
+        // root of the pid matches would refuse a scope the pid resolves.
+        Ok(None)
     }
 
     async fn focus_target_for_input(
@@ -3602,19 +3786,13 @@ impl ComputerUseLinux {
         })
     }
 
-    /// Physical capture-space desktop rectangle (union of monitors as captured
-    /// by the screenshot pipeline), for checks against click coordinates.
-    /// Best-effort; None disables the check.
-    async fn capture_space_rect(&self) -> Option<(i32, i32, i32, i32)> {
-        let cached = self.desktop_size.lock().ok().and_then(|guard| *guard);
-        if let Some((w, h)) = cached {
-            return Some((0, 0, w as i32, h as i32));
-        }
-        // One-time prime: a full-frame capture reveals the desktop size when
-        // no prior capture is available.
-        let raw = capture_screenshot_raw().await.ok()?;
-        self.cache_desktop_size(raw.width, raw.height);
-        (raw.width > 0 && raw.height > 0).then_some((0, 0, raw.width as i32, raw.height as i32))
+    /// Physical desktop rectangle from an explicitly requested full-frame
+    /// capture. Geometry checks never request pixels: unknown dimensions omit
+    /// optional feedback or stop callers that require coordinate conversion.
+    fn capture_space_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let (width, height) = self.desktop_size.lock().ok().and_then(|guard| *guard)?;
+        let (width, height) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+        (width > 0 && height > 0).then_some((0, 0, width, height))
     }
 
     /// Warn when a targeted window pokes outside every monitor: clicks and
@@ -3634,7 +3812,7 @@ impl ComputerUseLinux {
         // union, so it can only under-warn, never false-positive.
         let rects = match self.logical_monitor_rects().await {
             Some(rects) => rects,
-            None => vec![self.capture_space_rect().await?],
+            None => vec![self.capture_space_rect()?],
         };
         let (w, h) = (bounds.width as i64, bounds.height as i64);
         let window_area = w * h;
@@ -3664,7 +3842,7 @@ impl ComputerUseLinux {
     /// against the capture rect — the extension's logical layout is a
     /// different space on scaled displays and would false-positive.
     async fn off_screen_note_for_point(&self, x: i32, y: i32) -> Option<String> {
-        let (mx, my, mw, mh) = self.capture_space_rect().await?;
+        let (mx, my, mw, mh) = self.capture_space_rect()?;
         let visible = x >= mx && y >= my && x < mx.saturating_add(mw) && y < my.saturating_add(mh);
         if visible {
             return None;
@@ -3811,59 +3989,106 @@ impl ComputerUseLinux {
 
     #[cfg(test)]
     fn cache_nodes(&self, nodes: &[AccessibilityNode]) {
-        self.cache_snapshot(nodes, None);
+        self.cache_snapshot(nodes, CachedAccessibilityScope::Unscoped);
     }
 
     /// Readers may perform slow AT-SPI owner checks before resolving a click
     /// or scroll again. Keep the snapshot stable for the whole input operation;
     /// otherwise a checked index could resolve to a different app's node.
-    async fn commit_snapshot(&self, nodes: &[AccessibilityNode], target_pid: Option<u32>) {
+    /// A snapshot from a request that started before the committed one is
+    /// discarded, so an earlier request that finishes last cannot replace a
+    /// later request's snapshot. Returns whether the snapshot was stored; a
+    /// poisoned cache stores nothing.
+    async fn commit_snapshot(
+        &self,
+        nodes: &[AccessibilityNode],
+        scope: CachedAccessibilityScope,
+        request: u64,
+    ) -> bool {
         let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
-        self.cache_snapshot(nodes, target_pid);
+        let Ok(mut cached) = self.last_snapshot.lock() else {
+            return false;
+        };
+        if request <= cached.request {
+            return false;
+        }
+        *cached = CachedAccessibilitySnapshot {
+            nodes: nodes.to_vec(),
+            scope,
+            request,
+        };
+        true
     }
 
-    fn cache_snapshot(&self, nodes: &[AccessibilityNode], target_pid: Option<u32>) {
+    #[cfg(test)]
+    fn cache_snapshot(&self, nodes: &[AccessibilityNode], scope: CachedAccessibilityScope) {
         if let Ok(mut cached) = self.last_snapshot.lock() {
+            let request = cached.request;
             *cached = CachedAccessibilitySnapshot {
                 nodes: nodes.to_vec(),
-                pid: target_pid,
+                scope,
+                request,
             };
         }
     }
 
-    #[cfg(test)]
-    fn clear_cached_nodes(&self) {
-        self.cache_snapshot(&[], None);
-    }
-
-    /// Reject an element-targeted action whose cached node belongs to a
-    /// different app than the action's target. A snapshot taken for a pid is
-    /// judged by that pid; an untargeted snapshot mixes apps, so its node is
-    /// judged by the pid that owns it on the accessibility bus. When neither is
-    /// known the action proceeds, since a mismatch cannot be shown.
+    /// Verify the current bus owner against the cached scope and action target.
     async fn check_node_target(
         &self,
         node: &AccessibilityNode,
         target_pid: Option<u32>,
     ) -> std::result::Result<(), String> {
-        let Some(target_pid) = target_pid else {
-            return Ok(());
+        self.check_object_ref_target(&node.object_ref, target_pid)
+            .await
+    }
+
+    /// Element actions need a verified current owner: a failed requested
+    /// scope, an element outside it, or an owner that cannot be resolved all
+    /// refuse rather than act on whatever now holds the reference.
+    async fn check_object_ref_target(
+        &self,
+        object_ref: &str,
+        target_pid: Option<u32>,
+    ) -> std::result::Result<(), String> {
+        let (scope, node) = {
+            let cached = self.last_snapshot.lock().map_err(|_| {
+                "Could not read the latest accessibility scope. Call get_app_state and retry."
+                    .to_string()
+            })?;
+            (
+                cached.scope.clone(),
+                cached
+                    .nodes
+                    .iter()
+                    .find(|node| node.object_ref == object_ref)
+                    .cloned(),
+            )
         };
-        let snapshot_pid = self
-            .last_snapshot
-            .lock()
-            .ok()
-            .and_then(|snapshot| snapshot.pid);
-        let owner_pid = match snapshot_pid {
-            Some(pid) => Some(pid),
-            None => object_ref_owner_pid(&node.object_ref).await.ok().flatten(),
+        let snapshot_pid = match scope {
+            CachedAccessibilityScope::Unresolved => return Err(
+                "The latest requested accessibility scope failed. Call get_app_state for the target app before acting.".to_string()
+            ),
+            CachedAccessibilityScope::Scoped { pid } => {
+                if node.is_none() {
+                    return Err("The element is outside the latest requested accessibility scope. Call get_app_state for the target app before acting.".to_string());
+                }
+                pid
+            }
+            CachedAccessibilityScope::Unscoped => None,
         };
-        match owner_pid {
-            Some(owner_pid) if owner_pid != target_pid => Err(node_target_mismatch_message(
-                node.index, owner_pid, target_pid,
-            )),
-            _ => Ok(()),
+        let owner_pid = object_ref_owner_pid(object_ref)
+            .await
+            .map_err(|error| format!("Could not verify the accessibility element's current owner: {error:#}. Refusing to act."))?
+            .ok_or_else(|| "Could not verify the accessibility element's current owner. Refusing to act; call get_app_state and retry.".to_string())?;
+        for required_pid in [snapshot_pid, target_pid].into_iter().flatten() {
+            if owner_pid != required_pid {
+                return Err(match node.as_ref() {
+                    Some(node) => node_target_mismatch_message(node.index, owner_pid, required_pid),
+                    None => format!("The accessibility element belongs to pid {owner_pid}, not target pid {required_pid}. Call get_app_state for the target app before acting."),
+                });
+            }
         }
+        Ok(())
     }
 
     /// The cached node an element-targeted click or scroll would act on, when
@@ -4032,6 +4257,15 @@ impl ComputerUseLinux {
             }
         };
 
+        if let Err(message) = self.check_object_ref_target(&object_ref, None).await {
+            return Json(ActionOutput {
+                ok: false,
+                implemented: true,
+                action: "perform_action".to_string(),
+                message,
+                received,
+            });
+        }
         match invoke_accessibility_action(&object_ref, requested_action).await {
             Ok(invocation) => Json(ActionOutput {
                 ok: invocation.ok,
@@ -5287,7 +5521,13 @@ fn typing_command_timeout(
 #[derive(Default)]
 struct TypingCleanup {
     session: Option<PortalKeyboardSession>,
-    clipboard: Option<String>,
+    clipboard: Option<KdeClipboardRestore>,
+}
+
+/// Clipboard text to restore only while Klipper still holds the prepared text.
+struct KdeClipboardRestore {
+    prepared: String,
+    previous: String,
 }
 
 async fn finish_typing_cleanup(
@@ -5305,15 +5545,11 @@ async fn finish_typing_cleanup(
             errors.push("portal release cleanup timed out");
         }
     }
-    if let Some(previous) = clipboard {
-        if !matches!(
-            timeout(
-                TYPE_TEXT_CLEANUP_TIMEOUT,
-                kde_set_clipboard_contents(&previous)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+    if let Some(restore) = clipboard {
+        if restore_kde_clipboard_text_in_cleanup(&restore.prepared, &restore.previous)
+            .await
+            .is_err()
+        {
             errors.push("previous KDE clipboard contents could not be restored");
         }
     }
@@ -5424,11 +5660,11 @@ async fn run_ydotool_type_text(
     is_cancelled: &(impl Fn() -> bool + Sync),
 ) -> std::result::Result<Output, String> {
     if is_cancelled() {
-        return Err(KDE_PASTE_CANCELLED.to_string());
+        return Err(TEXT_INPUT_CANCELLED.to_string());
     }
     let support = ydotool::ensure_supported_async().await;
     if is_cancelled() {
-        return Err(KDE_PASTE_CANCELLED.to_string());
+        return Err(TEXT_INPUT_CANCELLED.to_string());
     }
     let support = support?;
     let socket = ydotool::socket_path_for_command()?;
@@ -5444,7 +5680,7 @@ async fn run_ydotool_type_text(
             if is_cancelled() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
-                    KDE_PASTE_CANCELLED,
+                    TEXT_INPUT_CANCELLED,
                 ));
             }
             Ok(())
@@ -5468,10 +5704,6 @@ fn ydotool_type_timeout(text: &str) -> Duration {
     Duration::from_secs(INPUT_COMMAND_TIMEOUT.as_secs().saturating_add(text_seconds))
 }
 
-const EVDEV_KEY_LEFTCTRL: i32 = 29;
-const EVDEV_KEY_LEFTSHIFT: i32 = 42;
-const EVDEV_KEY_V: i32 = 47;
-const EVDEV_KEY_INSERT: i32 = 110;
 const KDE_CLIPBOARD_RESTORE_MIN_DELAY_MS: u64 = 1_500;
 const KDE_CLIPBOARD_RESTORE_MAX_DELAY_MS: u64 = 5_000;
 const KDE_CLIPBOARD_RESTORE_CHARS_PER_SECOND: u64 = 250;
@@ -5489,7 +5721,6 @@ fn kde_clipboard_restore_delay(text: &str) -> Duration {
 #[derive(Debug)]
 struct KdeClipboardPasteError {
     message: String,
-    can_fallback_to_ydotool: bool,
     clear_portal_keyboard_session: bool,
 }
 
@@ -5497,15 +5728,25 @@ impl KdeClipboardPasteError {
     fn cancelled() -> Self {
         Self {
             message: KDE_PASTE_CANCELLED.to_string(),
-            can_fallback_to_ydotool: false,
             clear_portal_keyboard_session: false,
         }
     }
 
     fn before_text_input(message: String) -> Self {
         Self {
-            message,
-            can_fallback_to_ydotool: true,
+            message: literal_fallback_refused(&format!(
+                "KDE clipboard text input is unavailable: {message}"
+            )),
+            clear_portal_keyboard_session: false,
+        }
+    }
+
+    /// The write may have taken effect before its reply failed.
+    fn ambiguous_write(message: String) -> Self {
+        Self {
+            message: format!(
+                "{message}. The KDE clipboard write may have taken effect, so the text was not replayed through another backend. No input was sent."
+            ),
             clear_portal_keyboard_session: false,
         }
     }
@@ -5513,10 +5754,15 @@ impl KdeClipboardPasteError {
     fn portal_chord_error(message: String) -> Self {
         Self {
             message,
-            can_fallback_to_ydotool: false,
             clear_portal_keyboard_session: true,
         }
     }
+}
+
+fn literal_fallback_refused(reason: &str) -> String {
+    format!(
+        "{reason}. Raw ydotool literal typing is layout-dependent and is not used automatically; set COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1 to accept layout-dependent compatibility typing. No input was sent."
+    )
 }
 
 async fn run_kde_clipboard_paste_text(
@@ -5534,17 +5780,21 @@ async fn run_kde_clipboard_paste_text(
         return Err(KdeClipboardPasteError::cancelled());
     }
     let previous = previous.map_err(KdeClipboardPasteError::before_text_input)?;
-    cleanup.lock().unwrap().clipboard = Some(previous.clone());
-    // Keep ownership of a write that can take effect before its reply arrives.
+    cleanup.lock().unwrap().clipboard = Some(KdeClipboardRestore {
+        prepared: text.to_string(),
+        previous: previous.clone(),
+    });
+    // Keep ownership of a write that can take effect before its reply arrives;
+    // typing cleanup restores it conditionally.
     let write_result = kde_set_clipboard_contents(text).await;
     if is_cancelled() {
         return Err(KdeClipboardPasteError::cancelled());
     }
-    write_result.map_err(KdeClipboardPasteError::before_text_input)?;
+    write_result.map_err(KdeClipboardPasteError::ambiguous_write)?;
 
-    let (modifiers, keycode) = kde_clipboard_paste_chord(paste_shortcut);
+    let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
     let mut committed = false;
-    let chord = press_keycode_chord(session, modifiers, keycode, || {
+    let chord = press_key_chord_if(session, modifiers, key, || {
         committed = !is_cancelled();
         committed
     })
@@ -5552,28 +5802,82 @@ async fn run_kde_clipboard_paste_text(
     let paste_result = match chord {
         Ok(false) => return Err(KdeClipboardPasteError::cancelled()),
         Ok(true) => Ok(()),
-        Err(error) if committed => Err(format!(
-            "{error:#}. Some or all paste input may have landed. Inspect the target before retrying."
-        )),
-        Err(error) => Err(format!("{error:#}")),
+        Err(error) => Err(kde_chord_error_message(&format!("{error:#}"), committed)),
     };
 
+    // Restoring while the chord is still held could paste the restored text.
+    // On a timeout here, typing cleanup waits again; if that also times out, it
+    // invalidates the session and restores without waiting for it to close.
+    if timeout(TYPE_TEXT_CLEANUP_TIMEOUT, session.wait_for_input_idle())
+        .await
+        .is_err()
+    {
+        return match paste_result {
+            Ok(()) => Ok("Paste shortcut sent through KDE clipboard integration.".to_string()),
+            Err(error) => Err(KdeClipboardPasteError::portal_chord_error(error)),
+        };
+    }
     sleep(kde_clipboard_restore_delay(text)).await;
-    let restore_result = kde_set_clipboard_contents(&previous).await;
+    let restore_result = restore_kde_clipboard_text(text, &previous).await;
     if restore_result.is_ok() {
         cleanup.lock().unwrap().clipboard = None;
     }
 
     match (paste_result, restore_result) {
-        (Ok(_), Ok(_)) => Ok("Action pasted through KDE clipboard integration.".to_string()),
+        (Ok(_), Ok(_)) => Ok("Paste shortcut sent through KDE clipboard integration.".to_string()),
         (Err(error), Ok(_)) => Err(KdeClipboardPasteError::portal_chord_error(error)),
         (Ok(_), Err(restore_error)) => Ok(format!(
-            "Action pasted through KDE clipboard integration. Warning: previous KDE clipboard contents could not be restored: {restore_error}"
+            "Paste shortcut sent through KDE clipboard integration. Warning: previous KDE clipboard contents could not be restored: {restore_error}"
         )),
         (Err(error), Err(restore_error)) => Err(KdeClipboardPasteError::portal_chord_error(
             format!("{error}; previous KDE clipboard contents could not be restored: {restore_error}"),
         )),
     }
+}
+
+/// A chord that failed before its dispatch commit sent no key; after the
+/// commit, some keys may have reached the target.
+fn kde_chord_error_message(error: &str, committed: bool) -> String {
+    if committed {
+        format!(
+            "{error}. Some or all paste input may have landed. Inspect the target before retrying."
+        )
+    } else {
+        format!("{error}. No input was sent.")
+    }
+}
+
+/// Klipper has no compare-and-set method. Preserve a change already visible
+/// at restoration; the read and the following write are not atomic.
+async fn restore_kde_clipboard_text(
+    prepared: &str,
+    previous: &str,
+) -> std::result::Result<(), String> {
+    if kde_clipboard_contents().await? == prepared {
+        kde_set_clipboard_contents(previous).await?;
+    }
+    Ok(())
+}
+
+/// Cleanup bounds the Klipper read and the restoring write separately, so a
+/// slow read cannot spend the write's own bound. A read that times out
+/// restores nothing: without it, an external copy could be overwritten.
+async fn restore_kde_clipboard_text_in_cleanup(
+    prepared: &str,
+    previous: &str,
+) -> std::result::Result<(), String> {
+    let current = timeout(TYPE_TEXT_CLEANUP_TIMEOUT, kde_clipboard_contents())
+        .await
+        .map_err(|_| "Klipper read timed out".to_string())??;
+    if current == prepared {
+        timeout(
+            TYPE_TEXT_CLEANUP_TIMEOUT,
+            kde_set_clipboard_contents(previous),
+        )
+        .await
+        .map_err(|_| "Klipper write timed out".to_string())??;
+    }
+    Ok(())
 }
 
 /// Paste chord for KDE clipboard text input.
@@ -5656,13 +5960,22 @@ fn kde_clipboard_shortcut_for_focus(
     }
 }
 
-fn kde_clipboard_paste_chord(shortcut: KdeClipboardPasteShortcut) -> (&'static [i32], i32) {
+/// Paste shortcuts are semantic: the compositor resolves each keysym against
+/// the active layout, so a remapped layout still receives Ctrl+V rather than
+/// whatever symbol occupies the QWERTY V position.
+fn kde_clipboard_paste_chord(
+    shortcut: KdeClipboardPasteShortcut,
+) -> (&'static [PortalKey], PortalKey) {
+    const CONTROL: PortalKey = PortalKey::Keysym(xkey::Control_L as i32);
+    const SHIFT: PortalKey = PortalKey::Keysym(xkey::Shift_L as i32);
     match shortcut {
-        KdeClipboardPasteShortcut::Standard => (&[EVDEV_KEY_LEFTCTRL], EVDEV_KEY_V),
+        KdeClipboardPasteShortcut::Standard => (&[CONTROL], PortalKey::Keysym(xkey::v as i32)),
         KdeClipboardPasteShortcut::CtrlShiftV => {
-            (&[EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTSHIFT], EVDEV_KEY_V)
+            (&[CONTROL, SHIFT], PortalKey::Keysym(xkey::v as i32))
         }
-        KdeClipboardPasteShortcut::ShiftInsert => (&[EVDEV_KEY_LEFTSHIFT], EVDEV_KEY_INSERT),
+        KdeClipboardPasteShortcut::ShiftInsert => {
+            (&[SHIFT], PortalKey::Keysym(xkey::Insert as i32))
+        }
     }
 }
 
@@ -5792,7 +6105,7 @@ async fn run_xdotool_with_timeout_checked(
         if is_cancelled() {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
-                KDE_PASTE_CANCELLED,
+                TEXT_INPUT_CANCELLED,
             ))
         } else {
             Ok(())
@@ -5814,7 +6127,7 @@ async fn run_xdotool_with_timeout_checked(
             if error.kind() == std::io::ErrorKind::Interrupted
                 && error.raw_os_error().is_none() =>
         {
-            XdotoolAttempt::Finished(Err(KDE_PASTE_CANCELLED.to_string()))
+            XdotoolAttempt::Finished(Err(TEXT_INPUT_CANCELLED.to_string()))
         }
         Err(_) => XdotoolAttempt::Unavailable,
     }
@@ -5911,7 +6224,7 @@ where
             if is_cancelled() {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
-                    KDE_PASTE_CANCELLED,
+                    TEXT_INPUT_CANCELLED,
                 ))
             } else {
                 Ok(())
@@ -6964,6 +7277,15 @@ mod tests {
     }
 
     #[test]
+    fn capture_space_rect_reports_only_dimensions_from_explicit_captures() {
+        let backend = ComputerUseLinux::default();
+        // No capture has run, so geometry is unknown rather than captured.
+        assert_eq!(backend.capture_space_rect(), None);
+        backend.cache_desktop_size(640, 480);
+        assert_eq!(backend.capture_space_rect(), Some((0, 0, 640, 480)));
+    }
+
+    #[test]
     fn relative_click_coordinates_use_capture_space_rect() {
         let mut params = ClickParams {
             x: Some(7),
@@ -7291,18 +7613,22 @@ mod tests {
     }
 
     #[test]
-    fn kde_clipboard_maps_each_paste_shortcut_to_its_chord() {
+    fn kde_clipboard_maps_each_paste_shortcut_to_semantic_keysyms() {
+        // X11 keysym values: Control_L, Shift_L, v, and Insert.
         assert_eq!(
             kde_clipboard_paste_chord(KdeClipboardPasteShortcut::Standard),
-            (&[EVDEV_KEY_LEFTCTRL][..], EVDEV_KEY_V)
+            (&[PortalKey::Keysym(0xffe3)][..], PortalKey::Keysym(0x76))
         );
         assert_eq!(
             kde_clipboard_paste_chord(KdeClipboardPasteShortcut::CtrlShiftV),
-            (&[EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTSHIFT][..], EVDEV_KEY_V)
+            (
+                &[PortalKey::Keysym(0xffe3), PortalKey::Keysym(0xffe1)][..],
+                PortalKey::Keysym(0x76)
+            )
         );
         assert_eq!(
             kde_clipboard_paste_chord(KdeClipboardPasteShortcut::ShiftInsert),
-            (&[EVDEV_KEY_LEFTSHIFT][..], EVDEV_KEY_INSERT)
+            (&[PortalKey::Keysym(0xffe1)][..], PortalKey::Keysym(0xff63))
         );
     }
 
@@ -8357,7 +8683,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn cancelled_kde_wtype_retry_never_starts_input() {
+    async fn cancelled_wtype_retry_never_starts_input() {
         use std::cell::Cell;
         use std::io::Write;
 
@@ -8386,7 +8712,7 @@ mod tests {
             let cancelled = Cell::new(false);
             let operation = async {
                 if cancelled.get() {
-                    return Err(KDE_PASTE_CANCELLED.to_string());
+                    return Err(TEXT_INPUT_CANCELLED.to_string());
                 }
                 run_wtype_type_text_or_fallback_checked(
                     &program,
@@ -8403,7 +8729,7 @@ mod tests {
             drop(writer);
             let result = operation.await;
             if cancel_on_backoff {
-                assert!(result.err().unwrap().contains(KDE_PASTE_CANCELLED));
+                assert!(result.err().unwrap().contains(TEXT_INPUT_CANCELLED));
                 assert!(!marker.exists(), "wtype marker proves a late launch");
             } else {
                 assert!(result.is_ok(), "uncancelled wtype retry failed");
@@ -8414,7 +8740,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn cancelled_kde_xdotool_retry_never_starts_input_or_fallback() {
+    async fn cancelled_xdotool_retry_never_starts_input_or_fallback() {
         use std::cell::Cell;
         use std::io::Write;
 
@@ -8443,7 +8769,7 @@ mod tests {
             let cancelled = Cell::new(false);
             let operation = async {
                 if cancelled.get() {
-                    return Err(KDE_PASTE_CANCELLED.to_string());
+                    return Err(TEXT_INPUT_CANCELLED.to_string());
                 }
                 run_xdotool_or_fallback_with_timeout_checked(
                     &program,
@@ -8460,7 +8786,7 @@ mod tests {
             drop(writer);
             let result = operation.await;
             if cancel_on_backoff {
-                assert_eq!(result.err().unwrap(), KDE_PASTE_CANCELLED);
+                assert_eq!(result.err().unwrap(), TEXT_INPUT_CANCELLED);
                 assert!(!marker.exists(), "xdotool marker proves a late launch");
             } else {
                 assert!(result.is_ok(), "uncancelled xdotool retry failed");
@@ -8649,6 +8975,16 @@ mod tests {
         assert!(!result.ok);
         assert!(result.received.is_none());
         assert!(result.message.contains("limit"));
+    }
+
+    #[test]
+    fn kde_chord_error_reports_dispatch_by_commit() {
+        let before = kde_chord_error_message("portal session is no longer valid", false);
+        assert!(before.ends_with("No input was sent."));
+        assert!(!before.contains("may have landed"));
+        let after = kde_chord_error_message("NotifyKeyboardKeysym timed out", true);
+        assert!(after.contains("Some or all paste input may have landed"));
+        assert!(!after.contains("No input was sent"));
     }
 
     #[tokio::test]
@@ -9438,45 +9774,52 @@ mod node_target_scope_tests {
     }
 
     #[tokio::test]
-    async fn index_from_another_apps_snapshot_is_rejected() {
+    async fn failed_requested_scope_refuses_element_actions() {
         let backend = ComputerUseLinux::default();
         let node = cached_node(2, ":1.9/org/a11y/atspi/accessible/42");
-        backend.cache_snapshot(std::slice::from_ref(&node), Some(2_690_687));
+        backend.cache_snapshot(
+            std::slice::from_ref(&node),
+            CachedAccessibilityScope::Unresolved,
+        );
 
-        let error = backend
-            .check_node_target(&node, Some(2_690_664))
-            .await
-            .unwrap_err();
-        assert!(error.contains("pid 2690687"), "{error}");
-        assert!(error.contains("target pid 2690664"), "{error}");
+        let error = backend.check_node_target(&node, None).await.unwrap_err();
         assert!(
-            error.contains("Call get_app_state for the target app"),
+            error.contains("requested accessibility scope failed"),
             "{error}"
         );
     }
 
     #[tokio::test]
-    async fn same_target_or_no_target_is_allowed() {
+    async fn element_outside_the_scoped_snapshot_is_refused() {
         let backend = ComputerUseLinux::default();
         let node = cached_node(2, ":1.9/org/a11y/atspi/accessible/42");
-        backend.cache_snapshot(std::slice::from_ref(&node), Some(2_690_664));
+        backend.cache_snapshot(
+            std::slice::from_ref(&node),
+            CachedAccessibilityScope::Scoped { pid: Some(10) },
+        );
 
-        assert!(backend
-            .check_node_target(&node, Some(2_690_664))
+        let error = backend
+            .check_object_ref_target(":1.9/org/a11y/atspi/accessible/77", None)
             .await
-            .is_ok());
-        assert!(backend.check_node_target(&node, None).await.is_ok());
+            .unwrap_err();
+        assert!(error.contains("outside the latest requested"), "{error}");
     }
 
     #[tokio::test]
-    async fn unscoped_snapshot_with_unknown_owner_is_allowed() {
-        // No snapshot pid, and the owner lookup cannot resolve this ref here,
-        // so a mismatch cannot be shown and the action proceeds.
+    async fn unverifiable_owner_is_refused_even_without_a_target() {
+        // The owner lookup cannot resolve this ref here. Without a verified
+        // current owner, an element action must not proceed.
         let backend = ComputerUseLinux::default();
         let node = cached_node(2, ":1.9999/org/a11y/atspi/accessible/42");
-        backend.cache_snapshot(std::slice::from_ref(&node), None);
+        backend.cache_snapshot(
+            std::slice::from_ref(&node),
+            CachedAccessibilityScope::Unscoped,
+        );
 
-        assert!(backend.check_node_target(&node, Some(1)).await.is_ok());
+        let error = backend.check_node_target(&node, Some(1)).await.unwrap_err();
+        assert!(error.contains("Could not verify"), "{error}");
+        let error = backend.check_node_target(&node, None).await.unwrap_err();
+        assert!(error.contains("Refusing to act"), "{error}");
     }
 
     #[tokio::test]
@@ -9496,18 +9839,15 @@ mod node_target_scope_tests {
             keybinding: String::new(),
         }];
         backend
-            .commit_snapshot(std::slice::from_ref(&original), Some(10))
-            .await;
-        // Model the click/scroll operation: it holds this same lock while its
-        // target ownership check awaits and until the action has been resolved.
-        let input_guard = Arc::clone(&backend.input_operation_lock).lock_owned().await;
-        let checked_node = backend
-            .cached_node_for(
-                Some(2),
-                &ElementSelector::default(),
-                ElementResolvePurpose::Click,
+            .commit_snapshot(
+                std::slice::from_ref(&original),
+                CachedAccessibilityScope::Scoped { pid: Some(10) },
+                1,
             )
-            .unwrap();
+            .await;
+        // Element input retains this lock through ownership qualification and
+        // cached-node resolution; this test isolates that locking.
+        let input_guard = Arc::clone(&backend.input_operation_lock).lock_owned().await;
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let writer_backend = backend.clone();
         let writer_barrier = Arc::clone(&barrier);
@@ -9515,7 +9855,11 @@ mod node_target_scope_tests {
             let replacement = cached_node(2, ":1.20/org/a11y/atspi/accessible/99");
             writer_barrier.wait().await;
             writer_backend
-                .commit_snapshot(&[replacement], Some(20))
+                .commit_snapshot(
+                    &[replacement],
+                    CachedAccessibilityScope::Scoped { pid: Some(20) },
+                    2,
+                )
                 .await;
         });
         barrier.wait().await;
@@ -9524,10 +9868,6 @@ mod node_target_scope_tests {
             !writer.is_finished(),
             "snapshot publication must wait for input"
         );
-        assert!(backend
-            .check_node_target(&checked_node, Some(10))
-            .await
-            .is_ok());
         let params = ClickParams {
             element_index: Some(2),
             ..Default::default()
@@ -9556,21 +9896,93 @@ mod node_target_scope_tests {
         drop(input_guard);
         writer.await.unwrap();
         let snapshot = backend.last_snapshot.lock().unwrap();
-        assert_eq!(snapshot.pid, Some(20));
+        assert!(matches!(
+            snapshot.scope,
+            CachedAccessibilityScope::Scoped { pid: Some(20) }
+        ));
         assert_eq!(
             snapshot.nodes[0].object_ref,
             ":1.20/org/a11y/atspi/accessible/99"
         );
     }
 
-    #[test]
-    fn a_new_snapshot_replaces_the_recorded_pid() {
+    #[tokio::test]
+    async fn the_latest_requested_snapshot_wins_in_either_completion_order() {
+        let earlier = cached_node(2, ":1.9/org/a11y/atspi/accessible/42");
+        // The later request fails fast and commits first; the earlier request
+        // finishes its tree walk last and must not revive its scope.
         let backend = ComputerUseLinux::default();
-        backend.cache_snapshot(&[], Some(10));
-        backend.cache_snapshot(&[], None);
-        assert_eq!(backend.last_snapshot.lock().unwrap().pid, None);
-        backend.cache_snapshot(&[], Some(11));
-        backend.clear_cached_nodes();
-        assert_eq!(backend.last_snapshot.lock().unwrap().pid, None);
+        assert!(
+            backend
+                .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 2)
+                .await
+        );
+        assert!(
+            !backend
+                .commit_snapshot(
+                    std::slice::from_ref(&earlier),
+                    CachedAccessibilityScope::Scoped { pid: Some(10) },
+                    1,
+                )
+                .await
+        );
+        assert!(matches!(
+            backend.last_snapshot.lock().unwrap().scope,
+            CachedAccessibilityScope::Unresolved
+        ));
+        let error = backend
+            .check_object_ref_target(&earlier.object_ref, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("The latest requested accessibility scope failed"),
+            "{error}"
+        );
+        // The later request resolves and commits first; the earlier request
+        // fails last and must not discard the later scope.
+        let backend = ComputerUseLinux::default();
+        let later = cached_node(3, ":1.20/org/a11y/atspi/accessible/99");
+        assert!(
+            backend
+                .commit_snapshot(
+                    std::slice::from_ref(&later),
+                    CachedAccessibilityScope::Scoped { pid: Some(20) },
+                    2,
+                )
+                .await
+        );
+        assert!(
+            !backend
+                .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 1)
+                .await
+        );
+        let snapshot = backend.last_snapshot.lock().unwrap();
+        assert!(matches!(
+            snapshot.scope,
+            CachedAccessibilityScope::Scoped { pid: Some(20) }
+        ));
+        assert_eq!(snapshot.nodes[0].object_ref, later.object_ref);
+    }
+
+    #[tokio::test]
+    async fn a_new_snapshot_replaces_the_recorded_pid() {
+        let backend = ComputerUseLinux::default();
+        backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Scoped { pid: Some(10) }, 1)
+            .await;
+        backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Unscoped, 2)
+            .await;
+        assert!(matches!(
+            backend.last_snapshot.lock().unwrap().scope,
+            CachedAccessibilityScope::Unscoped
+        ));
+        backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Scoped { pid: Some(11) }, 3)
+            .await;
+        assert!(matches!(
+            backend.last_snapshot.lock().unwrap().scope,
+            CachedAccessibilityScope::Scoped { pid: Some(11) }
+        ));
     }
 }

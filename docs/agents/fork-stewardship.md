@@ -10,9 +10,95 @@
 
 The fork carries these runtime behavior changes:
 
-- KDE clipboard typing observes request cancellation before its first paste
-  key submission while retaining cleanup and input serialization. The
-  constructed public-MCP regression is `scripts/kde_paste_cancellation_test.py`.
+- `type_text` bounds each request to 1,000 characters and 4,000 bytes, a
+  60-second execution deadline, and at most nine seconds of key-release and
+  clipboard cleanup that keeps input serialization even when the caller drops
+  the request.
+- KDE clipboard typing sends the paste chord as keysyms
+  (`Control_L`/`Shift_L` with `v`/`Insert`) through the #50 single-commit
+  permit path, not as physical keycodes. It observes request cancellation
+  before its first paste key submission. It restores the previous clipboard
+  text only while Klipper still holds the pasted text, in-band and in bounded
+  cleanup, and only once the portal input lock is free. A chord that completes
+  frees it after its keys' releases are confirmed. A chord that fails or is
+  dropped with keys held frees it when its release task ends. The task tries
+  to send the held keys' releases in turn within one shared 1-second bound,
+  so some or all may go unsent, and then tries for 1 second to close the
+  portal session. It checks neither step's result, so restoration after such
+  a chord can run while a key is still held. The wait for the lock is
+  bounded: if it times out in-band and again in cleanup, the conditional
+  restoration proceeds after the portal session is invalidated, without
+  waiting for it to close. Cleanup bounds the Klipper read and the restoring
+  write at 3 seconds each, so a slow read cannot spend the write's bound; a
+  read that times out restores nothing. Every KDE paste failure is terminal (no other route
+  runs), and an ambiguous clipboard write is never replayed. Failures before
+  paste dispatch (including a chord that fails before its dispatch commit)
+  report that no input was sent, and failures after dispatch warn that input
+  may have landed. Empty text reaches no input route (a successful no-op that
+  reports that no input was sent), so an ignored empty clipboard write cannot
+  paste the previous clipboard. The constructed public-MCP regression is
+  `scripts/kde_paste_cancellation_test.py`.
+- Literal `type_text` never falls back to raw typing on its own: the xdotool
+  and wtype fallback routes refuse, with no layout-safe route it refuses
+  before input, and raw ydotool literal typing runs only under
+  `COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD`, as layout-dependent
+  compatibility. By default, non-KDE Wayland sessions prefer portal keysyms
+  even when ydotool is available. For targeted literal `type_text`, focus is
+  verified again after a portal request before dispatch or fallback. Every
+  literal route, not only the KDE route, observes request cancellation before
+  dispatch; the non-KDE routes report an observed cancellation as "Text input
+  cancelled before dispatch." On both portal routes, the check is a one-shot
+  permit inside the helper that sends the keys, after its input-lock wait and
+  portal-owner lookup and before the first key: the non-KDE keysym helper
+  takes the KDE chord's permit in place of a last check in its caller, so a
+  wait added before dispatch cannot reopen the gap. Cancellation after the
+  first keysym does not stop the rest of the text; that stays a follow-up.
+  `scripts/paste_backend_test.py` covers these routes.
+- Input and window geometry, absolute pointer setup and drag use cached
+  dimensions only (no screenshots), from an earlier explicit capture. Without
+  them, optional feedback is omitted, the uinput absolute pointer is not
+  created, and actions that need coordinate conversion (portal-mapped click,
+  scroll and drag, and window-relative or centered points on a window from the
+  GNOME Shell extension, GNOME Shell Introspect or KWin window backend) refuse
+  without sending input until an explicit capture records the dimensions.
+  When it includes a screenshot (the default), `get_app_state` refuses an
+  unresolved, hidden or unfocused window target before capture.
+  `scripts/input_observation_test.py` covers the capture boundary.
+- `src/server.rs` and `src/atspi_tree.rs`: an explicit `get_app_state` scope
+  must resolve; unresolved window and pid scopes refuse, with no fallback
+  roots. Element actions (click, scroll, `set_value` and `perform_action`)
+  refuse when the scope of the most recently committed `get_app_state`
+  snapshot failed or does not contain the element, and require a verified
+  current AT-SPI owner, with a 2-second lookup bound. A `get_app_state` that
+  finishes after one that started later has committed is refused and returns
+  no element indices. Element indices carry no per-response snapshot identity
+  and resolve against the most recently committed snapshot: an index from an
+  earlier result that finished first resolves, once a newer `get_app_state`
+  commits, to whichever element has that index in the newer snapshot, and the
+  owner check passes against the newer scope. Only a `click` or `scroll` that
+  names a target whose pid does not own that element catches the mismatch;
+  `perform_action` and `set_value` have no target field. Upstream's
+  `snapshot_id` handles (`d58a1e1`) add snapshot identity; porting them is
+  tracked in #83. Application discovery for a window or pid scope is
+  bounded at 2 seconds; when it misses, a scope with no explicit application
+  name selects the pid's own roots.
+  A window target with no known process id gets an
+  accessibility error instead of a tree from `get_app_state`, and element
+  clicks and scrolls on it (an element index, or a click selector, without
+  both `x` and `y`) refuse; a scroll with a lone `x` or `y` takes the
+  element's point and its owner check. `scripts/accessibility_scope_test.py`
+  covers the public behavior.
+- A successful `type_text` result reports dispatch, not insertion. The KDE
+  success message reads "Paste shortcut sent through KDE clipboard
+  integration." where upstream reads "Action pasted through KDE clipboard
+  integration.", and the server's MCP `instructions` say that a successful
+  `type_text` result describes dispatch. The `instructions` also describe the
+  layout-safe literal routes and their refusal, the strict accessibility
+  scope, and the refusal to capture an unresolved or hidden window target.
+  Both skill copies carry the fork-added
+  `references/input-verification.md`, a step-10 pointer to it in `SKILL.md`,
+  and gotchas for refused raw literal typing and unresolved accessibility
+  scopes.
 
 - The GNOME Shell window-control extension requires explicit desktop consent per
   unique D-Bus connection before window or monitor access. Grants are revoked on
@@ -32,7 +118,9 @@ The fork carries these runtime behavior changes:
   require a unique match, and title selectors prefer an exact match before
   falling back to a substring. Regression coverage lives in
   `src/windowing/mod.rs`.
-- `src/atspi_tree.rs`: discovery deadlines and provider metadata budgets.
+- `src/atspi_tree.rs`: discovery deadlines, provider metadata budgets, and the
+  strict root selection described above; the CLI `state <app>` command errors
+  when no root matches its application filter.
   `src/atspi_transport.rs` caps incoming D-Bus frames before allocation; the
   transport is wired through `src/lib.rs`.
 

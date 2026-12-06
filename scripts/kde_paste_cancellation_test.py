@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise KDE paste cancellation through stdio MCP and private D-Bus services."""
+"""Exercise KDE literal paste through stdio MCP and private D-Bus services."""
 
 import contextlib
 import json
@@ -32,13 +32,29 @@ ORIGINAL = "PREVIOUS_CLIPBOARD"
 PREPARED = "LITERAL_λ!"
 INITIAL_FIELD = "LEFT_OLD_RIGHT"
 PASTED_FIELD = "LEFT_" + PREPARED + "_RIGHT"
-PASTE_KEYS = [["code", 29, 1], ["code", 47, 1], ["code", 47, 0], ["code", 29, 0]]
+EXTERNAL = "EXTERNAL_COPY"
+XK_CONTROL_L = 0xFFE3
+XK_V = 0x76
+# Programmer Dvorak symbols at the evdev positions the server may send. The
+# QWERTY V position produces k, so a physical Ctrl+V chord does not paste.
+DVORAK_CODES = {1: 0xFF1B, 29: XK_CONTROL_L, 42: 0xFFE1, 47: 0x6B, 110: 0xFF63}
+PASTE_KEYS = [["sym", XK_CONTROL_L, 1], ["sym", XK_V, 1], ["sym", XK_V, 0], ["sym", XK_CONTROL_L, 0]]
 ESCAPE_KEYS = [["code", 1, 1], ["code", 1, 0]]
 RAW_COMMANDS = {"xdotool", "ydotool", "wtype"}
 SHIMS = RAW_COMMANDS | {"systemctl", "gdbus", "busctl", "ibus"}
 START_CASES = {"cancel-start-success", "cancel-start-denied"}
 CANCELLATION_CASES = START_CASES | {"cancel-read", "cancel-prepared", "cancel-dispatched"}
 PASTE_REPLY_TIMEOUT = "paste-reply-timeout"
+CLIPBOARD_CHANGED = "clipboard-changed"
+# Fake Klipper ignores an empty write, leaving the previous clipboard in place.
+EMPTY_TEXT = "empty-text"
+# After an ambiguous write, cleanup's read and restoring write are each slow;
+# together they exceed one cleanup bound, but each fits its own.
+SLOW_CLEANUP_READ = "slow-cleanup-read"
+SLOW_READ_MS = 2200
+SLOW_WRITE_MS = 1500
+# Each refusal case must end without keyboard input or raw-helper launches.
+REFUSAL_CASES = {"read-error", "write-error", "start-denied", SLOW_CLEANUP_READ}
 
 
 def require(condition, message):
@@ -74,6 +90,7 @@ class State:
         self.held = set()
         self.sessions = {}
         self.requests = []
+        self.starts = 0
         self.record("fixture_started")
 
     def record(self, event, **fields):
@@ -104,13 +121,23 @@ class State:
         require(str(session) in self.sessions, "unknown portal session")
         number, state = int(number), int(state)
         identity = (route, number)
+        symbol = number if route == "sym" else DVORAK_CODES.get(number)
         if state == 1:
             self.held.add(identity)
-            # The fixture models a physical Ctrl+V mapping for its own field.
-            if identity == ("code", 47) and ("code", 29) in self.held:
+            # The synthetic field pastes on the effective Ctrl+v symbols.
+            control = any(
+                (held_route == "sym" and held == XK_CONTROL_L)
+                or (held_route == "code" and DVORAK_CODES.get(held) == XK_CONTROL_L)
+                for held_route, held in self.held
+            )
+            if symbol == XK_V and control:
                 self.field = "LEFT_" + self.clipboard + "_RIGHT"
         else:
             self.held.discard(identity)
+            if self.mode == CLIPBOARD_CHANGED and identity == ("sym", XK_V):
+                # Another application copies while the paste is in progress.
+                self.clipboard = EXTERNAL
+                self.record("external_clipboard_change", value=EXTERNAL)
         self.keys.append([route, number, state])
         self.record("keyboard", session=str(session), route=route, number=number, state=state)
 
@@ -173,8 +200,13 @@ class Portal(dbus.service.Object):
     def Start(self, session, parent_window, options, sender):
         require(str(session) in self.state.sessions, "unknown portal session")
         self.state.record("start_session", session=str(session))
+        self.state.starts += 1
         hold = self.state.mode in START_CASES and self.state.barrier_kind is None
-        code = 2 if hold and self.state.mode == "cancel-start-denied" else 0
+        # start-denied refuses only the typing request's consent.
+        denied = (self.state.mode == "start-denied" and self.state.starts == 1) or (
+            hold and self.state.mode == "cancel-start-denied"
+        )
+        code = 2 if denied else 0
         results = {} if code else {"devices": dbus.UInt32(1, variant_level=1)}
         return self.respond(sender, options, results, start_code=code, hold=hold)
 
@@ -182,8 +214,18 @@ class Portal(dbus.service.Object):
         REMOTE, in_signature="oa{sv}iu", out_signature="", async_callbacks=("reply", "error"),
     )
     def NotifyKeyboardKeycode(self, session, options, number, state, reply, error):
-        self.state.key(session, "code", number, state)
-        if self.state.mode == PASTE_REPLY_TIMEOUT and int(number) == 47 and int(state) == 1:
+        self.notify_key(session, "code", number, state, reply)
+
+    @dbus.service.method(
+        REMOTE, in_signature="oa{sv}iu", out_signature="", async_callbacks=("reply", "error"),
+    )
+    def NotifyKeyboardKeysym(self, session, options, number, state, reply, error):
+        self.notify_key(session, "sym", number, state, reply)
+
+    def notify_key(self, session, route, number, state, reply):
+        self.state.key(session, route, number, state)
+        pressed = [route, int(number), int(state)]
+        if self.state.mode == PASTE_REPLY_TIMEOUT and pressed == PASTE_KEYS[1]:
             # The key has already changed the synthetic field. Keep the
             # reply pending while continuing to serve release notifications.
             self.withheld_v_reply = reply
@@ -191,17 +233,12 @@ class Portal(dbus.service.Object):
             return
         if (
             self.state.mode == "cancel-dispatched"
-            and int(number) == 29
-            and int(state) == 1
+            and pressed == PASTE_KEYS[0]
             and self.state.barrier_kind is None
         ):
             self.state.hold_reply("first_ctrl_reply", reply, session=str(session))
             return
         reply()
-
-    @dbus.service.method(REMOTE, in_signature="oa{sv}iu", out_signature="")
-    def NotifyKeyboardKeysym(self, session, options, number, state):
-        self.state.key(session, "sym", number, state)
 
 
 class Klipper(dbus.service.Object):
@@ -215,8 +252,21 @@ class Klipper(dbus.service.Object):
     def getClipboardContents(self, reply, error):
         self.state.record("clipboard_read", value=self.state.clipboard)
         value = self.state.clipboard
+        if self.state.mode == "read-error":
+            error(dbus.exceptions.DBusException(
+                "fixture read failure", name="org.computeruse.Fixture.ReadFailed",
+            ))
+            return
         if self.state.mode == "cancel-read" and self.state.barrier_kind is None:
             self.state.hold_reply("clipboard_read_reply", lambda: reply(value), value=value)
+            return
+        if self.state.mode == SLOW_CLEANUP_READ and value == PREPARED:
+            def slow_read():
+                self.state.record("slow_clipboard_read_reply", value=value)
+                reply(value)
+                return GLib.SOURCE_REMOVE
+
+            GLib.timeout_add(SLOW_READ_MS, slow_read)
             return
         reply(value)
 
@@ -224,11 +274,30 @@ class Klipper(dbus.service.Object):
         CLIPBOARD, in_signature="s", out_signature="", async_callbacks=("reply", "error"),
     )
     def setClipboardContents(self, value, reply, error):
+        if self.state.mode == EMPTY_TEXT and not value:
+            self.state.record("clipboard_write", value="", ignored=True)
+            reply()
+            return
+        if self.state.mode == SLOW_CLEANUP_READ and value == ORIGINAL:
+            def slow_write():
+                self.state.clipboard = str(value)
+                self.state.record("clipboard_write", value=str(value), slow=True)
+                reply()
+                return GLib.SOURCE_REMOVE
+
+            GLib.timeout_add(SLOW_WRITE_MS, slow_write)
+            return
         self.state.clipboard = str(value)
         if self.state.mode == "cancel-prepared" and value == PREPARED:
             self.state.hold_reply("prepared_reply", reply, value=str(value))
             return
         self.state.record("clipboard_write", value=str(value))
+        if self.state.mode in ("write-error", SLOW_CLEANUP_READ) and value == PREPARED:
+            # The write took effect, but its caller observes a failure.
+            error(dbus.exceptions.DBusException(
+                "fixture ambiguous write", name="org.computeruse.Fixture.WriteFailed",
+            ))
+            return
         reply()
 
 
@@ -368,7 +437,7 @@ def cancel_at_barrier(client, control, output, mode):
             before["barrier_kind"] == "first_ctrl_reply"
             and before["clipboard"] == PREPARED
             and before["keys"] == PASTE_KEYS[:1]
-            and before["held"] == [["code", 29]],
+            and before["held"] == [PASTE_KEYS[0][:2]],
             "expected exactly the first Ctrl press at the barrier",
         )
     else:
@@ -406,12 +475,15 @@ def check_paste_effect(events, after_probe):
     writes = [(index, event["value"]) for index, event in enumerate(events)
               if event["event"] == "clipboard_write"]
     require([value for _, value in writes] == [PREPARED, ORIGINAL], "paste write or restore repeated")
-    escape = next(
+    require(writes[-1][0] < escape_index(events), "queued Escape dispatched before clipboard restoration")
+
+
+def escape_index(events):
+    return next(
         index for index, event in enumerate(events)
         if event["event"] == "keyboard" and event["route"] == "code"
         and event["number"] == 1 and event["state"] == 1
     )
-    require(writes[-1][0] < escape, "queued Escape dispatched before clipboard restoration")
 
 
 def fixture_environment(root, output):
@@ -516,17 +588,20 @@ def scenario(binary, output, mode):
                     initialized = client.receive(1, time.monotonic() + 5)
                     require(initialized.get("result", {}).get("protocolVersion"), "initialize failed")
                     client.send(method="notifications/initialized")
-                    client.tool(2, "type_text", text=PREPARED)
+                    client.tool(2, "type_text", text="" if mode == EMPTY_TEXT else PREPARED)
                     if mode in CANCELLATION_CASES:
                         cancel_at_barrier(client, control, output, mode)
                     # A cancelled request may have no response; observe cleanup and
                     # serialization through the fixture and a subsequent request.
                     typing = None if mode in CANCELLATION_CASES else client.receive(2, time.monotonic() + 10)
+                    # A typing response follows its cleanup; cancelled requests have none.
+                    restored = EXTERNAL if mode == CLIPBOARD_CHANGED else ORIGINAL
                     wait_for(
-                        lambda: True if snapshot(output)["clipboard"] == ORIGINAL else None,
-                        5, "clipboard was not restored",
+                        lambda: True if snapshot(output)["clipboard"] == restored else None,
+                        5, "previous clipboard text was not restored",
                     )
                     before_probe = snapshot(output)
+                    before_probe_events = fixture_events(output)
                     require(not before_probe["pending"], "fixture reply still pending")
                     if mode == "cancel-dispatched":
                         # The queued probe may have run by the time we read the typing reply.
@@ -549,14 +624,66 @@ def scenario(binary, output, mode):
         for line in (output / "denied.jsonl").read_text(encoding="utf-8").splitlines()
     ]
     require("systemctl" in denials, "expected environment hydration shim observation")
-    require(not RAW_COMMANDS.intersection(denials), f"raw command attempted: {denials}")
+    raw_attempts = sorted(RAW_COMMANDS.intersection(denials))
+    if mode in REFUSAL_CASES and raw_attempts:
+        print(f"RED: unsupported_literal_fallback_attempted {raw_attempts}", file=sys.stderr)
+        return 1
+    require(not raw_attempts, f"raw command attempted: {denials}")
     if mode == "control":
+        if before_probe["field"] != PASTED_FIELD:
+            print(f"RED: paste_chord_not_layout_independent {before_probe['keys']}", file=sys.stderr)
+            return 1
         require(
-            action_ok(typing)
-            and before_probe["keys"] == PASTE_KEYS
-            and before_probe["field"] == PASTED_FIELD,
+            action_ok(typing) and before_probe["keys"] == PASTE_KEYS,
             "uncancelled route did not dispatch one constructed paste",
         )
+        return 0
+    if mode == CLIPBOARD_CHANGED:
+        events = fixture_events(output)
+        writes = [event["value"] for event in events if event["event"] == "clipboard_write"]
+        require(
+            action_ok(typing) and before_probe["field"] == PASTED_FIELD
+            and before_probe["keys"] == PASTE_KEYS,
+            "changed-clipboard case did not dispatch one constructed paste",
+        )
+        if writes != [PREPARED] or after_probe["clipboard"] != EXTERNAL:
+            print(f"RED: external_clipboard_change_overwritten {writes}", file=sys.stderr)
+            return 1
+        return 0
+    if mode == EMPTY_TEXT:
+        touched = sorted({
+            event["event"] for event in before_probe_events
+            if event["event"] in {"clipboard_read", "clipboard_write", "create_session", "keyboard"}
+        })
+        if touched or before_probe["field"] != INITIAL_FIELD:
+            print(f"RED: empty_text_reached_input_route {touched} {before_probe['field']}", file=sys.stderr)
+            return 1
+        action = action_payload(typing)
+        require(isinstance(action, dict) and action.get("ok") is True, "expected a no-op success")
+        require("No input was sent" in action.get("message", ""), "no-op omitted its outcome")
+        return 0
+    if mode in REFUSAL_CASES:
+        events = fixture_events(output)
+        writes = [event["value"] for event in events if event["event"] == "clipboard_write"]
+        action = action_payload(typing)
+        require(isinstance(action, dict) and action.get("ok") is False, "expected a refusal")
+        require(
+            not before_probe["keys"] and before_probe["field"] == INITIAL_FIELD,
+            "refused request sent keyboard input",
+        )
+        expected_writes = {"read-error": [], "start-denied": [], "write-error": [PREPARED, ORIGINAL],
+                           SLOW_CLEANUP_READ: [PREPARED, ORIGINAL]}
+        require(writes == expected_writes[mode], f"unexpected clipboard writes {writes}")
+        require("No input was sent" in action.get("message", ""), "refusal omitted its outcome")
+        if mode == SLOW_CLEANUP_READ:
+            require(
+                any(event["event"] == "slow_clipboard_read_reply" for event in events),
+                "cleanup did not wait for the slow clipboard read",
+            )
+            require(after_probe["clipboard"] == ORIGINAL, "previous clipboard text was not restored")
+            if "could not be restored" in action.get("message", ""):
+                print("RED: cleanup_restore_write_starved_by_read", file=sys.stderr)
+                return 1
         return 0
     if mode == "cancel-dispatched":
         check_paste_effect(fixture_events(output), after_probe)
@@ -571,7 +698,7 @@ def scenario(binary, output, mode):
         action = action_payload(typing)
         require(isinstance(action, dict) and action.get("ok") is False, "expected a typing error")
         message = action.get("message", "")
-        require("RemoteDesktop NotifyKeyboardKeycode timed out" in message, "missing portal timeout")
+        require("RemoteDesktop NotifyKeyboardKeysym timed out" in message, "missing portal timeout")
         if "Some or all paste input may have landed. Inspect the target before retrying." not in message:
             print("RED: applied_paste_error_omitted_uncertainty", file=sys.stderr)
             return 1
@@ -605,9 +732,12 @@ def main():
         serve(address, Path(output), mode)
         return 0
     _, binary, output, host_mount, host_pid, host_net, *selection = sys.argv
-    require(len(selection) <= 1, "select one cancellation case")
+    require(len(selection) <= 1, "select one paste case")
     mode = selection[0] if selection else "cancel-prepared"
-    require(mode in CANCELLATION_CASES | {PASTE_REPLY_TIMEOUT}, f"unknown paste case {mode}")
+    require(
+        mode in CANCELLATION_CASES | REFUSAL_CASES | {PASTE_REPLY_TIMEOUT, CLIPBOARD_CHANGED, EMPTY_TEXT},
+        f"unknown paste case {mode}",
+    )
     for kind, host in [("mnt", host_mount), ("pid", host_pid), ("net", host_net)]:
         actual = os.readlink(f"/proc/self/ns/{kind}")
         require(actual != host, f"fixture shares host {kind} namespace")
@@ -615,7 +745,9 @@ def main():
     require(not list(Path("/run").iterdir()), "fixture /run is not empty")
     for endpoint in ("/dev/input", "/dev/uinput", "/tmp/.X11-unix", "/var/run"):
         require(not Path(endpoint).exists(), f"unexpected endpoint {endpoint}")
-    scenario(binary, Path(output) / "control", "control")
+    control = scenario(binary, Path(output) / "control", "control")
+    if control:
+        return control
     return scenario(binary, Path(output) / mode, mode)
 
 
