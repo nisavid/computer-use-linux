@@ -2127,24 +2127,33 @@ class RuntimeProbeTest(unittest.TestCase):
                 self.assertIn("not a JSON-RPC 2.0 result for initialize (ID 1)",
                               self.probe(command).get("refusal", ""))
 
-    def test_contained_starts_count_only_results_to_requests_already_sent(self):
+    def test_contained_starts_count_one_result_for_each_request_already_sent(self):
         env = {"PATH": "/usr/bin:/bin"}
         tools = '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
-        responses, _ = mcp_session(self.server(
-            f"read -r request\nprintf '%s\\n' '{ANSWER}'\nread -r initialized\nread -r request\n"
-            f"printf '%s\\n' '{tools}'\ncat >/dev/null\n"), env, timeout=10)
+        failed = ANSWER[:-1] + ',"error":{"code":-32603,"message":"x"}}'
+
+        def session(first, then):
+            # The stand-in server writes `first` once it reads initialize, and `then` once it reads
+            # notifications/initialized and tools/list.
+            body = "read -r request\nprintf '%s\\n' " + " ".join(f"'{line}'" for line in first) + "\n"
+            if then:
+                body += "read -r initialized\nread -r request\nprintf '%s\\n' "
+                body += " ".join(f"'{line}'" for line in then) + "\n"
+            return mcp_session(self.server(body + "cat >/dev/null\n"), env, timeout=10)
+
+        responses, _ = session([ANSWER], [tools])
         self.assertEqual(sorted(responses), [1, 2])
         cases = {
             # The tools/list reply comes first, so it arrives before tools/list is sent.
-            "a tools/list reply before the request": ([tools, ANSWER], "answered no request it was sent"),
-            "a boolean ID": ([ANSWER.replace('"id":1', '"id":true')], "answered no request it was sent"),
-            "a result and an error": ([ANSWER[:-1] + ',"error":{"code":-32603,"message":"x"}}'], "request 1 failed"),
+            "a tools/list reply before the request": ([tools, ANSWER], [], "answered no request it was sent"),
+            "a boolean ID": ([ANSWER.replace('"id":1', '"id":true')], [], "answered no request it was sent"),
+            "a result and an error": ([failed], [], "request 1 failed"),
+            # A failed second reply to initialize, sent after tools/list, then a good tools/list reply.
+            "a second reply to initialize": ([ANSWER], [failed, tools], "answered request 1 twice"),
         }
-        for name, (lines, pattern) in cases.items():
+        for name, (first, then, pattern) in cases.items():
             with self.subTest(case=name), self.assertRaisesRegex(AssertionError, pattern):
-                replies = " ".join(f"'{line}'" for line in lines)
-                mcp_session(self.server(f"read -r request\nprintf '%s\\n' {replies}\ncat >/dev/null\n"),
-                            env, timeout=10)
+                session(first, then)
 
 
 # --------------------------------------------------------------------------
@@ -2331,8 +2340,10 @@ def mcp_session(command, env, timeout=60):
     """Initialize an MCP stdio server, then list its tools; return (responses, stderr).
 
     It follows the MCP lifecycle: `initialize`, then, only after a JSON-RPC result answers it,
-    `notifications/initialized` and `tools/list`. A message with an ID must answer a request already
-    sent, and a reply counts only as a result with no error, as the builder's version probe requires.
+    `notifications/initialized` and `tools/list`. A message with an ID must answer, when it is read, a
+    request already sent and not yet answered, and a reply counts only as a result with no error, as
+    the builder's version probe requires. The request IDs are fixed, so a reply the server writes
+    before it reads the request still counts if it is read after the request is sent.
     """
     initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                   "params": {"protocolVersion": "2024-11-05", "capabilities": {},
@@ -2374,6 +2385,9 @@ def mcp_session(command, env, timeout=60):
                         # Python takes True for 1 as a key, so check the type as well as the value.
                         if type(response["id"]) is not int or response["id"] not in sent:
                             raise AssertionError(f"MCP server answered no request it was sent: {response!r:.200}")
+                        if response["id"] in responses:
+                            raise AssertionError(
+                                f"MCP server answered request {response['id']} twice: {response!r:.200}")
                         responses[response["id"]] = response
             response = responses[request_id]
             if (response.get("jsonrpc") != "2.0" or not isinstance(response.get("result"), dict)
