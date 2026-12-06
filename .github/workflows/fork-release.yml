@@ -1,0 +1,25 @@
+name: fork release
+
+# Fork-local. Runs the release-unit builder and launcher regressions described
+# in docs/agents/release-unit.md (Builder). It builds a stub runtime only and
+# allocates, tags, uploads, and publishes nothing.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  builder:
+    name: fork release builder
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: python3 scripts/fork_release_test.py

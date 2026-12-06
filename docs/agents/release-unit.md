@@ -111,3 +111,210 @@ release unit and relevant dependencies. A changed source, asset, input, or
 procedure invalidates affected evidence. A constructed service, local copied
 client state, authenticated draft download, and anonymous remote install each
 establish their observed scope; none substitutes for another.
+
+## Builder
+
+`.agents/fork-release/build.py` constructs and validates release units for this
+profile. `inputs.json` pins the Rust toolchain, target, and profile claims;
+`launcher.sh` is the package launcher template. It needs Python 3.11 or newer,
+Git, rustup with the pinned toolchain, a C toolchain, and `readelf`.
+
+```sh
+python3 .agents/fork-release/build.py construct --candidate <commit> \
+  --full-version <full-version> --baseline <incorporated-baseline.json> \
+  --synthetic --output <empty-directory>
+python3 .agents/fork-release/build.py validate <directory>/release-manifest.json \
+  --outputs <directory>
+```
+
+A real construction passes `--allocation-receipt <receipt.json>` instead of
+`--synthetic`; `--latest-observation <record.json>` adds the comparison-only
+digest. `construct` builds from the committed builder only. It refuses with exit
+status 2 before writing a manifest when the builder files differ from its
+revision, `Cargo.toml`, `Cargo.lock`, or `package.json` disagrees with the full
+version, the candidate's plugin source, `LICENSE`, or marketplace is not a
+regular file or breaks the package-content policy below, the baseline binds
+another candidate, divergence digest, or version line, a real allocation
+receipt does not match the construction, or the runtime's MCP `initialize`
+reports another version. Every refusal in that list except the last comes
+before the build. It validates the manifest and every output, then writes
+`release-manifest.json` and its `.sha256` file.
+
+`construct` (on the candidate, before it builds, and on its outputs) and
+`validate --outputs` enforce one closed package-content policy, so a package can
+start nothing but its bundled launcher. Paths are relative to the plugin root:
+the account ZIP's root and the catalog's `plugins/computer-use-linux/`.
+
+- **Files.** Only `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`,
+  `codex-mcp.json`, `bin/computer-use-linux`, `release-sha256.txt`, `LICENSE`,
+  `skills/computer-use-linux/SKILL.md`, and
+  `skills/computer-use-linux/references/<name>.md`, where `<name>` starts with
+  a letter or digit and holds only letters, digits, `.`, `_`, and `-`.
+  Directories appear only as parents of these files. Besides its plugin root,
+  the catalog holds only `.claude-plugin/marketplace.json`. Any other path is
+  refused, among them `.mcp.json`, `.lsp.json`, `hooks/`, `commands/`,
+  `agents/`, `monitors/`, `output-styles/`, another `bin/` file, and any
+  non-Markdown file under `skills/`. The builder renders the launcher and pin
+  and adds `LICENSE`, so the candidate's plugin source must hold the first two
+  and must not hold `LICENSE`.
+- **Plugin manifests.** Both name `computer-use-linux` at the full version.
+  `.claude-plugin/plugin.json` has no keys besides `author`, `description`,
+  `homepage`, `keywords`, `license`, `mcpServers`, `name`, `repository`, and
+  `version`, and its `mcpServers` starts only the bundled launcher.
+  `.codex-plugin/plugin.json` may add only `interface` and `skills`; `skills`
+  is `./skills/`, `mcpServers` is `./codex-mcp.json`, and `interface` has no
+  keys besides `capabilities`, `category`, `defaultPrompt`, `developerName`,
+  `displayName`, `longDescription`, `shortDescription`, and `websiteURL`.
+  `codex-mcp.json` has only `mcpServers`, one server that runs
+  `./bin/computer-use-linux mcp` from `.` and names host variables to pass
+  through, with no fixed values.
+- **Marketplace.** No top-level keys besides `metadata` (holding only
+  `description`), `name` (`computer-use-linux`), `owner`, and `plugins`.
+  `plugins` is one entry with exactly `category`, `description`, `name`
+  (`computer-use-linux`), `source` (`./plugins/computer-use-linux`), and
+  `version` (the full version).
+- **Skills.** Every file under `skills/` holds only printable ASCII (bytes
+  0x20 to 0x7E) and newlines (0x0A), and no `!` anywhere. That refuses carriage
+  returns, tabs, other control characters, and all non-ASCII text, including
+  U+FEFF and the Unicode line separators, so no line break or whitespace reads
+  differently to a host. With no `!`, no shell-command directive can appear:
+  not `` !`cmd` `` and not ```` ```! ````. Skill files also hold no host
+  substitution site: no `$ARGUMENTS`, no `$` before a digit (even in prose,
+  such as `$5`), and no `${`. Named placeholders need an `arguments` front
+  matter key, which the allowlist excludes. So no invocation input and no host
+  value is spliced inside package text; the `${CLAUDE_*}` values include the
+  skill directory, whose path contains the marketplace name. Claude Code
+  appends invocation input after all skill text as an `ARGUMENTS:` line, and a
+  directive in that line is host input outside the policy. These rules follow
+  the host's documented substitutions (Claude Code skills documentation,
+  "Available string substitutions", code.claude.com/docs/en/skills), with the
+  substitution and directive syntax observed in Claude Code 2.1.336. The
+  guarantee is relative to that syntax; a new host transform is outside what
+  the builder can check. A skill file that opens with a `---` front matter
+  block has no front matter keys besides `name`, `description`, `author`,
+  `license`, `platforms`, and `compatibility`. The block is read without YAML:
+  top-level keys are unindented `key:` lines up to the closing `---`, indented
+  lines continue the key above, and a block that cannot be read that way is
+  refused.
+
+A new component location or manifest key is refused until the builder's
+allowlists add it. Skill directives and placeholders are excluded by the skill
+character and placeholder rules.
+
+`validate` exits 2 on any refusal, unreadable or malformed input included; an
+unexpected error is reported as a refusal that names its exception. With
+`--outputs` it checks each output against the manifest: asset digests,
+canonical archives with no encrypted entries, the pin, the package-content
+policy for each package, and the launcher. With its one `version=` line and
+one `runtime_url=` line restored to their placeholders, the launcher must hash
+to `build.locked_inputs.launcher_template_sha256`. `validate` proves only that
+the manifest is internally consistent and that the outputs agree with the
+manifest it is given. Before relying on its verdict, a consumer must compare
+the printed `manifest_sha256` with a digest held apart from the directory being
+validated: a copy of the digest retained from construction, kept outside that
+directory, or the digest recorded in review. The `release-manifest.json.sha256`
+file inside the directory under validation is not an independent anchor:
+whoever could change the manifest there could change it too.
+
+The builder encodes choices this interface leaves open:
+
+- **Identities.** A synthetic full version carries a `-synthetic.<label>`
+  prerelease ahead of any `+from.` suffix, and only `--synthetic` accepts one.
+  A synthetic manifest also has a null `inventory_sha256`; both route results
+  are `synthetic-unallocated`. A real construction consumes a passing
+  `allocation` receipt with a null `manifest_sha256`. Its `identities` must
+  bind `candidate_commit`, `incorporated_baseline_sha256`, `numeric_version`,
+  `full_version`, `inventory_sha256`, and `routes` for exactly `account_zip`
+  and `catalog`. Each route is an object with exactly `rule`, `identity`, and
+  `result`, all non-empty strings; `identity` is
+  `computer-use-linux@<full-version>`, and `result` is not
+  `synthetic-unallocated`. `construct` checks the routes before it builds and
+  copies them into the manifest unchanged. A `+from.` suffix requires a numeric
+  version above the suffix version, synthetic versions included.
+- **Bindings.** `divergence_record_sha256` digests `docs/agents/fork-stewardship.md`
+  at the candidate. `procedure_revision` and `build.builder_revision` both name
+  the builder's commit.
+- **Assets.** The runtime keeps upstream's name,
+  `computer-use-linux-x86_64-unknown-linux-gnu`; tag `v<full-version>`
+  distinguishes it, with `+` percent-encoded in the download URL. The packages
+  are `computer-use-linux-<full-version>-account.zip` and
+  `computer-use-linux-<full-version>-catalog.zip`.
+- **Archives.** Entries are stored uncompressed in bytewise path order, with
+  explicit directory entries, 1980-01-01 timestamps, and Unix modes: 0755 for
+  directories and the launcher, 0644 otherwise. Links are rejected. The account
+  ZIP's root is the plugin root. The catalog ZIP's root holds
+  `.claude-plugin/marketplace.json` and `plugins/computer-use-linux/`. Both
+  packages add the repository `LICENSE`.
+- **Package sources.** Every packaged file except the rendered launcher and pin
+  comes from the candidate's raw Git blobs: the files under
+  `plugins/computer-use-linux/`, `LICENSE`, and
+  `.claude-plugin/marketplace.json`. Each must be a regular file in the
+  candidate tree (mode 100644 or 100755); a link or any other entry type is
+  refused before the build. `construct` packages exactly the bytes the
+  package-content policy checked before the build, and never reads them from
+  the tree the build used.
+- **Catalog commit.** The catalog tree is committed without a parent, by a fixed
+  builder identity at the candidate's commit time. Its message names the
+  candidate and runtime digest. `computer-use-linux-<full-version>-catalog.bundle`
+  carries that commit as `refs/heads/catalog` for a later publication step; it
+  is a construction output, not a release asset.
+- **Reproduction.** Each build writes the candidate tree from raw Git blobs, so
+  no attributes, filters, or line-ending settings apply. It uses a fresh Cargo
+  home, `cargo fetch --locked`, then `cargo build --frozen --release`, with
+  remapped source and Cargo paths and `SOURCE_DATE_EPOCH` set to the
+  candidate's commit time. Equal outputs require the same candidate, builder
+  revision, toolchain, and host `cc` and `ld`, whose digests the manifest
+  records.
+
+To show that a unit's frozen inputs reproduce it, construct it twice on one
+host with the same arguments, each time into its own new empty directory, then
+compare the two directories and validate each:
+
+```sh
+python3 .agents/fork-release/build.py construct <arguments> --output <first>
+python3 .agents/fork-release/build.py construct <arguments> --output <second>
+diff -r <first> <second>
+python3 .agents/fork-release/build.py validate <first>/release-manifest.json \
+  --outputs <first>
+python3 .agents/fork-release/build.py validate <second>/release-manifest.json \
+  --outputs <second>
+```
+
+`<arguments>` are the candidate, full version, baseline, and either
+`--synthetic` or the same allocation receipt, plus the same
+`--latest-observation` if one is used. `diff -r` compares the runtime, both
+ZIPs, the manifest and its `.sha256` file, and the catalog bundle byte for byte,
+and reports any file present in only one directory; reproduction holds only
+when it prints nothing and exits 0.
+
+Contained starts are maintained only by the real-build test below, which builds
+and starts its own synthetic fixture. Contained starts of a supplied unit, real
+or synthetic, are not yet a maintained command.
+
+The packaged launcher accepts one pin record,
+`<full-version> <sha256> computer-use-linux-x86_64-unknown-linux-gnu`, and
+checks it before a download, on cache reuse, and before every execution. It
+downloads over HTTPS only, including redirects, and requires curl. Its cache is
+`${XDG_CACHE_HOME:-$HOME/.cache}/computer-use-linux/plugin/sha256-<digest>/`;
+pruning removes only digests unused for 30 days and abandoned staging
+directories. Two overrides change what a run proves:
+
+- `COMPUTER_USE_LINUX_DOWNLOAD_BASE` replaces the download base URL, as
+  `<base>/<asset>`; the bundled pin still decides. Use it for draft
+  qualification and record it, because it proves nothing about public download.
+  Draft assets cannot be fetched anonymously at `<base>/<asset>`, so draft
+  qualification serves the retrieved draft bytes from a re-serving HTTPS mirror
+  whose identity and CA are recorded.
+- `COMPUTER_USE_LINUX_BIN` executes a local build and skips the pin, download,
+  and cache. Evidence observed through it qualifies neither the launcher nor
+  the released runtime.
+
+`python3 scripts/fork_release_test.py` is the builder's regression test, not a
+procedure for a supplied unit. It makes its own fixture repository and
+synthetic candidates, and runs the builder, manifest, output, and launcher
+tests with a stub runtime and a private HTTPS mirror. With
+`FORK_RELEASE_REAL_BUILD=1` it also builds the real runtime twice from its own
+synthetic candidate, compares every output byte for byte, validates both
+constructions, and starts both packages in a contained environment;
+`FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps those outputs and
+`evidence.json`.

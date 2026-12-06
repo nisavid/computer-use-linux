@@ -131,6 +131,41 @@ portability_hint = "fork-specific"
 notes = "Incorporated-baseline, release-manifest, and receipt interfaces consumed by the release procedure, builder, publisher, and qualification routes."
 
 [[local_surfaces]]
+kind = "script"
+path = ".agents/fork-release/build.py"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Constructs and validates the KDE Wayland x86_64 release unit: runtime, account ZIP, catalog package and commit, and release manifest. It allocates, tags, uploads, and publishes nothing."
+
+[[local_surfaces]]
+kind = "config"
+path = ".agents/fork-release/inputs.json"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Pinned Rust toolchain, target, and profile claims and limits for the release builder."
+
+[[local_surfaces]]
+kind = "script"
+path = ".agents/fork-release/launcher.sh"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Launcher template for the constructed packages. It replaces upstream's plugin launcher inside the packages only and verifies one fixed fork runtime pin before download, cache reuse, and execution."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/fork_release_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Builder, manifest, output, and launcher regressions; FORK_RELEASE_REAL_BUILD=1 adds real reproducible constructions and contained starts."
+
+[[local_surfaces]]
+kind = "other"
+path = ".github/workflows/fork-release.yml"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Runs scripts/fork_release_test.py on pull requests and pushes to main."
+
+[[local_surfaces]]
 kind = "doc"
 path = "docs/agents/issue-tracker.md"
 domain = "issue-routing"
