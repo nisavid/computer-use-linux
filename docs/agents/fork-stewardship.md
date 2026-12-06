@@ -107,6 +107,7 @@ The fork carries these runtime behavior changes:
   - Ids are assigned only by an accepted commit; a `get_app_state` refused as superseded (fork #73 behavior, absent upstream) stores no snapshot and returns no id.
   - Field and tool descriptions name `get_app_state` where upstream names `get_app_state or include_tree`, and the `scroll` field names only `element_index`.
   - The MCP `instructions` sentence names the four tools and refuses "a call whose snapshot_id does not name the cached snapshot" where upstream says "a call naming a replaced snapshot", and the fork adds sentences on calls without `snapshot_id` and on `element_identifier`.
+  - `SKILL.md` step 7 names the four tools and refuses a call that passes a replaced snapshot's `snapshot_id` with an index (or, on `click`, `perform_action` and `set_value`, a selector), where upstream says "a call that names a replaced snapshot", and adds a sentence on `element_identifier`.
   - The README paragraph sits under the input notes and, like `SKILL.md` step 7, omits `get_tree_page` and `include_tree`; the npm README, which has no input contracts section here, and `CHANGELOG.md` are not changed.
   - Unit tests drive the tool handlers against an unresolved cached scope, which refuses before any bus lookup, in place of upstream's `PointerChildHarness` and `perform_element_action_with`, which this fork lacks.
 - A successful `type_text` result reports dispatch, not insertion. The KDE
