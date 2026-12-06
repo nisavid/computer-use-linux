@@ -138,8 +138,10 @@ class Service:
                 return
             result = GLib.Variant('((so))', (children[args[0]],))
             if self.label is None and path == ROOT and self.delay_next_registry_child:
-                # Hold one registry read past the server's 2-second discovery
-                # bound; later reads, such as the snapshot's, answer at once.
+                # Delay one registry read past the AT-SPI connection's
+                # 500-millisecond per-call timeout, so the read fails, its
+                # child is dropped and discovery misses the pid's root; later
+                # reads, such as the snapshot's, answer at once.
                 self.delay_next_registry_child = False
                 self.delayed_registry_children += 1
                 GLib.timeout_add(2500, lambda: invocation.return_value(result) and False)

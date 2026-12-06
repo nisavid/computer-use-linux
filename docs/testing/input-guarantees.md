@@ -76,6 +76,7 @@ case in a private PID, network, and IPC namespace; `--case all` stops at the
 first failure. The cases cover unresolved window and pid scopes, a window
 without a pid, scoped and failed-scope caches, stale and unverifiable owners,
 the owner lookup deadline, partial-coordinate scrolls, snapshot serialization,
-and refusing to capture for an unresolved target. The fork's AT-SPI bus
+refusing to capture for an unresolved target, and a window scope whose
+application discovery misses, which must still return the pid's own tree. The fork's AT-SPI bus
 connection can time out before the owner lookup's own deadline, so
 `owner-timeout` accepts either bound as long as the action refuses.

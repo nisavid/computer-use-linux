@@ -65,7 +65,7 @@ The fork carries these runtime behavior changes:
   contain the element, and require a verified current AT-SPI owner, with a
   2-second lookup bound. Application discovery for a window or pid scope is
   bounded at 2 seconds; when it misses, a scope with no explicit application
-  name selects the pid's own roots instead of filtering by the window title.
+  name selects the pid's own roots.
   A window target with no known process id gets an
   accessibility error instead of a tree from `get_app_state`, and element
   clicks and scrolls on it (an element index, or a click selector, without
