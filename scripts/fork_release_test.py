@@ -57,8 +57,8 @@ def load_builder(directory):
     return module
 
 
-def sh(*command, cwd=None, env=None, check=True):
-    result = subprocess.run(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def sh(*command, cwd=None, env=None, check=True, input=None):
+    result = subprocess.run(command, cwd=cwd, env=env, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if check and result.returncode:
         raise AssertionError(f"{command} failed: {result.stderr.decode()}")
     return result
@@ -215,25 +215,24 @@ def run_cli(module, *args):
 
 
 def derive_candidate(repo, base, changes):
-    """Commit `changes` on top of `base` without touching the checkout or HEAD.
+    """Commit `changes` on top of `base` (or as a root commit when it is None) without touching the checkout or HEAD.
 
     `changes` maps paths, new ones included, to bytes for a regular file, to (mode, bytes),
     such as ("120000", target) for a link, or to None to remove the path.
     """
     with tempfile.TemporaryDirectory(prefix="cul-fork-derive-") as scratch:
         env = {**git_env(), "GIT_INDEX_FILE": str(Path(scratch) / "index")}
-        sh("git", "-C", repo, "read-tree", base, env=env)
+        sh("git", "-C", repo, "read-tree", *([base] if base else ["--empty"]), env=env)
         for path, change in changes.items():
             if change is None:
                 sh("git", "-C", repo, "update-index", "--force-remove", "--", path, env=env)
                 continue
             mode, data = change if isinstance(change, tuple) else ("100644", change)
-            blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data, env=env,
-                                  stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+            blob = sh("git", "-C", repo, "hash-object", "-w", "--stdin", env=env, input=data).stdout.decode().strip()
             sh("git", "-C", repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", env=env)
         tree = sh("git", "-C", repo, "write-tree", env=env).stdout.decode().strip()
-        return subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", base], input=b"fixture: derived\n",
-                              env=env, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+        return sh("git", "-C", repo, "commit-tree", tree, *(["-p", base] if base else []), env=env,
+                  input=b"fixture: derived\n").stdout.decode().strip()
 
 
 def replace_once(data, old, new):
@@ -804,6 +803,13 @@ class BuilderTest(unittest.TestCase):
         with self.assertRaisesRegex(self.module.Refusal, "0x1F"):
             self.module.build_environment(Path("/scratch\x1fsource"), cargo_home, source / "target", "1.100.1", 0)
 
+    def test_a_python_without_allow_missing_refuses_to_run(self):
+        # Distributions backport os.path.ALLOW_MISSING, so the builder tests for it rather than for a version.
+        hide = "import os, runpy, sys; del os.path.ALLOW_MISSING; runpy.run_path(sys.argv[1], run_name='__main__')"
+        run = sh(sys.executable, "-I", "-c", hide, BUILDER / "build.py", "--help", check=False)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn(b"fork-release: Python 3.11 or newer with os.path.ALLOW_MISSING is required", run.stderr)
+
     def test_from_suffix_requires_a_newer_numeric_version(self):
         receipt = self.tmp / "receipt.json"
         receipt.write_text("{}")
@@ -881,14 +887,20 @@ class BuilderTest(unittest.TestCase):
         with self.assertRaisesRegex(self.module.Refusal, "submodule"):
             self.module.export_candidate(repo, commit, self.tmp / "exported", self.tmp / "scratch")
 
-    def test_candidate_links_that_resolve_outside_the_export_refuse_before_building(self):
+    def test_candidate_links_that_escape_or_cannot_be_resolved_refuse_before_building(self):
         base = self.unit.candidates[SYNTHETIC]
         # A host file the build could read through a link, for example with include_bytes!.
         secret = self.tmp / "host-secret.txt"
         secret.write_bytes(b"HOST-SECRET-token=FAKE_FOR_TEST\n")
         hop = {"fixture-links/hop": ("120000", b"..")}  # resolves to the export's root: inside
         outside, unusable = "resolves outside the exported tree", "has an empty or NUL-bearing target"
+        unresolved = "cannot be resolved"
         cases = {
+            # Neither leads anywhere the check can name, so neither may pass as a link that stays inside.
+            "loop": ({"fixture-links/self": ("120000", b"self")},
+                     f"candidate link fixture-links/self {unresolved}: Too many levels of symbolic links"),
+            "through a regular file": ({"fixture-links/through-file": ("120000", b"../LICENSE/x")},
+                                       f"candidate link fixture-links/through-file {unresolved}: Not a directory"),
             "absolute host path": ({"fixture-links/host.rs": ("120000", str(secret).encode())},
                                    f"candidate link fixture-links/host.rs {outside}"),
             "relative escape": ({"fixture-links/up": ("120000", b"../../host-secret.txt")},
@@ -911,12 +923,13 @@ class BuilderTest(unittest.TestCase):
                 out = self.tmp / f"out-{index}"
                 self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic", pattern=rf"refused: {re.escape(message)}")
                 self.assertFalse(out.exists() and any(out.iterdir()), "construct wrote outputs")
-        self.assertEqual(self.built, [], "the runtime was built from a tree with an escaping link")
+        self.assertEqual(self.built, [], "the runtime was built from a tree with an escaping or unresolvable link")
 
     def test_candidate_links_inside_the_export_still_export(self):
         candidate = derive_candidate(self.unit.repo, self.unit.candidates[SYNTHETIC], {
             "fixture-links/hop": ("120000", b".."),
             "fixture-links/license": ("120000", b"hop/LICENSE"),
+            "fixture-links/dangling": ("120000", b"missing/file"),  # leads nowhere, so the build cannot read through it
         })
         exported = self.tmp / "exported"
         (self.tmp / "scratch").mkdir()
@@ -926,10 +939,34 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(skills.resolve(), (exported / "skills/computer-use-linux").resolve())
         self.assertEqual((exported / "fixture-links/hop").resolve(), exported.resolve())
         self.assertEqual((exported / "fixture-links/license").read_bytes(), (exported / "LICENSE").read_bytes())
+        self.assertTrue((exported / "fixture-links/dangling").is_symlink())
+        self.assertFalse((exported / "fixture-links/dangling").exists())
+
+    def test_a_chain_of_links_this_python_cannot_resolve_refuses_instead_of_crashing(self):
+        # Before 3.13, realpath follows a chain of links recursively, so a long one exceeds the recursion limit.
+        # Later versions resolve it, and it stays inside (the kernel would stop following it after 40 links).
+        entries = [("120000", f"oid-{index}", f"chain/l{index}") for index in range(1100)]
+        bodies = {f"oid-{index}": f"l{index - 1}".encode() for index in range(1, 1100)}
+        bodies["oid-0"] = b"../LICENSE"
+        entries.append(("100644", "oid-license", "LICENSE"))
+        bodies["oid-license"] = b"license\n"
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        module.tree_listing = lambda *args: entries
+        module.read_blobs = lambda *args: bodies
+        (self.tmp / "scratch").mkdir()
+        exported = self.tmp / "exported"
+        if sys.version_info < (3, 13):
+            unresolvable = r"candidate link chain/l\d+ cannot be resolved: RecursionError"
+            with self.assertRaisesRegex(module.Refusal, unresolvable):
+                module.export_candidate(self.unit.repo, "unused", exported, self.tmp / "scratch")
+        else:
+            module.export_candidate(self.unit.repo, "unused", exported, self.tmp / "scratch")
+            self.assertEqual((exported / "chain/l1099").resolve(), (exported / "LICENSE").resolve())
 
     def test_hand_built_trees_that_repeat_or_nest_a_path_refuse_before_writing(self):
         # Git writes no such tree, but `hash-object --literally` stores one and `ls-tree` lists both entries.
-        # Exported in order, the second entry would be written through a link the first created.
+        # The builder's readers would take the last entry while the export creates the first and refuses the
+        # second, so the listing refuses the tree early, with one message.
         base = self.unit.candidates[SYNTHETIC]
         repo = self.unit.repo
         victim = self.tmp / "host-victim.txt"
@@ -939,8 +976,7 @@ class BuilderTest(unittest.TestCase):
         victim_dir.mkdir()
 
         def git_stdin(data, *args):
-            return subprocess.run(["git", "-C", str(repo), *args], input=data, env=git_env(), stdout=subprocess.PIPE,
-                                  check=True).stdout.decode().strip()
+            return sh("git", "-C", repo, *args, env=git_env(), input=data).stdout.decode().strip()
 
         def tree_entry(mode, name, data):
             kind = "tree" if mode == "40000" else "blob"
@@ -991,8 +1027,8 @@ class BuilderTest(unittest.TestCase):
         victim.chmod(0o600)
 
         def blob(data):
-            return subprocess.run(["git", "-C", str(self.unit.repo), "hash-object", "-w", "--stdin"], input=data,
-                                  env=git_env(), stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+            return sh("git", "-C", self.unit.repo, "hash-object", "-w", "--stdin", env=git_env(),
+                      input=data).stdout.decode().strip()
 
         entries = [("120000", blob(str(victim).encode()), "zz-dup"), ("100755", blob(b"WRITTEN\n"), "zz-dup")]
         module = load_builder(self.unit.repo / ".agents/fork-release")
@@ -1003,10 +1039,11 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(victim.read_bytes(), b"HOST FILE\n")
         self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
 
-    def test_entries_beneath_a_link_refuse_before_writing_on_a_case_folding_filesystem(self):
+    def test_equivalent_names_on_a_case_folding_filesystem_cannot_redirect_the_export(self):
         # Where the scratch filesystem folds case, `A` and `a` name one entry, so an ordinary tree (one that
         # `git fsck --strict` accepts) can place an entry beneath a link to a host directory, or a file over a link
-        # to a host file. The export must refuse before it writes anything through the link.
+        # to a host file. The export must refuse before it writes anything through the link. A link must also not
+        # pass the link check by spelling its way past what realpath can examine.
         unshare = shutil.which("unshare")
         if unshare is None:
             self.skipTest("needs unshare to mount a case-folding tmpfs in a user namespace")
@@ -1024,63 +1061,101 @@ class BuilderTest(unittest.TestCase):
         victim_file.write_bytes(b"HOST FILE\n")
         victim_file.chmod(0o600)
 
-        def ordinary_commit(name, entries):
-            env = {**git_env(), "GIT_INDEX_FILE": str(self.tmp / f"index-{name}")}
-            for mode, data, path in entries:
-                blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data, env=env,
-                                      stdout=subprocess.PIPE, check=True).stdout.decode().strip()
-                sh("git", "-C", repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", env=env)
-            tree = sh("git", "-C", repo, "write-tree", env=env).stdout.decode().strip()
-            return subprocess.run(["git", "-C", str(repo), "commit-tree", tree], input=b"fixture: case folding\n",
-                                  env=env, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
-
+        # Each case: (commit, the refusal it expects, and the link to test against the canary, if any).
         victims, cases = {}, {}
-        for name, entries, message in [
-                ("link-then-file", [("100755", b"PLANTED\n", "a/planted")],
+        for name, changes, message in [
+                ("link-then-file", {"a/planted": ("100755", b"PLANTED\n")},
                  "candidate tree entry a/planted lies beneath a link"),
-                ("link-then-deeper-file", [("100755", b"PLANTED\n", "a/b/planted")],
+                ("link-then-deeper-file", {"a/b/planted": ("100755", b"PLANTED\n")},
                  "candidate tree entry a/b/planted lies beneath a link"),
-                ("link-then-link", [("120000", b"/etc/hostname", "a/L")],
+                ("link-then-link", {"a/L": ("120000", b"/etc/hostname")},
                  "candidate tree entry a/L lies beneath a link")]:
             victims[name] = self.tmp / f"host-victim-dir-{name}"
             victims[name].mkdir()
             # Git sorts `A` before `a`, so the link is exported first.
-            cases[name] = (ordinary_commit(name, [("120000", str(victims[name]).encode(), "A"), *entries]), message)
+            cases[name] = (derive_candidate(repo, None, {"A": ("120000", str(victims[name]).encode()), **changes}),
+                           message, None)
         cases["link-then-file-over-a-host-file"] = (
-            ordinary_commit("over", [("120000", str(victim_file).encode(), "B"), ("100755", b"WRITTEN\n", "b")]),
-            "cannot write candidate entry b: File exists")
-        for name, (commit, _) in cases.items():
+            derive_candidate(repo, None, {"B": ("120000", str(victim_file).encode()), "b": ("100755", b"WRITTEN\n")}),
+            "cannot write candidate entry b: File exists", None)
+        # `through` names 15 in-tree directories, each `k` * 85, by an equivalent spelling three times as long
+        # (KELVIN SIGN for `k`), then the in-tree link `up`, then climbs to a canary three levels above the export
+        # root. The kernel follows it one component at a time; realpath, joining the spelled names, passes the
+        # path limit before it reaches `up`, so a check that takes an unexaminable component for no link at all
+        # would find it inside.
+        tall, depth = "q" * 255, 15
+        deep = "/".join([tall] + ["k" * 85] * depth)
+        spelled = "/".join(["\u212a" * 85] * depth + ["up"] + [".."] * (depth + 1) + ["canary"])
+        cases["longer-equivalent-spelling"] = (
+            derive_candidate(repo, None, {f"{deep}/up": ("120000", b"../../.."),
+                                         f"{tall}/through": ("120000", spelled.encode())}),
+            f"candidate link {tall}/through cannot be resolved: File name too long", f"{tall}/through")
+        for commit, _, _ in cases.values():
             sh("git", "-C", repo, "fsck", "--strict", "--no-dangling", commit, env=git_env())
 
+        exporter = (
+            "import importlib.util, json, os, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('builder', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "mount = Path(sys.argv[2])\n"
+            "(mount / 'canary').write_bytes(b'CANARY\\n')\n"
+            "results = {}\n"
+            "for name, (commit, link) in json.loads(sys.argv[3]).items():\n"
+            "    scratch = mount / 'fold' / name\n"
+            "    scratch.mkdir()\n"
+            "    try:\n"
+            "        module.export_candidate(Path(sys.argv[4]), commit, scratch / 'source', scratch)\n"
+            "        result = 'exported'\n"
+            "    except module.Refusal as error:\n"
+            "        result = str(error)\n"
+            "    # Whether the kernel, following the exported link, reaches the canary outside the export root.\n"
+            "    escapes = link is not None and os.path.samefile(scratch / 'source' / link, mount / 'canary')\n"
+            "    results[name] = [result, escapes]\n"
+            "print(json.dumps(results))\n")
+        mount = self.tmp / "casefold"
+        mount.mkdir()
+        run = sh(unshare, "-Urm", "sh", "-c", mount_and_fold + ' && exec "$2" -I -c "$3" "$4" "$1" "$5" "$6"', "sh",
+                 mount, sys.executable, exporter, self.unit.repo / ".agents/fork-release/build.py",
+                 json.dumps({name: [commit, link] for name, (commit, _, link) in cases.items()}), repo)
+        results = json.loads(run.stdout)
+        for name, (_, message, link) in cases.items():
+            with self.subTest(case=name):
+                result, escapes = results[name]
+                self.assertTrue(result.startswith(message), result)
+                # The fixture is a real escape on this filesystem, so the refusal is what keeps the build out.
+                self.assertEqual(escapes, link is not None)
+                if name in victims:
+                    self.assertEqual(list(victims[name].iterdir()), [])
+        self.assertEqual(victim_file.read_bytes(), b"HOST FILE\n")
+        self.assertEqual(victim_file.stat().st_mode & 0o777, 0o600)
+
+    def test_a_name_this_host_cannot_encode_refuses_instead_of_crashing(self):
+        repo = self.tmp / "repo"
+        sh("git", "init", "--quiet", repo, env=git_env())
+        commit = derive_candidate(repo, None, {"café.txt": b"x\n"})
         exporter = (
             "import importlib.util, json, sys\n"
             "from pathlib import Path\n"
             "spec = importlib.util.spec_from_file_location('builder', sys.argv[1])\n"
             "module = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(module)\n"
-            "results = {}\n"
-            "for name, commit in json.loads(sys.argv[3]).items():\n"
-            "    scratch = Path(sys.argv[2]) / 'fold' / name\n"
-            "    scratch.mkdir()\n"
-            "    try:\n"
-            "        module.export_candidate(Path(sys.argv[4]), commit, scratch / 'source', scratch)\n"
-            "        results[name] = 'exported'\n"
-            "    except module.Refusal as error:\n"
-            "        results[name] = str(error)\n"
-            "print(json.dumps(results))\n")
-        mount = self.tmp / "casefold"
-        mount.mkdir()
-        run = sh(unshare, "-Urm", "sh", "-c", mount_and_fold + ' && exec "$2" -I -c "$3" "$4" "$1" "$5" "$6"', "sh",
-                 mount, sys.executable, exporter, self.unit.repo / ".agents/fork-release/build.py",
-                 json.dumps({name: commit for name, (commit, _) in cases.items()}), repo)
-        results = json.loads(run.stdout)
-        for name, (_, message) in cases.items():
-            with self.subTest(case=name):
-                self.assertTrue(results[name].startswith(message), results[name])
-                if name in victims:
-                    self.assertEqual(list(victims[name].iterdir()), [])
-        self.assertEqual(victim_file.read_bytes(), b"HOST FILE\n")
-        self.assertEqual(victim_file.stat().st_mode & 0o777, 0o600)
+            "scratch = Path(sys.argv[4])\n"
+            "try:\n"
+            "    module.export_candidate(Path(sys.argv[2]), sys.argv[3], scratch / 'source', scratch)\n"
+            "    print(json.dumps('exported'))\n"
+            "except module.Refusal as error:\n"
+            "    print(json.dumps(str(error)))\n")
+        scratch, empty = self.tmp / "scratch", self.tmp / "empty"
+        scratch.mkdir()
+        empty.mkdir()
+        # In the C locale, without locale coercion or UTF-8 mode, the filesystem encoding is ASCII. Isolated mode
+        # would ignore the variables that keep both off, so the child runs with -P instead, in an empty directory.
+        env = {**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
+        run = sh(sys.executable, "-P", "-c", exporter, self.unit.repo / ".agents/fork-release/build.py", repo, commit,
+                 scratch, cwd=empty, env=env)
+        self.assertEqual(json.loads(run.stdout), "cannot write candidate entry café.txt: UnicodeEncodeError")
 
     def test_an_entry_too_deep_to_create_refuses_before_building(self):
         path = "/".join(["d"] * 1200) + "/f"

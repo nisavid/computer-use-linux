@@ -25,8 +25,10 @@ import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
-if sys.version_info < (3, 11):
-    sys.exit("fork-release: Python 3.11 or newer is required")
+# The export resolves links with os.path.ALLOW_MISSING, which distributions backport, so test for it, not a version.
+if sys.version_info < (3, 11) or not hasattr(os.path, "ALLOW_MISSING"):
+    sys.exit("fork-release: Python 3.11 or newer with os.path.ALLOW_MISSING is required "
+             "(3.11.13, 3.12.11, 3.13.4, 3.14, or a distribution backport)")
 
 BUILDER_DIR = Path(__file__).resolve().parent
 BUILDER_FILES = ("build.py", "inputs.json", "launcher.sh")
@@ -702,8 +704,8 @@ def tree_listing(repo, commit, env, *paths):
         except UnicodeDecodeError:
             raise Refusal(f"candidate path is not UTF-8: {raw_path!r}") from None
         entries.append((mode, oid, path))
-    # Git writes no such tree, but one can be made by hand. The readers here and the export would disagree
-    # about which entry is the file, and the export would write the second through a link the first created.
+    # Git writes no such tree, but one can be made by hand. The readers here would take the last entry while
+    # the export creates the first and refuses the second, so refuse it here, once, with one message.
     seen, repeated = set(), set()
     for _, _, path in entries:
         (repeated if path in seen else seen).add(path)
@@ -733,14 +735,16 @@ def export_candidate(repo, candidate, destination, scratch):
                 f"candidate tree entry {path} lies beneath another entry")
     bodies = read_blobs(repo, [oid for _, oid, _ in entries], env)
     destination.mkdir(parents=True)
-    # Write under the resolved root. Every entry's real path then fits the path limit, so the realpath check
-    # below can examine each one; under an alias, a real path too long to examine would pass as no link.
+    # Work under the resolved root, for two reasons. The parent guard below compares a parent's real path with
+    # its path under the root, which would always differ under an alias. And each entry is created at the
+    # path that is later resolved, so an entry whose real path is too long to resolve cannot be created.
     root = Path(os.path.realpath(destination))
     for mode, oid, path in entries:
         target = root / path
         try:
             # Distinct paths can still name one entry on a filesystem that folds or normalizes names, so ask
-            # the filesystem before creating anything: no existing parent of the entry may be a link.
+            # the filesystem before creating anything: no existing parent of the entry may be a link. A parent
+            # this cannot examine is one the export cannot create either, since both use this path.
             require(os.path.realpath(target.parent) == str(target.parent),
                     f"candidate tree entry {path} lies beneath a link")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -759,10 +763,17 @@ def export_candidate(repo, candidate, destination, scratch):
             raise Refusal(f"cannot write candidate entry {path}: {type(error).__name__}") from None
     # Resolve only once every entry exists, so a link through another link resolves as the build sees it.
     # Nothing is written or read through a link before this check: each entry's parents held no link when
-    # it was created, and each entry was created anew.
+    # it was created, and each entry was created anew. A link that cannot be resolved (a loop, a file used
+    # as a directory, or a spelling too long to examine) refuses, since the check cannot say where it leads.
     for mode, oid, path in entries:
         if mode == "120000":
-            require(Path(os.path.realpath(root / path)).is_relative_to(root),
+            try:
+                resolved = os.path.realpath(root / path, strict=os.path.ALLOW_MISSING)
+            except OSError as error:
+                raise Refusal(f"candidate link {path} cannot be resolved: {error.strerror or error}") from None
+            except RecursionError:  # before 3.13, realpath follows a chain of links recursively
+                raise Refusal(f"candidate link {path} cannot be resolved: RecursionError") from None
+            require(Path(resolved).is_relative_to(root),
                     f"candidate link {path} resolves outside the exported tree: {os.fsdecode(bodies[oid])!r}")
 
 
