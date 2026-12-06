@@ -154,7 +154,7 @@ kind = "other"
 path = "src/atspi_tree.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Bounded AT-SPI discovery and provider metadata; explicit pid or application scopes never fall back to other roots, and object-owner lookups have a 2-second deadline."
+notes = "Bounded AT-SPI discovery and provider metadata; explicit pid or application scopes never fall back to other roots, overlapping get_app_state calls return element indices only from the last requested one and refuse an earlier one that finishes later, and object-owner lookups have a 2-second deadline."
 
 [[local_surfaces]]
 kind = "other"

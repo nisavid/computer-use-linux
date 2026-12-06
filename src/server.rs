@@ -63,6 +63,8 @@ const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 const KDE_PASTE_CANCELLED: &str = "Text input cancelled before paste dispatch.";
 const TEXT_INPUT_CANCELLED: &str = "Text input cancelled before dispatch.";
+/// The refusal for a `get_app_state` whose snapshot a newer request replaced.
+const SUPERSEDED_APP_STATE_MESSAGE: &str = "This get_app_state request was superseded by a newer get_app_state request; use that request's result.";
 const KDE_KLIPPER_SERVICE: &str = "org.kde.klipper";
 const KDE_KLIPPER_PATH: &str = "/klipper";
 const KDE_KLIPPER_INTERFACE: &str = "org.kde.klipper.klipper";
@@ -571,8 +573,16 @@ impl ComputerUseLinux {
         } else {
             CachedAccessibilityScope::Unscoped
         };
-        self.commit_snapshot(&accessibility_tree, snapshot_scope, snapshot_request)
-            .await;
+        // A newer request has already committed its snapshot, so this
+        // response's indices would resolve against that snapshot; refuse it.
+        if !self
+            .commit_snapshot(&accessibility_tree, snapshot_scope, snapshot_request)
+            .await
+        {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                SUPERSEDED_APP_STATE_MESSAGE,
+            )]));
+        }
         let mut message = if let Some(error) = &accessibility_error {
             format!("MCP registration is working, but AT-SPI tree extraction failed: {error}")
         } else if let Some(capture) = &screenshot {
@@ -1909,7 +1919,7 @@ impl ComputerUseLinux {
     // can't be env!("CARGO_PKG_VERSION"); the MCP safety check (CI) fails the
     // build if it drifts from the Cargo version.
     version = "0.7.10",
-    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If diagnostics report windowing.can_list_windows=false on GNOME, call setup_window_targeting to install the optional GNOME Shell extension backend, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend can capture size-bounded screenshots through GNOME Shell or XDG Desktop Portal, read AT-SPI trees with action/value metadata, invoke native AT-SPI actions, set AT-SPI values or editable text, list/focus compositor windows through registered Linux window backends when the session permits it, attach best-effort terminal tty/process metadata to terminal windows, send coordinate or element-targeted click/scroll/drag input through the Wayland remote desktop portal when available, and send literal type_text through KDE clipboard integration with a semantic paste shortcut on Plasma Wayland, through portal keysyms on other Wayland sessions, through xdotool on X11, or through wtype on compatible Wayland desktops. When none of these is available, type_text refuses without sending input; raw ydotool typing is layout-dependent and runs only when COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1 is set. A successful type_text result describes dispatch; read the application value back before claiming insertion. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus — treat that warning as the input not landing. Screenshot, click, and input results warn when the target window or coordinate is partially or fully off-screen; use move_window/resize_window (GNOME Shell extension backend) to bring a window fully on-screen before retrying. scroll accepts the same window targeting and relative coordinates as click. get_app_state returns a compact readiness block by default; pass verbose=true for the full diagnostics dump. An explicit get_app_state scope that does not resolve returns an accessibility error instead of an unrelated tree, and an unresolved or hidden window target refuses capture; element actions require the latest requested scope to have resolved and the element's current AT-SPI owner to be verified. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, or read budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 2000 and 64), not by lowering max_nodes. Electron apps expose no AT-SPI tree unless launched with --force-renderer-accessibility."
+    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If diagnostics report windowing.can_list_windows=false on GNOME, call setup_window_targeting to install the optional GNOME Shell extension backend, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend can capture size-bounded screenshots through GNOME Shell or XDG Desktop Portal, read AT-SPI trees with action/value metadata, invoke native AT-SPI actions, set AT-SPI values or editable text, list/focus compositor windows through registered Linux window backends when the session permits it, attach best-effort terminal tty/process metadata to terminal windows, send coordinate or element-targeted click/scroll/drag input through the Wayland remote desktop portal when available, and send literal type_text through KDE clipboard integration with a semantic paste shortcut on Plasma Wayland, through portal keysyms on other Wayland sessions, through xdotool on X11, or through wtype on compatible Wayland desktops. When none of these is available, type_text refuses without sending input; raw ydotool typing is layout-dependent and runs only when COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1 is set. A successful type_text result describes dispatch; read the application value back before claiming insertion. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus — treat that warning as the input not landing. Screenshot, click, and input results warn when the target window or coordinate is partially or fully off-screen; use move_window/resize_window (GNOME Shell extension backend) to bring a window fully on-screen before retrying. scroll accepts the same window targeting and relative coordinates as click. get_app_state returns a compact readiness block by default; pass verbose=true for the full diagnostics dump. An explicit get_app_state scope that does not resolve returns an accessibility error instead of an unrelated tree, and an unresolved or hidden window target refuses capture; element actions require the latest requested scope to have resolved and the element's current AT-SPI owner to be verified. When get_app_state calls overlap, only the last requested one returns element indices; an earlier one that finishes later is refused. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, or read budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 2000 and 64), not by lowering max_nodes. Electron apps expose no AT-SPI tree unless launched with --force-renderer-accessibility."
 )]
 impl ServerHandler for ComputerUseLinux {}
 
@@ -3985,23 +3995,27 @@ impl ComputerUseLinux {
     /// otherwise a checked index could resolve to a different app's node.
     /// A snapshot from a request that started before the committed one is
     /// discarded, so the latest requested scope decides even when an earlier
-    /// request finishes last.
+    /// request finishes last. Returns whether the snapshot was stored; a
+    /// poisoned cache stores nothing.
     async fn commit_snapshot(
         &self,
         nodes: &[AccessibilityNode],
         scope: CachedAccessibilityScope,
         request: u64,
-    ) {
+    ) -> bool {
         let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
-        if let Ok(mut cached) = self.last_snapshot.lock() {
-            if request > cached.request {
-                *cached = CachedAccessibilitySnapshot {
-                    nodes: nodes.to_vec(),
-                    scope,
-                    request,
-                };
-            }
+        let Ok(mut cached) = self.last_snapshot.lock() else {
+            return false;
+        };
+        if request <= cached.request {
+            return false;
         }
+        *cached = CachedAccessibilitySnapshot {
+            nodes: nodes.to_vec(),
+            scope,
+            request,
+        };
+        true
     }
 
     #[cfg(test)]
@@ -9896,16 +9910,20 @@ mod node_target_scope_tests {
         // The later request fails fast and commits first; the earlier request
         // finishes its tree walk last and must not revive its scope.
         let backend = ComputerUseLinux::default();
-        backend
-            .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 2)
-            .await;
-        backend
-            .commit_snapshot(
-                std::slice::from_ref(&earlier),
-                CachedAccessibilityScope::Scoped { pid: Some(10) },
-                1,
-            )
-            .await;
+        assert!(
+            backend
+                .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 2)
+                .await
+        );
+        assert!(
+            !backend
+                .commit_snapshot(
+                    std::slice::from_ref(&earlier),
+                    CachedAccessibilityScope::Scoped { pid: Some(10) },
+                    1,
+                )
+                .await
+        );
         assert!(matches!(
             backend.last_snapshot.lock().unwrap().scope,
             CachedAccessibilityScope::Unresolved
@@ -9922,16 +9940,20 @@ mod node_target_scope_tests {
         // fails last and must not discard the later scope.
         let backend = ComputerUseLinux::default();
         let later = cached_node(3, ":1.20/org/a11y/atspi/accessible/99");
-        backend
-            .commit_snapshot(
-                std::slice::from_ref(&later),
-                CachedAccessibilityScope::Scoped { pid: Some(20) },
-                2,
-            )
-            .await;
-        backend
-            .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 1)
-            .await;
+        assert!(
+            backend
+                .commit_snapshot(
+                    std::slice::from_ref(&later),
+                    CachedAccessibilityScope::Scoped { pid: Some(20) },
+                    2,
+                )
+                .await
+        );
+        assert!(
+            !backend
+                .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 1)
+                .await
+        );
         let snapshot = backend.last_snapshot.lock().unwrap();
         assert!(matches!(
             snapshot.scope,

@@ -102,6 +102,8 @@ class Service:
         self.accessibility_reads = 0
         self.delay_next_registry_child = False
         self.delayed_registry_children = 0
+        self.hold_next_window_list = False
+        self.held_window_lists = []
 
     def export(self, path, interfaces):
         Gio, _ = gio()
@@ -118,6 +120,16 @@ class Service:
             return [(self.connection.get_unique_name(), ROOT + '/button'),
                     (self.connection.get_unique_name(), ROOT + '/entry')]
         return []
+
+    def release_window_lists(self):
+        _, GLib = gio()
+
+        def release():
+            for invocation in self.held_window_lists:
+                invocation.return_value(GLib.Variant('(s)', (json.dumps(self.windows),)))
+            self.held_window_lists.clear()
+            return False
+        GLib.idle_add(release)
 
     def interfaces(self, path):
         if path.endswith('/button'):
@@ -189,6 +201,12 @@ class Service:
             # The fork's extension backend asks for consent first.
             result = GLib.Variant('(b)', (True,))
         elif method == 'ListWindows':
+            if self.hold_next_window_list:
+                # The window lookup has no client deadline, so holding it keeps
+                # one get_app_state in flight for as long as a case needs.
+                self.hold_next_window_list = False
+                self.held_window_lists.append(invocation)
+                return
             result = GLib.Variant('(s)', (json.dumps(self.windows),))
         elif method == 'ActivateWindow':
             for window in self.windows:
@@ -359,6 +377,40 @@ else:
                 result = connection.call_sync(app['name'], ROOT, 'org.example.ScopeFixture',
                     'ReadState', None, None, Gio.DBusCallFlags.NONE, 2000, None)
                 return json.loads(result.unpack()[0])
+
+            # Concurrent requests: start calls without waiting, then collect
+            # their responses by id.
+            responses = {}
+            response_bytes = b''
+
+            def start_call(name, arguments):
+                nonlocal counter
+                counter += 1
+                mcp.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': counter, 'method': 'tools/call',
+                    'params': {'name': name, 'arguments': arguments}}) + '\n')
+                mcp.stdin.flush()
+                return counter
+
+            def poll_responses(wait):
+                nonlocal response_bytes
+                if not select.select([mcp.stdout], [], [], wait)[0]:
+                    return
+                chunk = os.read(mcp.stdout.fileno(), 65536)
+                assert chunk, 'MCP exited during concurrent requests'
+                response_bytes += chunk
+                while b'\n' in response_bytes:
+                    line, response_bytes = response_bytes.split(b'\n', 1)
+                    response = json.loads(line)
+                    if 'id' in response:
+                        responses[response['id']] = response
+
+            def tool_output(request_id):
+                response = responses[request_id]
+                assert 'error' not in response, response
+                result = response['result']
+                assert not result.get('isError'), result
+                return result.get('structuredContent') or json.loads(next(
+                    item['text'] for item in result['content'] if item['type'] == 'text'))
 
             state = call('get_app_state', {'include_screenshot': False})
             names = {node.get('name') for node in state['accessibility_tree']}
@@ -544,30 +596,6 @@ else:
                         'HoldActions', GLib.Variant('(b)', (hold,)), None,
                         Gio.DBusCallFlags.NONE, 2000, None)
 
-                def start_call(name, arguments):
-                    nonlocal counter
-                    counter += 1
-                    mcp.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': counter, 'method': 'tools/call',
-                        'params': {'name': name, 'arguments': arguments}}) + '\n')
-                    mcp.stdin.flush()
-                    return counter
-
-                responses = {}
-                response_bytes = b''
-
-                def poll_responses(wait):
-                    nonlocal response_bytes
-                    if not select.select([mcp.stdout], [], [], wait)[0]:
-                        return
-                    chunk = os.read(mcp.stdout.fileno(), 65536)
-                    assert chunk, 'MCP exited during concurrent requests'
-                    response_bytes += chunk
-                    while b'\n' in response_bytes:
-                        line, response_bytes = response_bytes.split(b'\n', 1)
-                        response = json.loads(line)
-                        if 'id' in response:
-                            responses[response['id']] = response
-
                 hold_actions(apps[0], True)
                 action_id = start_call('perform_action', {'element_index': button['index']})
                 deadline = time.monotonic() + 3
@@ -598,14 +626,6 @@ else:
                     poll_responses(.1)
                 assert {action_id, snapshot_id} <= responses.keys(), 'concurrent MCP requests did not finish after backend release'
 
-                def tool_output(request_id):
-                    response = responses[request_id]
-                    assert 'error' not in response, response
-                    result = response['result']
-                    assert not result.get('isError'), result
-                    return result.get('structuredContent') or json.loads(next(
-                        item['text'] for item in result['content'] if item['type'] == 'text'))
-
                 action = tool_output(action_id)
                 state = tool_output(snapshot_id)
                 assert action['ok'], action
@@ -625,6 +645,40 @@ else:
                 assert state['accessibility_error'] is None and state['tree_scoped'], state
                 names = {node.get('name') for node in state['accessibility_tree']}
                 assert 'Fixture A button' in names and 'Fixture B button' not in names, state
+            elif case == 'superseded-snapshot':
+                # Hold the earlier request at its window lookup until the later
+                # request has returned, so the earlier one finishes last.
+                service.hold_next_window_list = True
+                earlier = start_call('get_app_state', {'window_id': 1, 'include_screenshot': False})
+                deadline = time.monotonic() + 5
+                while not service.held_window_lists and time.monotonic() < deadline:
+                    poll_responses(.05)
+                assert len(service.held_window_lists) == 1, 'the earlier get_app_state did not reach the held window lookup'
+                later = start_call('get_app_state', {'pid': apps[1]['pid'], 'include_screenshot': False})
+                deadline = time.monotonic() + 10
+                while later not in responses and time.monotonic() < deadline:
+                    poll_responses(.05)
+                assert later in responses and earlier not in responses, 'the later get_app_state did not finish first'
+                service.release_window_lists()
+                deadline = time.monotonic() + 10
+                while earlier not in responses and time.monotonic() < deadline:
+                    poll_responses(.05)
+                assert earlier in responses and not response_bytes, 'the earlier get_app_state did not finish'
+                superseded = responses[earlier]
+                assert 'error' not in superseded, superseded
+                result = superseded['result']
+                assert result.get('isError') and 'structuredContent' not in result, (
+                    'superseded get_app_state returned element indices', result)
+                text = ' '.join(item.get('text', '') for item in result['content'])
+                assert 'superseded by a newer get_app_state request' in text and 'index' not in text, result
+                state = tool_output(later)
+                assert state['tree_scoped'] and state['accessibility_error'] is None, state
+                names = {node.get('name') for node in state['accessibility_tree']}
+                assert 'Fixture B button' in names and 'Fixture A button' not in names, state
+                button_b = next(n for n in state['accessibility_tree'] if n.get('name') == 'Fixture B button')
+                action = call('perform_action', {'element_index': button_b['index']})
+                assert action['ok'] and read_app(apps[1])['activations'] == 1, action
+                assert read_app(apps[0])['activations'] == 0, 'an action activated the superseded application'
             elif case == 'screenshot-target':
                 state = call('get_app_state', {'title': 'Missing fixture title', 'include_screenshot': True})
                 assert state['screenshot'] is None and state['screenshot_error'], state
@@ -648,7 +702,7 @@ def main():
     parser.add_argument('--case', default='all', choices=['all', 'unresolved-title', 'missing-pid',
         'unknown-owner', 'window-without-pid', 'scope-and-cache', 'failed-scope-cache', 'stale-owner',
         'owner-timeout', 'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target',
-        'discovery-miss'])
+        'discovery-miss', 'superseded-snapshot'])
     parser.add_argument('--private', action='store_true')
     parser.add_argument('--application', nargs=2, metavar=('ADDRESS', 'LABEL'))
     args = parser.parse_args()
@@ -663,7 +717,7 @@ def main():
         cases = ['unresolved-title', 'missing-pid', 'unknown-owner', 'window-without-pid',
                  'scope-and-cache', 'failed-scope-cache', 'stale-owner', 'owner-timeout',
                  'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target',
-                 'discovery-miss'] if args.case == 'all' else [args.case]
+                 'discovery-miss', 'superseded-snapshot'] if args.case == 'all' else [args.case]
         for case in cases:
             subprocess.run(['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                             '--unshare-pid', '--unshare-net', '--unshare-ipc', '--die-with-parent',
