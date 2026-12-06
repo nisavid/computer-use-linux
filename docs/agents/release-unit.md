@@ -118,6 +118,8 @@ establish their observed scope; none substitutes for another.
 profile. `inputs.json` pins the Rust toolchain, target, and profile claims;
 `launcher.sh` is the package launcher template. It needs Python 3.11 or newer,
 Git, rustup with the pinned toolchain, a C toolchain, and `readelf`.
+`construct` builds candidate code and runs the runtime it builds with the
+invoking account's authority, so run it only on reviewed source.
 
 ```sh
 python3 .agents/fork-release/build.py construct --candidate <commit> \
@@ -127,18 +129,24 @@ python3 .agents/fork-release/build.py validate <directory>/release-manifest.json
   --outputs <directory>
 ```
 
-A real construction passes `--allocation-receipt <receipt.json>` instead of
-`--synthetic`; `--latest-observation <record.json>` adds the comparison-only
-digest. `construct` builds from the committed builder only. It refuses with exit
-status 2 before writing a manifest when the builder files differ from its
-revision, `Cargo.toml`, `Cargo.lock`, or `package.json` disagrees with the full
-version, the candidate's plugin source, `LICENSE`, or marketplace is not a
-regular file or breaks the package-content policy below, the baseline binds
+A real construction passes `--allocation-receipt <receipt.json>` and
+`--publication-state <record.json>` instead of `--synthetic`;
+`--latest-observation <record.json>` adds the comparison-only digest.
+`construct` builds from the committed builder only. It refuses with exit status
+2 before writing a manifest when an input record cannot be read or parsed, the
+builder files differ from its revision, `Cargo.toml`, `Cargo.lock`, or
+`package.json` disagrees with the full version, the candidate's plugin source,
+`LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`, or marketplace is not a
+regular file or breaks the package-content policy below, the candidate holds or
+cites a third-party notice that the packages do not carry, the baseline binds
 another candidate, divergence digest, or version line, a real allocation
-receipt does not match the construction, or the runtime's MCP `initialize`
-reports another version. Every refusal in that list except the last comes
-before the build. It validates the manifest and every output, then writes
-`release-manifest.json` and its `.sha256` file.
+receipt does not match the construction or its destinations, a real
+construction's publication-state record does not show that neither the
+version's tag nor any release of it exists, or the runtime does not answer MCP
+`initialize` (request ID 1) with a result reporting the full version. Every
+refusal in that list except the last comes before the build. It validates the
+manifest and every output, then writes `release-manifest.json` and its
+`.sha256` file.
 
 `construct` (on the candidate, before it builds, and on its outputs) and
 `validate --outputs` enforce one closed package-content policy, so a package can
@@ -147,16 +155,17 @@ the account ZIP's root and the catalog's `plugins/computer-use-linux/`.
 
 - **Files.** Only `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`,
   `codex-mcp.json`, `bin/computer-use-linux`, `release-sha256.txt`, `LICENSE`,
-  `skills/computer-use-linux/SKILL.md`, and
-  `skills/computer-use-linux/references/<name>.md`, where `<name>` starts with
-  a letter or digit and holds only letters, digits, `.`, `_`, and `-`.
+  `THIRD_PARTY_LICENSES/atspi-MIT.txt`, `skills/computer-use-linux/SKILL.md`,
+  and `skills/computer-use-linux/references/<name>.md`, where `<name>` starts
+  with a letter or digit and holds only letters, digits, `.`, `_`, and `-`.
   Directories appear only as parents of these files. Besides its plugin root,
   the catalog holds only `.claude-plugin/marketplace.json`. Any other path is
   refused, among them `.mcp.json`, `.lsp.json`, `hooks/`, `commands/`,
   `agents/`, `monitors/`, `output-styles/`, another `bin/` file, and any
-  non-Markdown file under `skills/`. The builder renders the launcher and pin
-  and adds `LICENSE`, so the candidate's plugin source must hold the first two
-  and must not hold `LICENSE`.
+  non-Markdown file under `skills/`. Both notices, `LICENSE` and
+  `THIRD_PARTY_LICENSES/atspi-MIT.txt`, are required. The builder renders the
+  launcher and pin and adds the notices, so the candidate's plugin source must
+  hold the launcher and pin and must hold neither notice.
 - **Plugin manifests.** Both name `computer-use-linux` at the full version.
   `.claude-plugin/plugin.json` has no keys besides `author`, `description`,
   `homepage`, `keywords`, `license`, `mcpServers`, `name`, `repository`, and
@@ -205,7 +214,11 @@ character and placeholder rules.
 unexpected error is reported as a refusal that names its exception. With
 `--outputs` it checks each output against the manifest: asset digests,
 canonical archives with no encrypted entries, the pin, the package-content
-policy for each package, and the launcher. With its one `version=` line and
+policy for each package, both notices included, and the launcher. With
+`--publication-state <record.json>` it also refuses a manifest whose
+`tag_object`, `tag_object_type`, or `release_id` differs from what a passing
+publication-state record (below) observed, so a manifest cannot leave out a
+tag or release that exists. With its one `version=` line and
 one `runtime_url=` line restored to their placeholders, the launcher must hash
 to `build.locked_inputs.launcher_template_sha256`. `validate` proves only that
 the manifest is internally consistent and that the outputs agree with the
@@ -224,13 +237,41 @@ The builder encodes choices this interface leaves open:
   are `synthetic-unallocated`. A real construction consumes a passing
   `allocation` receipt with a null `manifest_sha256`. Its `identities` must
   bind `candidate_commit`, `incorporated_baseline_sha256`, `numeric_version`,
-  `full_version`, `inventory_sha256`, and `routes` for exactly `account_zip`
-  and `catalog`. Each route is an object with exactly `rule`, `identity`, and
-  `result`, all non-empty strings; `identity` is
+  `full_version`, `inventory_sha256`, `routes` for exactly `account_zip` and
+  `catalog`, and `destinations`. Each route is an object with exactly `rule`,
+  `identity`, and `result`, all non-empty strings; `identity` is
   `computer-use-linux@<full-version>`, and `result` is not
   `synthetic-unallocated`. `construct` checks the routes before it builds and
-  copies them into the manifest unchanged. A `+from.` suffix requires a numeric
-  version above the suffix version, synthetic versions included.
+  copies them into the manifest unchanged. `destinations` must equal exactly
+  every destination the manifest binds, the release (tag and assets) and the
+  catalog's stable ref; a missing, extra, or different destination is refused
+  before the build:
+
+  ```json
+  {"release": {"repository": "nisavid/computer-use-linux",
+               "tag_ref": "refs/tags/v<full-version>"},
+   "catalog": {"repository": "nisavid/computer-use-linux",
+               "stable_ref": "refs/heads/latest-stable"}}
+  ```
+
+  A `+from.` suffix requires a numeric version above the suffix version,
+  synthetic versions included.
+- **Publication state.** A real construction also needs a builder-defined
+  publication-state record, observed at the version's release destination:
+  exactly `schema` (`computer-use-linux/publication-state/v1`), `status`,
+  `repository`, `tag_ref`, `tag_object`, `tag_object_type`, and `release_id`,
+  the last three spelled as in the manifest's `publication` and each null when
+  that tag or release does not exist. `construct` refuses before it builds
+  unless `status` is `pass`, the record names `nisavid/computer-use-linux` and
+  `refs/tags/v<full-version>`, and all three identities are null: the
+  manifest's null identities are true only while neither the tag nor any
+  release of the version, draft or published, exists. Renewed construction
+  after a tag or draft exists is refused until reconciliation can bind their
+  identities (#69, for #56). A synthetic construction takes no such record.
+- **Publication identities.** `tag_object_type` is `tag`, `commit`, or null,
+  and null exactly when `tag_object` is. A `commit` tag object is the source
+  commit itself (a lightweight tag); a `tag` tag object is an annotated tag
+  object, never the source commit.
 - **Bindings.** `divergence_record_sha256` digests `docs/agents/fork-stewardship.md`
   at the candidate. `procedure_revision` and `build.builder_revision` both name
   the builder's commit.
@@ -244,11 +285,18 @@ The builder encodes choices this interface leaves open:
   directories and the launcher, 0644 otherwise. Links are rejected. The account
   ZIP's root is the plugin root. The catalog ZIP's root holds
   `.claude-plugin/marketplace.json` and `plugins/computer-use-linux/`. Both
-  packages add the repository `LICENSE`.
+  packages add the repository `LICENSE` and
+  `THIRD_PARTY_LICENSES/atspi-MIT.txt` at those paths under the plugin root.
+- **Notices.** `THIRD_PARTY_LICENSES/atspi-MIT.txt` is the notice of the
+  vendored AT-SPI code that the runtime contains. The candidate may hold no
+  other file under `THIRD_PARTY_LICENSES/`, and no file in its tree may cite
+  `THIRD_PARTY_LICENSES/<name>` for any other name; either is refused before
+  the build until the builder packages that notice too. Notices of the Rust
+  crates that the runtime links statically are not packaged yet (#78).
 - **Package sources.** Every packaged file except the rendered launcher and pin
   comes from the candidate's raw Git blobs: the files under
-  `plugins/computer-use-linux/`, `LICENSE`, and
-  `.claude-plugin/marketplace.json`. Each must be a regular file in the
+  `plugins/computer-use-linux/`, `LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`,
+  and `.claude-plugin/marketplace.json`. Each must be a regular file in the
   candidate tree (mode 100644 or 100755); a link or any other entry type is
   refused before the build. `construct` packages exactly the bytes the
   package-content policy checked before the build, and never reads them from
@@ -261,7 +309,8 @@ The builder encodes choices this interface leaves open:
 - **Reproduction.** Each build writes the candidate tree from raw Git blobs, so
   no attributes, filters, or line-ending settings apply. It uses a fresh Cargo
   home, `cargo fetch --locked`, then `cargo build --frozen --release`, with
-  remapped source and Cargo paths and `SOURCE_DATE_EPOCH` set to the
+  remapped source and Cargo paths (passed through `CARGO_ENCODED_RUSTFLAGS`, so
+  a path holding a space stays one argument) and `SOURCE_DATE_EPOCH` set to the
   candidate's commit time. Equal outputs require the same candidate, builder
   revision, toolchain, and host `cc` and `ld`, whose digests the manifest
   records.
@@ -315,6 +364,6 @@ synthetic candidates, and runs the builder, manifest, output, and launcher
 tests with a stub runtime and a private HTTPS mirror. With
 `FORK_RELEASE_REAL_BUILD=1` it also builds the real runtime twice from its own
 synthetic candidate, compares every output byte for byte, validates both
-constructions, and starts both packages in a contained environment;
-`FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps those outputs and
+constructions, and starts both packages in a bubblewrap container, failing
+without `bwrap`; `FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps those outputs and
 `evidence.json`.

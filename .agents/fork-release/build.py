@@ -35,6 +35,10 @@ MANIFEST_SCHEMA = "computer-use-linux/release-manifest/v1"
 BASELINE_SCHEMA = "computer-use-linux/incorporated-baseline/v1"
 RECEIPT_SCHEMA = "computer-use-linux/release-receipt/v1"
 INPUTS_SCHEMA = "computer-use-linux/fork-release-inputs/v1"
+# Builder-defined: what was observed at a version's release destination before construction.
+PUBLICATION_STATE_SCHEMA = "computer-use-linux/publication-state/v1"
+# The manifest's publication identities that exist only once a tag or release does.
+PUBLICATION_IDENTITIES = ("tag_object", "tag_object_type", "release_id")
 STABLE_REF = "refs/heads/latest-stable"
 RUNTIME_NAME = "computer-use-linux"
 RUNTIME_ASSET = "computer-use-linux-x86_64-unknown-linux-gnu"
@@ -47,6 +51,12 @@ LAUNCHER_PATH = "bin/computer-use-linux"
 LAUNCHER_BINDINGS = (("version=", "@FULL_VERSION@"), ("runtime_url=", "@RUNTIME_URL@"))
 PIN_PATH = "release-sha256.txt"
 LICENSE_PATH = "LICENSE"
+NOTICE_DIR = "THIRD_PARTY_LICENSES"
+# License notices both packages carry at the plugin root, each the candidate's blob at the same path:
+# the repository license and the notice of the vendored AT-SPI code that the runtime contains.
+NOTICE_PATHS = (LICENSE_PATH, f"{NOTICE_DIR}/atspi-MIT.txt")
+# A name under NOTICE_DIR as text cites it; check_notice_coverage requires every one cited to be packaged.
+NOTICE_REFERENCE = re.compile(re.escape(NOTICE_DIR).encode() + rb"/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)")
 CATALOG_PLUGIN_ROOT = "plugins/computer-use-linux"
 # The catalog's marketplace entry must route to the plugin root the catalog carries.
 MARKETPLACE_SOURCE = f"./{CATALOG_PLUGIN_ROOT}"
@@ -67,7 +77,7 @@ CODEX_MCP_LAUNCH = {"command": f"./{LAUNCHER_PATH}", "args": ["mcp"], "cwd": "."
 # Paths are relative to the plugin root: the account ZIP root and the catalog's CATALOG_PLUGIN_ROOT.
 SKILL_DIR = "skills/computer-use-linux"
 PACKAGE_FILES = frozenset({CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST, CODEX_MCP_PATH, LAUNCHER_PATH, PIN_PATH,
-                           LICENSE_PATH, f"{SKILL_DIR}/SKILL.md"})
+                           *NOTICE_PATHS, f"{SKILL_DIR}/SKILL.md"})
 PACKAGE_FILE_PATTERNS = (re.compile(rf"{re.escape(SKILL_DIR)}/references/[A-Za-z0-9][A-Za-z0-9._-]*\.md"),)
 CLAUDE_MANIFEST_KEYS = frozenset({"author", "description", "homepage", "keywords", "license", "mcpServers", "name",
                                   "repository", "version"})
@@ -153,7 +163,10 @@ def load_json_bytes(data, what):
 
 
 def load_json_file(path, what):
-    data = Path(path).read_bytes()
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        raise Refusal(f"cannot read the {what}: {error}") from None
     return load_json_bytes(data, what), data
 
 
@@ -273,14 +286,17 @@ def builder_identity():
     status = git_text(repo, "status", "--porcelain", "--untracked-files=all", "--", *relative)
     require(status == "", f"builder files differ from builder revision {revision}:\n{status}")
     # Compare bytes as well: skip-worktree and assume-unchanged hide edits from status.
-    for path in relative:
-        committed = git(repo, "cat-file", "blob", f"{revision}:{path}")
-        require((Path(repo) / path).read_bytes() == committed,
+    committed = {}
+    for name, path in zip(BUILDER_FILES, relative):
+        committed[name] = git(repo, "cat-file", "blob", f"{revision}:{path}")
+        require((Path(repo) / path).read_bytes() == committed[name],
                 f"builder files differ from builder revision {revision}: {path}")
-    inputs, inputs_bytes = load_json_file(BUILDER_DIR / "inputs.json", "construction inputs")
+    # Use the committed bytes just compared, never a second read that a concurrent edit could change.
+    inputs_bytes, launcher = committed["inputs.json"], committed["launcher.sh"]
+    inputs = load_json_bytes(inputs_bytes, "construction inputs")
+    require(isinstance(inputs, dict), "construction inputs must be a JSON object")
     require(inputs.get("schema") == INPUTS_SCHEMA, "unsupported construction inputs schema")
     require(inputs.get("repository") == REPOSITORY, "construction inputs name another repository")
-    launcher = (BUILDER_DIR / "launcher.sh").read_bytes()
     return {
         "revision": revision,
         "inputs": inputs,
@@ -374,6 +390,8 @@ def check_package_content(files, directories, full_version, where, root=""):
                 f"{where} has directory {directory}, which holds no allowed file")
 
     records = {}
+    for path in NOTICE_PATHS:
+        require(path in plugin, f"{where} lacks {root}{path}")
     for path in (CLAUDE_PLUGIN_MANIFEST, CODEX_PLUGIN_MANIFEST, CODEX_MCP_PATH):
         require(path in plugin, f"{where} lacks {root}{path}")
         records[path] = load_json_bytes(plugin[path], f"{where} {root}{path}")
@@ -429,37 +447,57 @@ def check_package_content(files, directories, full_version, where, root=""):
 
 
 def candidate_sources(repo, candidate):
-    """Return the candidate's package inputs, read from raw Git blobs: (plugin source, LICENSE, marketplace).
+    """Return the candidate's package inputs, read from raw Git blobs: (plugin source, notices, marketplace).
 
-    The plugin source maps paths below PLUGIN_SOURCE to bytes. Every input must be a regular file in
-    the candidate tree; links and other entry types are refused. These bytes are the ones the policy
-    checks before the build and the ones construct packages after it; the exported tree only builds.
+    The plugin source maps paths below PLUGIN_SOURCE to bytes, and the notices map each of NOTICE_PATHS
+    to bytes. Every input must be a regular file in the candidate tree; links and other entry types are
+    refused. These bytes are the ones the policy checks before the build and the ones construct
+    packages after it; the exported tree only builds.
     """
+    inputs = (PLUGIN_SOURCE, *NOTICE_PATHS, MARKETPLACE_PATH)
     with tempfile.TemporaryDirectory(prefix="cul-fork-release-git-") as home:
         env = isolated_git_env(home)
         # Defensive: `ls-tree` pathspecs already match whole path components.
-        entries = [entry for entry in tree_listing(repo, candidate, env, PLUGIN_SOURCE, LICENSE_PATH, MARKETPLACE_PATH)
-                   if entry[2] in (PLUGIN_SOURCE, LICENSE_PATH, MARKETPLACE_PATH)
-                   or entry[2].startswith(PLUGIN_SOURCE + "/")]
+        entries = [entry for entry in tree_listing(repo, candidate, env, *inputs)
+                   if entry[2] in inputs or entry[2].startswith(PLUGIN_SOURCE + "/")]
         for mode, _, path in entries:
             require(mode in ("100644", "100755"), f"candidate {path} is not a regular file")
         bodies = read_blobs(repo, [oid for _, oid, _ in entries], env)
     files = {path: bodies[oid] for _, oid, path in entries}
-    for path in (LICENSE_PATH, MARKETPLACE_PATH):
+    for path in (*NOTICE_PATHS, MARKETPLACE_PATH):
         require(path in files, f"candidate lacks {path}")
     source = {path[len(PLUGIN_SOURCE) + 1:]: data for path, data in files.items()
               if path.startswith(PLUGIN_SOURCE + "/")}
     require(source, f"candidate lacks {PLUGIN_SOURCE}")
-    return source, files[LICENSE_PATH], files[MARKETPLACE_PATH]
+    return source, {path: files[path] for path in NOTICE_PATHS}, files[MARKETPLACE_PATH]
+
+
+def check_notice_coverage(repo, candidate):
+    """Refuse a candidate holding or citing a third-party notice that the packages would not carry.
+
+    Every entry under NOTICE_DIR, and every NOTICE_DIR/<name> that any blob in the candidate tree
+    cites, must be one of NOTICE_PATHS, so vendored code cannot ship without its notice. A new notice
+    is refused until NOTICE_PATHS adds it.
+    """
+    with tempfile.TemporaryDirectory(prefix="cul-fork-release-git-") as home:
+        env = isolated_git_env(home)
+        # Gitlinks name commits, not blobs; export_candidate refuses them.
+        entries = [entry for entry in tree_listing(repo, candidate, env) if entry[0] != "160000"]
+        bodies = read_blobs(repo, [oid for _, oid, _ in entries], env)
+    notices = {path for _, _, path in entries if path.startswith(NOTICE_DIR + "/")}
+    for _, oid, _ in entries:
+        notices.update(f"{NOTICE_DIR}/{name.decode('ascii')}" for name in NOTICE_REFERENCE.findall(bodies[oid]))
+    uncarried = sorted(notices - set(NOTICE_PATHS))
+    require(not uncarried, f"candidate holds or cites third-party notices the packages do not carry: {uncarried}")
 
 
 def candidate_package(sources):
     """Return the catalog files a construction packages from `sources`, before it renders the launcher and pin.
 
-    plugin_package adds LICENSE as construct does; construct then replaces only the launcher and pin bodies.
+    plugin_package adds the notices as construct does; construct then replaces only the launcher and pin bodies.
     """
-    source, license_bytes, marketplace = sources
-    package = plugin_package(source, license_bytes, source.get(LAUNCHER_PATH), source.get(PIN_PATH))
+    source, notices, marketplace = sources
+    package = plugin_package(source, notices, source.get(LAUNCHER_PATH), source.get(PIN_PATH))
     return catalog_files(marketplace, package)
 
 
@@ -482,6 +520,7 @@ def check_candidate(repo, candidate, full_version):
     found = cargo_lock_version(repo, candidate)
     require(found == full_version, f"Cargo.lock version {found!r} != full version {full_version!r}")
     sources = candidate_sources(repo, candidate)
+    check_notice_coverage(repo, candidate)
     check_package_content(candidate_package(sources), (), full_version, "candidate", f"{CATALOG_PLUGIN_ROOT}/")
     return {
         "sources": sources,
@@ -558,6 +597,14 @@ def synthetic_allocation(version):
     }
 
 
+def release_destinations(full_version):
+    """Every destination a manifest binds: the release (tag and assets) and the catalog's stable ref."""
+    return {
+        "release": {"repository": REPOSITORY, "tag_ref": f"refs/tags/{tag_for(full_version)}"},
+        "catalog": {"repository": REPOSITORY, "stable_ref": STABLE_REF},
+    }
+
+
 def real_allocation(path, version, candidate, baseline_sha256):
     receipt, data = load_json_file(path, "allocation receipt")
     require(isinstance(receipt, dict), "allocation receipt must be a JSON object")
@@ -580,6 +627,9 @@ def real_allocation(path, version, candidate, baseline_sha256):
     require(isinstance(inventory, str) and HEX64.fullmatch(inventory), "allocation receipt lacks inventory_sha256")
     routes = identities.get("routes")
     check_routes(routes, version.group(0), False, "allocation receipt")
+    require(identities.get("destinations") == release_destinations(version.group(0)),
+            "allocation receipt destinations must be exactly the release and catalog destinations this "
+            f"construction binds: {release_destinations(version.group(0))}")
     return {
         "synthetic": False,
         "numeric_version": version.group("numeric"),
@@ -588,6 +638,34 @@ def real_allocation(path, version, candidate, baseline_sha256):
         "allocation_receipt_sha256": sha256_bytes(data),
         "routes": routes,
     }
+
+
+def check_publication_identities(record, where):
+    """Check a tag object, its type, and a release ID: each well formed, or explicitly null before it exists."""
+    tag_object, tag_type, release_id = (record[key] for key in PUBLICATION_IDENTITIES)
+    require(tag_type is None or tag_type in ("tag", "commit"), f'{where} tag_object_type must be "tag", "commit", or null')
+    require((tag_object is None) == (tag_type is None), f"{where} tag object and type must both be present or both null")
+    require(tag_object is None or is_hex(tag_object, HEX40), f"{where} has an invalid tag object")
+    require(release_id is None or (type(release_id) is int and release_id > 0),
+            f"{where} release_id must be positive or null")
+
+
+def publication_state(path, full_version):
+    """Return the tag and release identities that a passing publication-state record observed.
+
+    The builder defines the record: exactly `schema`, `status`, `repository`, `tag_ref`, and
+    PUBLICATION_IDENTITIES as the manifest's publication block spells them, each null when that tag
+    or release does not exist at the version's release destination.
+    """
+    state, _ = load_json_file(path, "publication-state record")
+    check_keys(state, ("schema", "status", "repository", "tag_ref", *PUBLICATION_IDENTITIES), "publication-state record")
+    require(state["schema"] == PUBLICATION_STATE_SCHEMA, "unsupported publication-state schema")
+    require(state["status"] == "pass", f"publication-state record status is {state['status']!r}, not 'pass'")
+    destination = release_destinations(full_version)["release"]
+    require({"repository": state["repository"], "tag_ref": state["tag_ref"]} == destination,
+            f"publication-state record observed another destination than {destination}")
+    check_publication_identities(state, "publication-state record")
+    return {key: state[key] for key in PUBLICATION_IDENTITIES}
 
 
 # --------------------------------------------------------------------------
@@ -691,8 +769,16 @@ def toolchain_identity(env, pinned, target):
     }
 
 
+def rustflags(source, cargo_home):
+    """The rustc flags of every build, one argument each."""
+    return ["-D", "warnings", f"--remap-path-prefix={source}=/source", f"--remap-path-prefix={cargo_home}=/cargo"]
+
+
 def build_environment(source, cargo_home, target_dir, toolchain, commit_time):
-    rustflags = f"-D warnings --remap-path-prefix={source}=/source --remap-path-prefix={cargo_home}=/cargo"
+    flags = rustflags(source, cargo_home)
+    # CARGO_ENCODED_RUSTFLAGS splits only at 0x1F, so a path holding a space stays one argument;
+    # RUSTFLAGS would split it at the space.
+    require(not any("\x1f" in flag for flag in flags), "build paths must not contain the byte 0x1F")
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": os.environ.get("HOME", str(cargo_home.parent)),
@@ -701,7 +787,7 @@ def build_environment(source, cargo_home, target_dir, toolchain, commit_time):
         "CARGO_INCREMENTAL": "0",
         "CARGO_TERM_COLOR": "never",
         "RUSTUP_TOOLCHAIN": toolchain,
-        "RUSTFLAGS": rustflags,
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags),
         "SOURCE_DATE_EPOCH": str(commit_time),
         "LC_ALL": "C",
         "TZ": "UTC",
@@ -734,7 +820,7 @@ def build_runtime(source, scratch, inputs, commit_time):
             "environment": {
                 "CARGO_HOME": "fresh empty directory, remapped to /cargo",
                 "CARGO_INCREMENTAL": "0",
-                "RUSTFLAGS": "-D warnings --remap-path-prefix=<source>=/source --remap-path-prefix=<cargo-home>=/cargo",
+                "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(rustflags("<source>", "<cargo-home>")),
                 "RUSTUP_TOOLCHAIN": inputs["rust_toolchain"],
                 "SOURCE_DATE_EPOCH": str(commit_time),
                 "LC_ALL": "C",
@@ -815,8 +901,12 @@ def mcp_server_version(command, env, timeout=30):
                                   + errors.read().decode("utf-8", "replace")[-2000:])
                 buffer += chunk
             response = load_json_bytes(buffer.split(b"\n", 1)[0], "initialize response")
-            result = response.get("result") if isinstance(response, dict) else None
-            info = result.get("serverInfo") if isinstance(result, dict) else None
+            # Only a JSON-RPC result answering this request (ID 1, an integer) reports the version.
+            require(isinstance(response, dict) and response.get("jsonrpc") == "2.0"
+                    and type(response.get("id")) is int and response["id"] == 1
+                    and isinstance(response.get("result"), dict),
+                    f"runtime's first message is not a JSON-RPC 2.0 result for initialize (ID 1): {response!r:.200}")
+            info = response["result"].get("serverInfo")
             info = info if isinstance(info, dict) else {}
             require(info.get("name") == RUNTIME_NAME, f"unexpected server name {info.get('name')!r}")
             return info.get("version")
@@ -874,13 +964,14 @@ def pin_record(full_version, runtime_sha256):
     return f"{full_version} {runtime_sha256} {RUNTIME_ASSET}\n".encode("utf-8")
 
 
-def plugin_package(source_files, license_bytes, launcher, pin):
+def plugin_package(source_files, notices, launcher, pin):
     files = dict(source_files)
     require(LAUNCHER_PATH in files and PIN_PATH in files, "package source lacks the launcher or pin file")
-    require(LICENSE_PATH not in files, "package source already has a LICENSE")
+    present = sorted(set(notices) & set(files))
+    require(not present, f"package source already has {present}; the builder adds the notices")
     files[LAUNCHER_PATH] = launcher
     files[PIN_PATH] = pin
-    files[LICENSE_PATH] = license_bytes
+    files.update(notices)
     return files
 
 
@@ -1004,10 +1095,17 @@ def construct(args):
     source_record = check_candidate(repo, candidate, full_version)
     baseline_sha256 = check_baseline(args.baseline, candidate, source_record["divergence_record_sha256"], version)
     if synthetic:
+        require(args.publication_state is None, "a synthetic construction takes no --publication-state")
         allocation = synthetic_allocation(version)
     else:
         require(args.allocation_receipt is not None, "a real construction needs --allocation-receipt")
         allocation = real_allocation(args.allocation_receipt, version, candidate, baseline_sha256)
+        require(args.publication_state is not None, "a real construction needs --publication-state")
+        observed = publication_state(args.publication_state, full_version)
+        # The manifest binds null identities, which is true only while no tag or release exists.
+        require(all(value is None for value in observed.values()),
+                f"{tag_for(full_version)} or a release of it already exists ({observed}); "
+                "construct refuses to renew a unit after a tag or release exists")
     latest = None
     if args.latest_observation:
         latest = sha256_file(args.latest_observation)
@@ -1033,8 +1131,8 @@ def construct(args):
         launcher = render_launcher(builder["launcher_template"], full_version)
         pin = pin_record(full_version, runtime_sha256)
         # Package the raw-blob bytes check_candidate checked, not the build tree that build-time code could alter.
-        package_source, license_bytes, marketplace = source_record["sources"]
-        package = plugin_package(package_source, license_bytes, launcher, pin)
+        package_source, notices, marketplace = source_record["sources"]
+        package = plugin_package(package_source, notices, launcher, pin)
         account_inventory = tree_entries(package, {LAUNCHER_PATH})
         write_zip(output / names["account_zip"], account_inventory, package)
         catalog = catalog_files(marketplace, package)
@@ -1232,9 +1330,11 @@ def validate_manifest(manifest):
     check_keys(toolchain, TOOLCHAIN_KEYS, "toolchain")
     require(all(isinstance(value, str) for value in toolchain.values()), "toolchain values must be strings")
     require(toolchain["target"] == TARGET, "toolchain must record the x86_64 target")
-    rustc = toolchain["rustc"].split()
-    require(len(rustc) >= 2 and rustc[0] == "rustc" and rustc[1] == toolchain["channel"],
-            "toolchain channel disagrees with the rustc release")
+    require(toolchain["host"] == toolchain["target"], "toolchain host differs from the target")
+    for tool in ("rustc", "cargo"):
+        release = toolchain[tool].split()
+        require(len(release) >= 2 and release[0] == tool and release[1] == toolchain["channel"],
+                f"toolchain channel disagrees with the {tool} release")
     locked = build["locked_inputs"]
     check_keys(locked, ("source_tree", "cargo_lock_sha256", "construction_inputs_sha256",
                         "launcher_template_sha256"), "locked_inputs")
@@ -1252,6 +1352,17 @@ def validate_manifest(manifest):
     require(glibc is None or isinstance(glibc, str), "runtime_inputs minimum_glibc must be a string or null")
     reproduction = build["reproduction"]
     check_keys(reproduction, REPRODUCTION_KEYS, "reproduction")
+    commands = reproduction["commands"]
+    require(isinstance(commands, list) and commands
+            and all(isinstance(command, list) and command and all(isinstance(arg, str) and arg for arg in command)
+                    for command in commands),
+            "reproduction commands must be a non-empty list of non-empty lists of non-empty strings")
+    environment = reproduction["environment"]
+    require(isinstance(environment, dict) and environment
+            and all(isinstance(name, str) and name and isinstance(value, str) for name, value in environment.items()),
+            "reproduction environment must be a non-empty object of non-empty names and string values")
+    for key in ("source", "equivalence"):
+        require(isinstance(reproduction[key], str) and reproduction[key], f"reproduction {key} must be a non-empty string")
     check_keys(reproduction["host_tools"], ("cc", "ld"), "reproduction host_tools")
     for name, tool in reproduction["host_tools"].items():
         require(isinstance(tool, dict) and set(tool) == {"version", "sha256"} and isinstance(tool["version"], str)
@@ -1333,18 +1444,20 @@ def validate_manifest(manifest):
     require(is_hex(catalog["commit"], HEX40) and is_hex(catalog["tree"], HEX40), "catalog needs commit and tree IDs")
 
     publication = manifest["publication"]
-    check_keys(publication, ("repository", "tag_ref", "source_commit", "tag_object", "tag_object_type",
-                             "release_id"), "publication")
+    check_keys(publication, ("repository", "tag_ref", "source_commit", *PUBLICATION_IDENTITIES), "publication")
     require(publication["repository"] == REPOSITORY, "publication names another repository")
     require(publication["tag_ref"] == f"refs/tags/{tag_for(full_version)}", "tag_ref differs from the full version")
     require(publication["source_commit"] == manifest["candidate_commit"], "publication source is not the candidate")
-    require((publication["tag_object"] is None) == (publication["tag_object_type"] is None),
-            "tag object and type must both be present or both null")
-    require(publication["tag_object"] is None or is_hex(publication["tag_object"], HEX40), "invalid tag object")
-    release_id = publication["release_id"]
-    require(release_id is None or (type(release_id) is int and release_id > 0), "release_id must be positive or null")
+    check_publication_identities(publication, "publication")
+    # A lightweight tag ref names the source commit itself; an annotated tag is an object of its own.
+    if publication["tag_object_type"] == "commit":
+        require(publication["tag_object"] == publication["source_commit"],
+                "publication tag object of type commit must be the source commit")
+    elif publication["tag_object_type"] == "tag":
+        require(publication["tag_object"] != publication["source_commit"],
+                "publication tag object of type tag cannot be the source commit")
     if synthetic:
-        require(publication["tag_object"] is None and publication["tag_object_type"] is None and release_id is None,
+        require(all(publication[key] is None for key in PUBLICATION_IDENTITIES),
                 "a synthetic manifest has no tag object or release ID")
 
 
@@ -1448,11 +1561,20 @@ def verify_outputs(manifest, output):
                 require(sha256_bytes(body) == entry["sha256"], f"catalog commit blob {path} differs")
 
 
+def check_publication_state(manifest, path):
+    """Refuse a validated manifest whose tag and release identities differ from a passing observation."""
+    observed = publication_state(path, manifest["allocation"]["full_version"])
+    differing = [key for key in PUBLICATION_IDENTITIES if manifest["publication"][key] != observed[key]]
+    require(not differing, f"manifest publication {differing} differ from the observed publication state {observed}")
+
+
 def validate(args):
     # Every failure is a rejection: unreadable or malformed inputs refuse too, never as a traceback.
     try:
         manifest, data = load_json_file(args.manifest, "release manifest")
         validate_manifest(manifest)
+        if args.publication_state:
+            check_publication_state(manifest, args.publication_state)
         if args.outputs:
             verify_outputs(manifest, args.outputs)
     except Refusal:
@@ -1465,6 +1587,7 @@ def validate(args):
         "synthetic": manifest["allocation"]["synthetic"],
         "full_version": manifest["allocation"]["full_version"],
         "outputs_verified": bool(args.outputs),
+        "publication_state_checked": bool(args.publication_state),
     }, indent=2))
 
 
@@ -1479,12 +1602,16 @@ def main(argv=None):
     mode = build.add_mutually_exclusive_group(required=True)
     mode.add_argument("--synthetic", action="store_true", help="exercise construction; allocates nothing")
     mode.add_argument("--allocation-receipt", help="passing allocation receipt for a real version")
+    build.add_argument("--publication-state",
+                       help="passing publication-state record showing no tag or release yet (real constructions)")
     build.add_argument("--latest-observation", help="retained upstream-release-input record (comparison only)")
     build.add_argument("--output", required=True)
     build.set_defaults(handler=construct)
     check = commands.add_parser("validate", help="validate a manifest and, optionally, its outputs")
     check.add_argument("manifest")
     check.add_argument("--outputs", help="directory holding the constructed assets and catalog bundle")
+    check.add_argument("--publication-state",
+                       help="passing publication-state record whose tag and release identities the manifest must bind")
     check.set_defaults(handler=validate)
     args = parser.parse_args(argv)
     try:

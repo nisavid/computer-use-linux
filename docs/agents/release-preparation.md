@@ -134,7 +134,10 @@ source, freeze that new revision and renew affected checks/review and bindings
 before allocation. Actual allocation is a separately authorized, serialized
 operation that reobserves the inventory and retains its receipt.
 Changed exposed content keeps the old exposure and starts a new identity;
-changed unexposed content needs renewed construction/review evidence.
+changed unexposed content needs renewed construction/review evidence. Until
+reconciliation can bind an existing tag or draft (#69, for #56), the builder
+refuses renewed construction once the version's tag or any release of it,
+draft included, exists: its manifest would omit their identities.
 
 ## Construct and qualify one release unit
 

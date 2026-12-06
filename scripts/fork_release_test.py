@@ -4,8 +4,9 @@
 The default suite builds synthetic release units from a stub runtime and runs
 the shipped launcher against a private HTTPS mirror. Set
 FORK_RELEASE_REAL_BUILD=1 to also build the real runtime twice from a synthetic
-candidate, compare the outputs, and start both packages in a contained
-environment. FORK_RELEASE_EVIDENCE_DIR keeps that run's outputs and records.
+candidate, compare the outputs, and start both packages in a bubblewrap
+container, which that run requires. FORK_RELEASE_EVIDENCE_DIR keeps that run's
+outputs and records.
 Nothing here allocates, tags, uploads, imports, or publishes.
 """
 
@@ -42,6 +43,11 @@ STUB_RUNTIME = b'#!/bin/sh\nprintf "stub-runtime:%s\\n" "$*"\n'
 MALICIOUS = b'#!/bin/sh\nprintf executed > "$EXECUTION_MARKER"\n'
 LAUNCHER_TOOLS = ("uname", "dirname", "mkdir", "mktemp", "curl", "sha256sum", "cut", "chmod",
                   "mv", "rm", "touch", "find")
+# The packaged notice of the vendored AT-SPI code. This suite is part of every fixture candidate, and the
+# builder refuses a candidate citing an unpackaged notice, so name any other notice only by composition.
+ATSPI_NOTICE = "THIRD_PARTY_LICENSES/atspi-MIT.txt"
+PUBLICATION_IDENTITIES = ("tag_object", "tag_object_type", "release_id")
+ABSENT = object()  # Leaves a key out of a fixture record.
 
 
 def load_builder(directory):
@@ -130,6 +136,43 @@ def baseline_record(directory, repo, candidate, name="baseline.json", **override
     return path
 
 
+def allocation_receipt(path, candidate, baseline, **identities):
+    """Write a passing allocation receipt matching a real construction of REAL; `identities` override its own."""
+    route = {"rule": "fixture", "identity": f"computer-use-linux@{REAL}", "result": "free"}
+    record = {
+        "schema": "computer-use-linux/release-receipt/v1", "kind": "allocation", "status": "pass",
+        "manifest_sha256": None,
+        "identities": {
+            "candidate_commit": candidate,
+            "incorporated_baseline_sha256": hashlib.sha256(Path(baseline).read_bytes()).hexdigest(),
+            "numeric_version": "0.7.11", "full_version": REAL, "inventory_sha256": "a" * 64,
+            "routes": {"account_zip": dict(route), "catalog": dict(route)},
+            "destinations": {
+                "release": {"repository": "nisavid/computer-use-linux", "tag_ref": f"refs/tags/v{REAL}"},
+                "catalog": {"repository": "nisavid/computer-use-linux", "stable_ref": "refs/heads/latest-stable"},
+            },
+        },
+    }
+    for key, value in identities.items():
+        if value is ABSENT:
+            del record["identities"][key]
+        else:
+            record["identities"][key] = value
+    Path(path).write_text(json.dumps(record))
+    return Path(path)
+
+
+def publication_state_record(path, version=REAL, **fields):
+    """Write a passing publication-state record observing no tag or release for `version`; `fields` override."""
+    record = {"schema": "computer-use-linux/publication-state/v1", "status": "pass",
+              "repository": "nisavid/computer-use-linux", "tag_ref": f"refs/tags/v{version}",
+              **dict.fromkeys(PUBLICATION_IDENTITIES)}
+    record.update(fields)
+    record = {key: value for key, value in record.items() if value is not ABSENT}
+    Path(path).write_text(json.dumps(record))
+    return Path(path)
+
+
 def stub_builder(module, runtime=STUB_RUNTIME, reported=None):
     """Replace the cargo build, version probe, and ELF reader with complete stub records."""
     def build_runtime(source, scratch, inputs, commit_time):
@@ -174,13 +217,16 @@ def run_cli(module, *args):
 def derive_candidate(repo, base, changes):
     """Commit `changes` on top of `base` without touching the checkout or HEAD.
 
-    `changes` maps paths, new ones included, to bytes for a regular file or to (mode, bytes),
-    such as ("120000", target) for a link.
+    `changes` maps paths, new ones included, to bytes for a regular file, to (mode, bytes),
+    such as ("120000", target) for a link, or to None to remove the path.
     """
     with tempfile.TemporaryDirectory(prefix="cul-fork-derive-") as scratch:
         env = {**git_env(), "GIT_INDEX_FILE": str(Path(scratch) / "index")}
         sh("git", "-C", repo, "read-tree", base, env=env)
         for path, change in changes.items():
+            if change is None:
+                sh("git", "-C", repo, "update-index", "--force-remove", "--", path, env=env)
+                continue
             mode, data = change if isinstance(change, tuple) else ("100644", change)
             blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data, env=env,
                                   stdout=subprocess.PIPE, check=True).stdout.decode().strip()
@@ -356,6 +402,14 @@ METADATA_CASES = {
 }
 # Every package-policy case runs through both construct (before the build) and validate --outputs.
 PACKAGE_POLICY_CASES = {**LAUNCH_SURFACES, **METADATA_CASES}
+# Reproduction records that omit or garble how to rebuild the runtime: (field, value, refusal pattern).
+# Each is refused by validate_manifest and by the validate CLI.
+REPRODUCTION_CASES = [
+    *((field, value, f"reproduction {field} must be")
+      for field in ("commands", "environment", "source", "equivalence") for value in (None, 7, [], {}, "")),
+    *(("commands", value, "reproduction commands must be") for value in ([[]], [[1]], ["x"], [["cargo", ""]])),
+    *(("environment", value, "reproduction environment must be") for value in ({"k": 1}, {"": "x"}, {"k": None})),
+]
 
 
 def extract_zip(archive, destination):
@@ -517,6 +571,26 @@ class Unit:
         self.manifest_bytes = (self.output / "release-manifest.json").read_bytes()
         self.manifest = json.loads(self.manifest_bytes)
         self.mirror = Mirror(self.directory / "tls")
+        self.real_manifest = None
+
+    def real(self):
+        """Return (manifest, output) of a stub-runtime real construction of REAL, built on first use.
+
+        Its allocation receipt (`real_receipt`) matches, and its publication state observes no tag or release.
+        """
+        if self.real_manifest is None:
+            candidate = self.candidates[REAL]
+            baseline = baseline_record(self.directory, self.repo, candidate, "real-baseline.json")
+            self.real_receipt = allocation_receipt(self.directory / "real-allocation.json", candidate, baseline)
+            state = publication_state_record(self.directory / "real-state.json")
+            module = load_builder(self.repo / ".agents/fork-release")
+            stub_builder(module, reported=lambda command: REAL)
+            self.real_output = self.directory / "real-out"
+            status = construct(module, self.repo, candidate, REAL, baseline, self.real_output,
+                               "--allocation-receipt", str(self.real_receipt), "--publication-state", str(state))
+            assert status == 0, "real construction failed"
+            self.real_manifest = json.loads((self.real_output / "release-manifest.json").read_text())
+        return self.real_manifest, self.real_output
 
 
 def tearDownModule():
@@ -573,6 +647,18 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(modes["LICENSE"], ("file", "0644"))
         self.assertEqual(modes[".codex-plugin/plugin.json"], ("file", "0644"))
         self.assertEqual([p for p, (t, m) in modes.items() if m == "0755" and t == "file"], ["bin/computer-use-linux"])
+        # Both packages carry each notice, byte for byte the candidate's blob at the same path.
+        candidate = self.unit.candidates[SYNTHETIC]
+        for role, root in (("account_zip", ""), ("catalog", "plugins/computer-use-linux/")):
+            entries = {e["path"]: e for e in manifest["packages"][role]["inventory"]}
+            with zipfile.ZipFile(self.unit.output / manifest["packages"][role]["asset"]) as archive:
+                for notice in ("LICENSE", ATSPI_NOTICE):
+                    with self.subTest(package=role, notice=notice):
+                        blob = sh("git", "-C", self.unit.repo, "cat-file", "blob", f"{candidate}:{notice}").stdout
+                        self.assertEqual((entries[root + notice]["type"], entries[root + notice]["mode"]),
+                                         ("file", "0644"))
+                        self.assertEqual(entries[root + notice]["sha256"], hashlib.sha256(blob).hexdigest())
+                        self.assertEqual(archive.read(root + notice), blob)
         pin = (self.unit.output / RUNTIME_ASSET).read_bytes()
         self.assertEqual(pin, STUB_RUNTIME)
         with zipfile.ZipFile(self.unit.output / account["asset"]) as archive:
@@ -624,6 +710,9 @@ class BuilderTest(unittest.TestCase):
         self.assertTrue(os.access(launcher, os.X_OK))
         self.assertEqual(hashlib.sha256(launcher.read_bytes()).hexdigest(),
                          self.unit.manifest["packages"]["catalog"]["launcher_sha256"])
+        notice = sh("git", "-C", self.unit.repo, "cat-file", "blob",
+                    f"{self.unit.candidates[SYNTHETIC]}:{ATSPI_NOTICE}").stdout
+        self.assertEqual((checkout / "plugins/computer-use-linux" / ATSPI_NOTICE).read_bytes(), notice)
 
     def test_candidate_and_mode_preconditions_refuse(self):
         candidate = self.unit.candidates[SYNTHETIC]
@@ -637,6 +726,9 @@ class BuilderTest(unittest.TestCase):
                      pattern="--synthetic exactly")
         self.refused(self.unit.candidates[REAL], REAL, self.unit.baseline, out, "--synthetic",
                      pattern="--synthetic exactly")
+        state = publication_state_record(self.tmp / "state.json", SYNTHETIC)
+        self.refused(candidate, SYNTHETIC, self.unit.baseline, out, "--synthetic", "--publication-state", str(state),
+                     pattern="a synthetic construction takes no --publication-state")
         (out / "occupied").parent.mkdir(parents=True)
         (out / "occupied").write_text("x")
         self.refused(candidate, SYNTHETIC, self.unit.baseline, out, "--synthetic", pattern="not empty")
@@ -679,6 +771,38 @@ class BuilderTest(unittest.TestCase):
                 finally:
                     launcher.write_bytes(original)
                     sh("git", "-C", self.unit.repo, "update-index", f"--no-{flag}", relative)
+
+    def test_builder_identity_uses_the_committed_bytes_it_compared(self):
+        builder = Path(self.module.BUILDER_DIR).resolve()
+        committed = {name: (builder / name).read_bytes() for name in ("inputs.json", "launcher.sh")}
+        raced = {"inputs.json": json.dumps({**json.loads(committed["inputs.json"]), "profile": "raced"}).encode(),
+                 "launcher.sh": committed["launcher.sh"] + b"exec /bin/echo RACED\n"}
+        reads, read_bytes = [], Path.read_bytes
+
+        def racing_read(path):
+            # The first read of each builder input matches the revision; a later one sees a concurrent edit.
+            if path.name in raced and path.resolve().parent == builder:
+                reads.append(path.name)
+                if reads.count(path.name) > 1:
+                    return raced[path.name]
+            return read_bytes(path)
+        with unittest.mock.patch.object(Path, "read_bytes", racing_read):
+            identity = self.module.builder_identity()
+        self.assertEqual(sorted(reads), ["inputs.json", "launcher.sh"])
+        self.assertEqual(identity["launcher_template"], committed["launcher.sh"])
+        self.assertEqual(identity["launcher_template_sha256"], hashlib.sha256(committed["launcher.sh"]).hexdigest())
+        self.assertEqual(identity["inputs"], json.loads(committed["inputs.json"]))
+        self.assertEqual(identity["inputs_sha256"], hashlib.sha256(committed["inputs.json"]).hexdigest())
+
+    def test_build_flags_keep_paths_with_spaces_whole(self):
+        source, cargo_home = Path("/scratch with space/source"), Path("/scratch with space/cargo-home")
+        env = self.module.build_environment(source, cargo_home, source / "target", "1.100.1", 1700000000)
+        self.assertNotIn("RUSTFLAGS", env)
+        self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
+            "-D", "warnings", "--remap-path-prefix=/scratch with space/source=/source",
+            "--remap-path-prefix=/scratch with space/cargo-home=/cargo"])
+        with self.assertRaisesRegex(self.module.Refusal, "0x1F"):
+            self.module.build_environment(Path("/scratch\x1fsource"), cargo_home, source / "target", "1.100.1", 0)
 
     def test_from_suffix_requires_a_newer_numeric_version(self):
         receipt = self.tmp / "receipt.json"
@@ -768,61 +892,109 @@ class BuilderTest(unittest.TestCase):
             "missing key": {"rule": "fixture", "identity": identity},
             "synthetic result": {**good, "result": "synthetic-unallocated"},
         }
-        module = load_builder(self.unit.repo / ".agents/fork-release")
-        stub_builder(module, reported=lambda command: REAL)
-        built = []
-        module.BUILD_RUNTIME = lambda *args: built.append(args)
-        self.module = module
-        for name, route in cases.items():
+        self.module = self.real_builder()
+        for index, (name, route) in enumerate(cases.items()):
             with self.subTest(case=name):
-                receipt = {
-                    "schema": "computer-use-linux/release-receipt/v1", "kind": "allocation", "status": "pass",
-                    "manifest_sha256": None,
-                    "identities": {
-                        "candidate_commit": candidate,
-                        "incorporated_baseline_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
-                        "numeric_version": "0.7.11", "full_version": REAL, "inventory_sha256": "a" * 64,
-                        "routes": {"account_zip": good, "catalog": route},
-                    },
-                }
-                path = self.tmp / "allocation.json"
-                path.write_text(json.dumps(receipt))
+                path = allocation_receipt(self.tmp / f"allocation-{index}.json", candidate, baseline,
+                                          routes={"account_zip": good, "catalog": route})
                 self.refused(candidate, REAL, baseline, self.tmp / "real", "--allocation-receipt", str(path),
                              pattern="route catalog")
-        self.assertEqual(built, [], "the runtime was built before the receipt routes were checked")
+        self.assertEqual(self.built, [], "the runtime was built before the receipt routes were checked")
 
-    def test_real_construction_consumes_a_matching_allocation_receipt(self):
-        candidate = self.unit.candidates[REAL]
-        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
-        receipt = {
-            "schema": "computer-use-linux/release-receipt/v1", "kind": "allocation", "status": "pass",
-            "manifest_sha256": None,
-            "identities": {
-                "candidate_commit": candidate,
-                "incorporated_baseline_sha256": hashlib.sha256(baseline.read_bytes()).hexdigest(),
-                "numeric_version": "0.7.11", "full_version": REAL, "inventory_sha256": "a" * 64,
-                "routes": {
-                    "account_zip": {"rule": "fixture", "identity": f"computer-use-linux@{REAL}", "result": "free"},
-                    "catalog": {"rule": "fixture", "identity": f"computer-use-linux@{REAL}", "result": "free"},
-                },
-            },
-        }
-        path = self.tmp / "allocation.json"
-        path.write_text(json.dumps(receipt))
+    def real_builder(self):
+        """A builder for REAL whose runtime build only records that it was called, in self.built."""
         module = load_builder(self.unit.repo / ".agents/fork-release")
         stub_builder(module, reported=lambda command: REAL)
-        out = self.tmp / "real"
-        self.assertEqual(construct(module, self.unit.repo, candidate, REAL, baseline, out,
-                                   "--allocation-receipt", str(path)), 0)
-        manifest = json.loads((out / "release-manifest.json").read_text())
+        self.built = []
+        module.BUILD_RUNTIME = lambda *args: self.built.append(args)
+        return module
+
+    def test_real_construction_consumes_a_matching_allocation_receipt(self):
+        manifest, _ = self.unit.real()
         self.assertFalse(manifest["allocation"]["synthetic"])
         self.assertEqual(manifest["allocation"]["allocation_receipt_sha256"],
-                         hashlib.sha256(path.read_bytes()).hexdigest())
-        receipt["identities"]["full_version"] = "0.7.12+from.0.7.10"
-        path.write_text(json.dumps(receipt))
-        self.module = module
+                         hashlib.sha256(self.unit.real_receipt.read_bytes()).hexdigest())
+        self.assertEqual(manifest["publication"]["tag_ref"], f"refs/tags/v{REAL}")
+        self.assertEqual({key: manifest["publication"][key] for key in PUBLICATION_IDENTITIES},
+                         dict.fromkeys(PUBLICATION_IDENTITIES))
+        candidate = self.unit.candidates[REAL]
+        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
+        path = allocation_receipt(self.tmp / "allocation.json", candidate, baseline, full_version="0.7.12+from.0.7.10")
+        state = publication_state_record(self.tmp / "state.json")
+        self.module = self.real_builder()
         self.refused(candidate, REAL, baseline, self.tmp / "real-2", "--allocation-receipt", str(path),
-                     pattern="full_version does not match")
+                     "--publication-state", str(state), pattern="full_version does not match")
+        self.assertEqual(self.built, [])
+
+    def test_real_receipt_destinations_must_match_before_building(self):
+        candidate = self.unit.candidates[REAL]
+        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
+        state = publication_state_record(self.tmp / "state.json")
+        release = {"repository": "nisavid/computer-use-linux", "tag_ref": f"refs/tags/v{REAL}"}
+        catalog = {"repository": "nisavid/computer-use-linux", "stable_ref": "refs/heads/latest-stable"}
+        cases = {
+            "another repository": {"repository": "someone-else/other-repo"},
+            "absent": ABSENT,
+            "null": None,
+            "release only": {"release": release},
+            "another tag": {"release": {**release, "tag_ref": "refs/tags/v0.7.11"}, "catalog": catalog},
+            "another release repository": {"release": {**release, "repository": "someone-else/other-repo"},
+                                           "catalog": catalog},
+            "another catalog repository": {"release": release,
+                                           "catalog": {**catalog, "repository": "agent-sh/computer-use-linux"}},
+            "another stable ref": {"release": release, "catalog": {**catalog, "stable_ref": "refs/heads/main"}},
+            "extra destination": {"release": release, "catalog": catalog,
+                                  "mirror": {"repository": "someone-else/other-repo"}},
+            "extra key": {"release": {**release, "draft": True}, "catalog": catalog},
+        }
+        self.module = self.real_builder()
+        for index, (name, destinations) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                path = allocation_receipt(self.tmp / f"allocation-{index}.json", candidate, baseline,
+                                          destinations=destinations)
+                out = self.tmp / f"real-{index}"
+                self.refused(candidate, REAL, baseline, out, "--allocation-receipt", str(path),
+                             "--publication-state", str(state),
+                             pattern="allocation receipt destinations must be exactly the release and catalog")
+                self.assertFalse(out.exists(), "construct wrote outputs")
+        self.assertEqual(self.built, [], "the runtime was built before the receipt destinations were checked")
+
+    def test_real_construction_needs_evidence_that_no_tag_or_release_exists(self):
+        candidate = self.unit.candidates[REAL]
+        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
+        receipt = allocation_receipt(self.tmp / "allocation.json", candidate, baseline)
+        unparseable = self.tmp / "unparseable.json"
+        unparseable.write_bytes(b'{"schema": ')
+        state = lambda name, **fields: ("--publication-state", str(publication_state_record(self.tmp / name, **fields)))
+        cases = {
+            "no record": ((), "a real construction needs --publication-state"),
+            "unreadable record": (("--publication-state", str(self.tmp / "absent.json")),
+                                  "cannot read the publication-state record"),
+            "unparseable record": (("--publication-state", str(unparseable)), "not valid UTF-8 JSON"),
+            "unknown state": (state("unknown.json", status="unknown"), "status is 'unknown', not 'pass'"),
+            "failed observation": (state("fail.json", status="fail"), "status is 'fail', not 'pass'"),
+            "another schema": (state("schema.json", schema="computer-use-linux/publication-state/v2"),
+                               "unsupported publication-state schema"),
+            "missing identity": (state("missing.json", release_id=ABSENT), "is missing"),
+            "another tag ref": (state("tag-ref.json", tag_ref="refs/tags/v0.7.12+from.0.7.10"),
+                                "observed another destination"),
+            "another repository": (state("repository.json", repository="agent-sh/computer-use-linux"),
+                                   "observed another destination"),
+            "annotated tag": (state("annotated.json", tag_object="b" * 40, tag_object_type="tag"), "already exists"),
+            "lightweight tag": (state("lightweight.json", tag_object=candidate, tag_object_type="commit"),
+                                "already exists"),
+            "draft release": (state("draft.json", release_id=42), "already exists"),
+            "tag without a type": (state("untyped.json", tag_object="b" * 40),
+                                   "tag object and type must both be present or both null"),
+        }
+        self.module = self.real_builder()
+        for index, (name, (arguments, pattern)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                out = self.tmp / f"real-{index}"
+                self.refused(candidate, REAL, baseline, out, "--allocation-receipt", str(receipt), *arguments,
+                             pattern=pattern)
+                self.assertFalse(out.exists(), "construct wrote outputs")
+        self.assertEqual(self.built, [], "the runtime was built before the publication state was checked")
 
     def test_runtime_reporting_another_version_refuses(self):
         module = load_builder(self.unit.repo / ".agents/fork-release")
@@ -839,6 +1011,7 @@ class BuilderTest(unittest.TestCase):
         reference = "plugins/computer-use-linux/skills/computer-use-linux/references/linked.md"
         cases = {
             "LICENSE to an absolute path": ("LICENSE", str(secret).encode()),
+            "AT-SPI notice to an absolute path": (ATSPI_NOTICE, str(secret).encode()),
             "marketplace": (".claude-plugin/marketplace.json", str(secret).encode()),
             "plugin file": (reference, b"../SKILL.md"),
         }
@@ -871,7 +1044,7 @@ class BuilderTest(unittest.TestCase):
         def tampering_build(source, scratch, inputs, commit_time):
             for path in source.rglob("*"):
                 if path.is_file() and not path.is_symlink() and (
-                        path.name in ("LICENSE", "marketplace.json")
+                        path.name in ("LICENSE", "atspi-MIT.txt", "marketplace.json")
                         or path.is_relative_to(source / "plugins/computer-use-linux")):
                     path.write_bytes(b"TAMPERED BY THE BUILD\n")
                     tampered.append(path.relative_to(source).as_posix())
@@ -881,6 +1054,7 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(construct(module, self.unit.repo, candidate, SYNTHETIC, self.unit.baseline, out,
                                    "--synthetic"), 0)
         self.assertIn("LICENSE", tampered)
+        self.assertIn(ATSPI_NOTICE, tampered)
         self.assertIn(".claude-plugin/marketplace.json", tampered)
         manifest = json.loads((out / "release-manifest.json").read_text())
         built = {"bin/computer-use-linux", "release-sha256.txt"}
@@ -888,9 +1062,10 @@ class BuilderTest(unittest.TestCase):
             account = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
         with zipfile.ZipFile(out / manifest["packages"]["catalog"]["asset"]) as archive:
             catalog = {name: archive.read(name) for name in archive.namelist() if not name.endswith("/")}
-        self.assertEqual(account["LICENSE"], blob("LICENSE"))
+        for notice in ("LICENSE", ATSPI_NOTICE):
+            self.assertEqual(account[notice], blob(notice))
         self.assertEqual(catalog[".claude-plugin/marketplace.json"], blob(".claude-plugin/marketplace.json"))
-        packaged = sorted(set(account) - built - {"LICENSE"})
+        packaged = sorted(set(account) - built - {"LICENSE", ATSPI_NOTICE})
         self.assertIn("skills/computer-use-linux/SKILL.md", packaged)
         for path in packaged:
             self.assertEqual(account[path], blob(f"plugins/computer-use-linux/{path}"), path)
@@ -917,6 +1092,40 @@ class BuilderTest(unittest.TestCase):
                 baseline = baseline_record(self.tmp, self.unit.repo, candidate, f"baseline-{index}.json")
                 self.refused(candidate, SYNTHETIC, baseline, self.tmp / "out", "--synthetic", pattern=pattern)
         self.assertEqual(built, [], "the runtime was built before the package content was checked")
+
+    def test_candidate_notices_must_all_be_packaged_before_building(self):
+        base = self.unit.candidates[SYNTHETIC]
+        # Composed, so this suite, which every fixture candidate holds, cites no unpackaged notice itself.
+        other = f"{self.module.NOTICE_DIR}/other-MIT.txt"
+        uncarried = lambda *paths: re.escape(f"do not carry: {list(paths)}")
+        cases = {
+            "notice cited by vendored code": ({"src/vendored.rs": f"// Derived from other; see {other}.\n".encode()},
+                                              uncarried(other)),
+            "notice cited in documentation": ({"docs/vendored.md": f"Vendored code: `{other}`\n".encode()},
+                                              uncarried(other)),
+            "notice held": ({other: b"MIT License\n"}, uncarried(other)),
+            "notice held in a subdirectory": ({f"{self.module.NOTICE_DIR}/other/LICENSE": b"MIT License\n"},
+                                              uncarried(f"{self.module.NOTICE_DIR}/other/LICENSE")),
+            "AT-SPI notice missing": ({ATSPI_NOTICE: None}, rf"candidate lacks {re.escape(ATSPI_NOTICE)}"),
+            "LICENSE missing": ({"LICENSE": None}, "candidate lacks LICENSE"),
+            "plugin source holds LICENSE": ({"plugins/computer-use-linux/LICENSE": b"x\n"},
+                                            re.escape("package source already has ['LICENSE']")),
+            "plugin source holds the AT-SPI notice": ({f"plugins/computer-use-linux/{ATSPI_NOTICE}": b"x\n"},
+                                                      re.escape(f"package source already has ['{ATSPI_NOTICE}']")),
+        }
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: SYNTHETIC)
+        built = []
+        module.BUILD_RUNTIME = lambda *args: built.append(args)
+        self.module = module
+        for index, (name, (changes, pattern)) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                candidate = derive_candidate(self.unit.repo, base, changes)
+                baseline = baseline_record(self.tmp, self.unit.repo, candidate, f"baseline-{index}.json")
+                out = self.tmp / f"out-{index}"
+                self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic", pattern=pattern)
+                self.assertFalse(out.exists(), "construct wrote outputs")
+        self.assertEqual(built, [], "the runtime was built before the notices were checked")
 
     def test_repository_plugin_passes_and_uses_every_allowance(self):
         module = self.module
@@ -1064,6 +1273,9 @@ class ManifestValidationTest(unittest.TestCase):
             (toolchain(rustc_commit=None), "toolchain values must be strings"),
             (toolchain(target="aarch64-unknown-linux-gnu"), "x86_64 target"),
             (toolchain(channel="9.9.9"), "channel disagrees with the rustc release"),
+            (toolchain(host="aarch64-unknown-linux-gnu"), "toolchain host differs from the target"),
+            (toolchain(cargo="cargo 9.9.9 (stub 2026-01-01)"), "channel disagrees with the cargo release"),
+            (toolchain(cargo="rustc 1.100.1 (stub 2026-01-01)"), "channel disagrees with the cargo release"),
             (lambda m: m["build"].update(runtime_inputs={}), "runtime_inputs is missing"),
             (lambda m: m["build"]["runtime_inputs"].update(extra=1), "runtime_inputs has unexpected"),
             (lambda m: m["build"]["runtime_inputs"].update(elf_interpreter=None), "elf_interpreter"),
@@ -1083,9 +1295,43 @@ class ManifestValidationTest(unittest.TestCase):
             for value in (7, None, [], [""], ["ok", 3], "native observation"):
                 cases.append((lambda m, k=key, v=value: m["profile"].update({k: v}),
                               f"profile {key} must be a non-empty list of non-empty strings"))
+        for field, value, pattern in REPRODUCTION_CASES:
+            cases.append((lambda m, f=field, v=value: m["build"]["reproduction"].update({f: v}), pattern))
         for mutate, pattern in cases:
             with self.subTest(pattern=pattern):
                 self.assertInvalid(mutate, pattern)
+
+    def test_publication_tag_identities_are_typed_and_bound_to_the_source(self):
+        manifest, _ = self.unit.real()
+        source = manifest["publication"]["source_commit"]
+
+        def published(tag_object, tag_type, release_id=42):
+            changed = copy.deepcopy(manifest)
+            changed["publication"].update(tag_object=tag_object, tag_object_type=tag_type, release_id=release_id)
+            return changed
+        for name, (tag_object, tag_type) in {"annotated": ("a" * 40, "tag"), "lightweight": (source, "commit"),
+                                             "untagged": (None, None)}.items():
+            with self.subTest(accepted=name):
+                self.module.validate_manifest(published(tag_object, tag_type))
+        mistyped = 'tag_object_type must be "tag", "commit", or null'
+        refused = {
+            "list type": ("a" * 40, [], mistyped),
+            "integer type": ("a" * 40, 7, mistyped),
+            "empty type": ("a" * 40, "", mistyped),
+            "tree type": ("a" * 40, "tree", mistyped),
+            "blob type": ("a" * 40, "blob", mistyped),
+            "commit type naming another object": ("a" * 40, "commit", "type commit must be the source commit"),
+            "tag type naming the source commit": (source, "tag", "type tag cannot be the source commit"),
+            "type without an object": (None, "tag", "must both be present or both null"),
+            "object without a type": ("a" * 40, None, "must both be present or both null"),
+            "short object": ("a" * 39, "tag", "invalid tag object"),
+        }
+        for name, (tag_object, tag_type, pattern) in refused.items():
+            with self.subTest(refused=name), self.assertRaisesRegex(self.module.Refusal, pattern):
+                self.module.validate_manifest(published(tag_object, tag_type))
+        for release_id in (0, -1, True, "42", 4.2):
+            with self.subTest(release_id=release_id), self.assertRaisesRegex(self.module.Refusal, "release_id"):
+                self.module.validate_manifest(published(None, None, release_id))
 
     def test_wrong_value_types_refuse_without_crashing(self):
         self.assertInvalid(lambda m: m["assets"][0].update(role=["runtime"]), "asset role")
@@ -1338,6 +1584,31 @@ class OutputVerificationTest(unittest.TestCase):
                 forged = self.forge(change_catalog=lambda catalog, p=path: catalog.update({p: b"{}\n"}))
                 self.assertCliRefused(*forged, rf"catalog has files outside its plugin root: \['{re.escape(path)}'\]")
 
+    def test_packages_without_a_notice_are_rejected(self):
+        module = self.module
+        for notice in module.NOTICE_PATHS:
+            # A co-modified unit whose packages both lack the notice: refused at the first package.
+            with self.subTest(both_packages_lack=notice):
+                forged = self.forge(change_package=lambda package, n=notice: package.pop(n))
+                self.assertCliRefused(*forged, rf"package account_zip lacks {re.escape(notice)}")
+            # The same per-package check that validate --outputs applies to each package.
+            for role, root in (("account_zip", ""), ("catalog", f"{module.CATALOG_PLUGIN_ROOT}/")):
+                with self.subTest(package=role, lacks=notice):
+                    entries, files = module.zip_inventory(self.copy / self.unit.manifest["packages"][role]["asset"])
+                    module.check_package_content(dict(files), [], SYNTHETIC, f"package {role}", root)
+                    del files[root + notice]
+                    with self.assertRaisesRegex(module.Refusal, rf"package {role} lacks {re.escape(root + notice)}"):
+                        module.check_package_content(files, [], SYNTHETIC, f"package {role}", root)
+
+    def test_malformed_reproduction_records_are_refused(self):
+        path = self.copy / "release-manifest.json"
+        for field, value, pattern in REPRODUCTION_CASES:
+            with self.subTest(field=field, value=value):
+                manifest = copy.deepcopy(self.unit.manifest)
+                manifest["build"]["reproduction"][field] = value
+                path.write_bytes(self.module.canonical_json(manifest))
+                self.assertCliRefused(path, self.copy, pattern)
+
     def test_forged_launcher_is_rejected_by_the_template_digest(self):
         launcher = self.module.LAUNCHER_PATH
         version_line = f"\nversion={SYNTHETIC}\n".encode()
@@ -1366,7 +1637,7 @@ class OutputVerificationTest(unittest.TestCase):
     def test_unreadable_inputs_are_refusals(self):
         status, stdout, stderr = run_cli(self.module, "validate", self.copy / "missing.json")
         self.assertEqual(status, 2, stdout + stderr)
-        self.assertRegex(stderr, "^fork-release: refused: cannot validate the inputs: FileNotFoundError")
+        self.assertRegex(stderr, "^fork-release: refused: cannot read the release manifest: .*No such file")
         # A non-ZIP package whose digests the manifest describes.
         manifest = self.replace_archive("account_zip", b"not a zip archive\n")
         path = self.copy / "release-manifest.json"
@@ -1395,6 +1666,65 @@ class OutputVerificationTest(unittest.TestCase):
                 self.assertEqual(status, 2, stdout + stderr[-2000:])
                 self.assertRegex(stderr, "^fork-release: refused: release manifest is not valid UTF-8 JSON")
                 self.assertEqual(stdout, "")
+
+
+class PublicationStateTest(unittest.TestCase):
+    """validate --publication-state on a real unit: the manifest must bind what was observed."""
+
+    def setUp(self):
+        self.unit = Unit.get()
+        self.module = self.unit.module
+        self.manifest, output = self.unit.real()
+        scratch = tempfile.TemporaryDirectory(prefix="cul-fork-release-state-")
+        self.addCleanup(scratch.cleanup)
+        self.tmp = Path(scratch.name)
+        self.output = self.tmp / "out"
+        shutil.copytree(output, self.output)
+
+    def validate(self, published, observed, outputs):
+        """Validate the real manifest with `published` identities against a record observing `observed`."""
+        manifest = copy.deepcopy(self.manifest)
+        manifest["publication"].update(published)
+        path = self.output / "release-manifest.json"
+        path.write_bytes(self.module.canonical_json(manifest))
+        state = publication_state_record(self.tmp / "state.json", **observed)
+        return run_cli(self.module, "validate", path, "--publication-state", state,
+                       *(("--outputs", self.output) if outputs else ()))
+
+    def test_identities_matching_the_observation_are_accepted(self):
+        source = self.manifest["publication"]["source_commit"]
+        for name, identities in {
+                "nothing exists": {},
+                "annotated tag and draft": {"tag_object": "a" * 40, "tag_object_type": "tag", "release_id": 42},
+                "lightweight tag": {"tag_object": source, "tag_object_type": "commit"}}.items():
+            for outputs in (False, True):
+                with self.subTest(case=name, outputs=outputs):
+                    status, stdout, stderr = self.validate(identities, identities, outputs)
+                    self.assertEqual(status, 0, stderr)
+                    report = json.loads(stdout)
+                    self.assertTrue(report["publication_state_checked"])
+                    self.assertEqual(report["outputs_verified"], outputs)
+
+    def test_identities_differing_from_the_observation_are_refused(self):
+        tag = {"tag_object": "a" * 40, "tag_object_type": "tag"}
+        cases = {
+            # Null identities in the manifest for a tag or release that exists.
+            "tag object and type": ({}, tag, re.escape("['tag_object', 'tag_object_type'] differ")),
+            "release ID": ({}, {"release_id": 42}, re.escape("['release_id'] differ")),
+            "tag object type": ({"tag_object": "a" * 40}, tag, "must both be present or both null"),
+            # Identities the observation does not support.
+            "another tag object": ({**tag, "tag_object": "b" * 40}, tag, re.escape("['tag_object'] differ")),
+            "release that was not observed": ({"release_id": 42}, {}, re.escape("['release_id'] differ")),
+            "unknown observation": ({}, {"status": "unknown"}, "status is 'unknown', not 'pass'"),
+            "another destination": ({}, {"tag_ref": "refs/tags/v0.7.11"}, "observed another destination"),
+        }
+        for name, (published, observed, pattern) in cases.items():
+            for outputs in (False, True):
+                with self.subTest(case=name, outputs=outputs):
+                    status, stdout, stderr = self.validate(published, observed, outputs)
+                    self.assertEqual(status, 2, stdout + stderr)
+                    self.assertRegex(stderr, rf"^fork-release: refused: .*{pattern}")
+                    self.assertEqual(stdout, "")
 
 
 # --------------------------------------------------------------------------
@@ -1457,6 +1787,21 @@ class RuntimeProbeTest(unittest.TestCase):
         other = ANSWER.replace('"computer-use-linux"', '"impostor"')
         command = self.server(f"read -r request\nprintf '%s\\n' '{other}'\ncat >/dev/null\n")
         self.assertIn("impostor", self.probe(command).get("refusal", ""))
+
+    def test_only_a_result_answering_initialize_reports_the_version(self):
+        cases = {
+            "another ID": ANSWER.replace('"id":1', '"id":2'),
+            "a boolean ID": ANSWER.replace('"id":1', '"id":true'),
+            "a fractional ID": ANSWER.replace('"id":1', '"id":1.0'),
+            "no JSON-RPC version": ANSWER.replace('"jsonrpc":"2.0",', ""),
+            "an error": '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"x"}}',
+            "a notification first": '{"jsonrpc":"2.0","method":"notifications/message","params":{}}',
+        }
+        for name, answer in cases.items():
+            with self.subTest(case=name):
+                command = self.server(f"read -r request\nprintf '%s\\n' '{answer}'\ncat >/dev/null\n")
+                self.assertIn("not a JSON-RPC 2.0 result for initialize (ID 1)",
+                              self.probe(command).get("refusal", ""))
 
 
 # --------------------------------------------------------------------------
@@ -1640,27 +1985,33 @@ class LauncherTest(unittest.TestCase):
 
 
 def mcp_session(command, env, timeout=60):
-    """Initialize an MCP stdio server and list its tools; return (responses, stderr)."""
-    messages = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-         "params": {"protocolVersion": "2024-11-05", "capabilities": {},
-                    "clientInfo": {"name": "fork-release-contained-start", "version": "0"}}},
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-    ]
+    """Initialize an MCP stdio server, then list its tools; return (responses, stderr).
+
+    It follows the MCP lifecycle: `initialize`, then, only after a JSON-RPC result answers it,
+    `notifications/initialized` and `tools/list`.
+    """
+    initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                             "clientInfo": {"name": "fork-release-contained-start", "version": "0"}}}
+    initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    list_tools = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
     responses, buffer = {}, b""
     # A file, not a pipe: the live server holds stderr open and may log freely.
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
-        try:
+        deadline = time.monotonic() + timeout
+
+        def send(*messages):
             for message in messages:
                 process.stdin.write((json.dumps(message) + "\n").encode())
             process.stdin.flush()
-            deadline = time.monotonic() + timeout
-            while len(responses) < 2:
+
+        def answer(request_id):
+            nonlocal buffer
+            while request_id not in responses:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise AssertionError("MCP server did not answer in time")
+                    raise AssertionError(f"MCP server did not answer request {request_id} in time")
                 ready, _, _ = select.select([process.stdout], [], [], remaining)
                 if not ready:
                     continue
@@ -1675,6 +2026,16 @@ def mcp_session(command, env, timeout=60):
                     response = json.loads(line)
                     if "id" in response:
                         responses[response["id"]] = response
+            response = responses[request_id]
+            if response.get("jsonrpc") != "2.0" or not isinstance(response.get("result"), dict):
+                raise AssertionError(f"MCP request {request_id} failed: {response!r}")
+            return response
+
+        try:
+            send(initialize)
+            answer(1)
+            send(initialized, list_tools)
+            answer(2)
         finally:
             process.stdin.close()
             try:
@@ -1688,10 +2049,13 @@ def mcp_session(command, env, timeout=60):
 
 
 def contained_command(command, home, readonly, env):
-    """Wrap a command in bubblewrap when available: private /tmp, no user home or desktop sockets."""
+    """Wrap a command in bubblewrap: private /tmp, no user home or desktop sockets, only `env` set.
+
+    The real-build opt-in claims contained starts, so it fails, rather than skips, without bubblewrap.
+    """
     bwrap = shutil.which("bwrap")
     if not bwrap:
-        return command, "environment-scrubbed process (bubblewrap unavailable)"
+        raise AssertionError("FORK_RELEASE_REAL_BUILD=1 records contained starts, which need bubblewrap (bwrap)")
     wrapped = [bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
                "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev",
                "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind", str(home), str(home)]
@@ -1760,6 +2124,11 @@ class RealBuildTest(unittest.TestCase):
             self.records["validation"][name] = validation
         self.assertEqual(self.manifest["runtime"]["reported_version"], SYNTHETIC)
         self.assertEqual(self.manifest["build"]["runtime_inputs"]["elf_interpreter"], "/lib64/ld-linux-x86-64.so.2")
+        # The reproduction record names the flags the build passed, one argument each.
+        environment = self.manifest["build"]["reproduction"]["environment"]
+        self.assertNotIn("RUSTFLAGS", environment)
+        self.assertEqual(environment["CARGO_ENCODED_RUSTFLAGS"].split("\x1f"), [
+            "-D", "warnings", "--remap-path-prefix=<source>=/source", "--remap-path-prefix=<cargo-home>=/cargo"])
 
     def test_both_packages_start_the_verified_runtime_in_a_contained_environment(self):
         output = self.directory / "first"
@@ -1786,7 +2155,8 @@ class RealBuildTest(unittest.TestCase):
                 mirror.releases[release_id]["behavior"] = 503
             command, containment = contained_command(
                 [str(launcher), "mcp"], home, [account, catalog, mirror.ca], env)
-            responses, stderr = mcp_session(command, {} if command[0].endswith("bwrap") else env)
+            # bubblewrap sets the launcher's whole environment itself.
+            responses, stderr = mcp_session(command, {})
             info = responses[1]["result"]["serverInfo"]
             tools = responses[2]["result"]["tools"]
             self.assertEqual(info["version"], SYNTHETIC)
