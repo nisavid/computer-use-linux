@@ -22,12 +22,11 @@ The fork carries these runtime behavior changes:
   cleanup, and only once the portal input lock is free. A chord that completes
   frees it after its keys' releases are confirmed. A chord that fails or is
   dropped with keys held frees it when its release task ends. The task tries
-  to send the held keys' releases in turn, under one 1-second timeout that
-  covers the proxy lookup and the whole loop, so a slow release leaves the
-  rest unsent and a failed lookup sends none; it then tries for 1 second to
-  close the portal session. It checks neither step's result, so restoration
-  after such a chord can run while a key is still held. The wait for the lock
-  is bounded: if it times out in-band and again in cleanup, the conditional
+  to send the held keys' releases in turn within one shared 1-second bound,
+  so some or all may go unsent, and then tries for 1 second to close the
+  portal session. It checks neither step's result, so restoration after such
+  a chord can run while a key is still held. The wait for the lock is
+  bounded: if it times out in-band and again in cleanup, the conditional
   restoration proceeds after the portal session is invalidated, without
   waiting for it to close. Cleanup bounds the Klipper read and the restoring
   write at 3 seconds each, so a slow read cannot spend the write's bound; a
