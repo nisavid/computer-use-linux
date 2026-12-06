@@ -64,8 +64,8 @@ The fork carries these runtime behavior changes:
   refuse when the latest requested `get_app_state` scope failed or does not
   contain the element, and require a verified current AT-SPI owner, with a
   2-second lookup bound. When `get_app_state` calls overlap, only the last
-  requested one returns element indices; an earlier one that finishes later
-  is refused. Application discovery for a window or pid scope is
+  requested one's element indices stay valid; an earlier one that finishes
+  later is refused. Application discovery for a window or pid scope is
   bounded at 2 seconds; when it misses, a scope with no explicit application
   name selects the pid's own roots.
   A window target with no known process id gets an

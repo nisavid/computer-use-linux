@@ -154,7 +154,7 @@ kind = "other"
 path = "src/atspi_tree.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Bounded AT-SPI discovery and provider metadata; explicit pid or application scopes never fall back to other roots, overlapping get_app_state calls return element indices only from the last requested one and refuse an earlier one that finishes later, and object-owner lookups have a 2-second deadline."
+notes = "Bounded AT-SPI discovery and provider metadata; explicit pid or application scopes never fall back to other roots, and object-owner lookups have a 2-second deadline."
 
 [[local_surfaces]]
 kind = "other"
@@ -183,7 +183,7 @@ kind = "other"
 path = "src/server.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Process discovery exposes names rather than full argv. type_text bounds, KDE paste through a keysym chord with conditional restoration and terminal failures that report whether input was sent, refusal of automatic raw literal typing, cancellation observed by every literal route before dispatch (the non-KDE routes report \"Text input cancelled before dispatch.\"; on both portal routes a one-shot permit inside the key-sending helper, after its lock and owner waits, so a later wait cannot reopen the gap; cancellation after the first keysym does not stop the rest of the text, a follow-up), capture-free input geometry (coordinate conversion that needs desktop dimensions refuses until an explicit capture), strict accessibility scope with a 2-second application-discovery bound, and dispatch-only type_text success reporting (the KDE success message); MCP instructions sentences describe literal routing and refusal, strict scope, pre-capture refusal of an unresolved or hidden window target, and dispatch reporting; see the divergence inventory in docs/agents/fork-stewardship.md."
+notes = "Process discovery exposes names rather than full argv. type_text bounds, KDE paste through a keysym chord with conditional restoration and terminal failures that report whether input was sent, refusal of automatic raw literal typing, cancellation observed by every literal route before dispatch (the non-KDE routes report \"Text input cancelled before dispatch.\"; on both portal routes a one-shot permit inside the key-sending helper, after its lock and owner waits, so a later wait cannot reopen the gap; cancellation after the first keysym does not stop the rest of the text, a follow-up), capture-free input geometry (coordinate conversion that needs desktop dimensions refuses until an explicit capture), strict accessibility scope with a 2-second application-discovery bound, overlapping get_app_state calls whose element indices stay valid only from the last requested one and that refuse an earlier one finishing later, and dispatch-only type_text success reporting (the KDE success message); MCP instructions sentences describe literal routing and refusal, strict scope, pre-capture refusal of an unresolved or hidden window target, and dispatch reporting; see the divergence inventory in docs/agents/fork-stewardship.md."
 
 [[local_surfaces]]
 kind = "other"
