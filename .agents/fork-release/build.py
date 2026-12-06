@@ -702,8 +702,8 @@ def tree_listing(repo, commit, env, *paths):
         except UnicodeDecodeError:
             raise Refusal(f"candidate path is not UTF-8: {raw_path!r}") from None
         entries.append((mode, oid, path))
-    # Git writes no such tree, but one can be made by hand. Every reader here would see the first entry
-    # while the export writes both, the second through a link the first created.
+    # Git writes no such tree, but one can be made by hand. The readers here and the export would disagree
+    # about which entry is the file, and the export would write the second through a link the first created.
     seen, repeated = set(), set()
     for _, _, path in entries:
         (repeated if path in seen else seen).add(path)
@@ -738,21 +738,28 @@ def export_candidate(repo, candidate, destination, scratch):
     root = Path(os.path.realpath(destination))
     for mode, oid, path in entries:
         target = root / path
-        if mode == "120000":
-            require(bodies[oid] and b"\0" not in bodies[oid], f"candidate link {path} has an empty or NUL-bearing target")
         try:
+            # Distinct paths can still name one entry on a filesystem that folds or normalizes names, so ask
+            # the filesystem before creating anything: no existing parent of the entry may be a link.
+            require(os.path.realpath(target.parent) == str(target.parent),
+                    f"candidate tree entry {path} lies beneath a link")
             target.parent.mkdir(parents=True, exist_ok=True)
             if mode == "120000":
+                require(bodies[oid] and b"\0" not in bodies[oid],
+                        f"candidate link {path} has an empty or NUL-bearing target")
                 os.symlink(os.fsdecode(bodies[oid]), target)
             else:
-                # Exclusive creation never follows an existing entry.
+                # Exclusive creation never follows an existing entry, a link included.
                 with open(target, "xb") as handle:
                     handle.write(bodies[oid])
                 os.chmod(target, EXPORT_MODES[mode])
         except OSError as error:
             raise Refusal(f"cannot write candidate entry {path}: {error.strerror or error}") from None
+        except (RecursionError, ValueError) as error:  # too deep to create, or unencodable on this host
+            raise Refusal(f"cannot write candidate entry {path}: {type(error).__name__}") from None
     # Resolve only once every entry exists, so a link through another link resolves as the build sees it.
-    # Nothing reads through a link before this check: no path repeats, and no entry lies beneath another.
+    # Nothing is written or read through a link before this check: each entry's parents held no link when
+    # it was created, and each entry was created anew.
     for mode, oid, path in entries:
         if mode == "120000":
             require(Path(os.path.realpath(root / path)).is_relative_to(root),
@@ -1601,7 +1608,8 @@ def validate(args):
     try:
         manifest, data = load_json_file(args.manifest, "release manifest")
         validate_manifest(manifest)
-        # An empty path is a path, not an absent flag: it refuses rather than skipping the check.
+        # An empty path is a path, not an absent flag, so the check runs rather than being skipped. An empty
+        # --outputs names the working directory; an empty --publication-state cannot be read and refuses.
         if args.publication_state is not None:
             check_publication_state(manifest, args.publication_state)
         if args.outputs is not None:

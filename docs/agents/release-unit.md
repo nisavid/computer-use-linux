@@ -141,16 +141,16 @@ builder files differ from its revision, `Cargo.toml`, `Cargo.lock`, or
 `LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`, or marketplace is not a
 regular file or breaks the package-content policy below, the candidate holds or
 cites a third-party notice that the packages do not carry, the candidate tree
-repeats a path or holds an entry the export cannot write, a candidate link
-has an empty or NUL-bearing target or resolves outside the exported tree, the
-baseline binds another candidate, divergence digest, or version line, a real
-allocation receipt does not match the construction or its destinations, a real
-construction's publication-state record does not show that neither the
-version's tag nor any release of it exists, or the runtime does not answer MCP
-`initialize` (request ID 1) with a result reporting the full version. Every
-refusal in that list except the last comes before the build. It validates the
-manifest and every output, then writes `release-manifest.json` and its
-`.sha256` file.
+repeats a path, places an entry beneath another entry or a link, or holds an
+entry the export cannot write, a candidate link has an empty or NUL-bearing
+target or resolves outside the exported tree, the baseline binds another
+candidate, divergence digest, or version line, a real allocation receipt does
+not match the construction or its destinations, a real construction's
+publication-state record does not show that neither the version's tag nor any
+release of it exists, or the runtime does not answer MCP `initialize` (request
+ID 1) with a result reporting the full version. Every refusal in that list
+except the last comes before the build. It validates the manifest and every
+output, then writes `release-manifest.json` and its `.sha256` file.
 
 `construct` (on the candidate, before it builds, and on its outputs) and
 `validate --outputs` enforce one closed package-content policy, so a package can

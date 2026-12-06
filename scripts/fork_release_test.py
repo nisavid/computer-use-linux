@@ -927,7 +927,7 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual((exported / "fixture-links/hop").resolve(), exported.resolve())
         self.assertEqual((exported / "fixture-links/license").read_bytes(), (exported / "LICENSE").read_bytes())
 
-    def test_candidate_trees_that_repeat_a_path_refuse_before_writing(self):
+    def test_hand_built_trees_that_repeat_or_nest_a_path_refuse_before_writing(self):
         # Git writes no such tree, but `hash-object --literally` stores one and `ls-tree` lists both entries.
         # Exported in order, the second entry would be written through a link the first created.
         base = self.unit.candidates[SYNTHETIC]
@@ -935,39 +935,163 @@ class BuilderTest(unittest.TestCase):
         victim = self.tmp / "host-victim.txt"
         victim.write_bytes(b"HOST FILE\n")
         victim.chmod(0o600)
+        victim_dir = self.tmp / "host-victim-dir"
+        victim_dir.mkdir()
 
         def git_stdin(data, *args):
             return subprocess.run(["git", "-C", str(repo), *args], input=data, env=git_env(), stdout=subprocess.PIPE,
                                   check=True).stdout.decode().strip()
 
+        def tree_entry(mode, name, data):
+            kind = "tree" if mode == "40000" else "blob"
+            return f"{mode} {name}".encode() + b"\0" + bytes.fromhex(
+                git_stdin(data, "hash-object", "-t", kind, "-w", "--stdin"))
+
         def with_root_entries(*entries):
             raw = sh("git", "-C", repo, "cat-file", "tree", f"{base}^{{tree}}").stdout + b"".join(
-                f"{mode} {name}".encode() + b"\0" + bytes.fromhex(git_stdin(data, "hash-object", "-w", "--stdin"))
-                for mode, name, data in entries)
+                tree_entry(*entry) for entry in entries)
             tree = git_stdin(raw, "hash-object", "-t", "tree", "--literally", "-w", "--stdin")
             return git_stdin(b"fixture: repeated path\n", "commit-tree", tree, "-p", base)
 
         link = ("120000", "zz-dup", str(victim).encode())
         written = ("100755", "zz-dup", b"WRITTEN THROUGH A CANDIDATE LINK\n")
+        repeats = "refused: candidate tree repeats a path: ['{}']"
+        # One name as a link to a host directory and as a tree: its file would be written through the link.
+        dir_link = ("120000", "zz-b", str(victim_dir).encode())
+        subtree = ("40000", "zz-b", tree_entry("100755", "x", b"WRITTEN THROUGH A CANDIDATE LINK\n"))
+        beneath = "refused: candidate tree entry zz-b/x lies beneath another entry"
         cases = {
-            "link, then a file": ((link, written), "zz-dup"),
-            "file, then a link": ((written, link), "zz-dup"),
-            "a second Cargo.lock": ((("100644", "Cargo.lock", b"# another lock file\n"),), "Cargo.lock"),
+            "link, then a file": ((link, written), "zz-dup", repeats.format("zz-dup")),
+            "file, then a link": ((written, link), "zz-dup", repeats.format("zz-dup")),
+            "a second Cargo.lock": ((("100644", "Cargo.lock", b"# another lock file\n"),), "Cargo.lock",
+                                    repeats.format("Cargo.lock")),
+            "link, then a tree": ((dir_link, subtree), "zz-b", beneath),
+            "tree, then a link": ((subtree, dir_link), "zz-b", beneath),
         }
         self.module = self.recording_builder(SYNTHETIC)
-        for index, (name, (entries, path)) in enumerate(cases.items()):
+        for index, (name, (entries, listed_twice, message)) in enumerate(cases.items()):
             with self.subTest(case=name):
                 candidate = with_root_entries(*entries)
                 listed = sh("git", "-C", repo, "ls-tree", "--name-only", candidate).stdout.decode().splitlines()
-                self.assertEqual(listed.count(path), 2)
+                self.assertEqual(listed.count(listed_twice), 2)
                 baseline = baseline_record(self.tmp, repo, candidate, f"baseline-{index}.json")
                 out = self.tmp / f"out-{index}"
-                self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic",
-                             pattern=re.escape(f"refused: candidate tree repeats a path: ['{path}']"))
+                self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic", pattern=re.escape(message))
                 self.assertFalse(out.exists() and any(out.iterdir()), "construct wrote outputs")
                 self.assertEqual(victim.read_bytes(), b"HOST FILE\n")
                 self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.built, [], "the runtime was built from a tree that repeats a path")
+                self.assertEqual(list(victim_dir.iterdir()), [])
+        self.assertEqual(self.built, [], "the runtime was built from a tree that repeats or nests a path")
+
+    def test_an_entry_repeated_past_the_listing_check_is_created_anew(self):
+        # With the listing's repeat check bypassed, only exclusive creation keeps the second entry from being
+        # written through the link the first created.
+        victim = self.tmp / "host-victim.txt"
+        victim.write_bytes(b"HOST FILE\n")
+        victim.chmod(0o600)
+
+        def blob(data):
+            return subprocess.run(["git", "-C", str(self.unit.repo), "hash-object", "-w", "--stdin"], input=data,
+                                  env=git_env(), stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+
+        entries = [("120000", blob(str(victim).encode()), "zz-dup"), ("100755", blob(b"WRITTEN\n"), "zz-dup")]
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        module.tree_listing = lambda *args: entries
+        (self.tmp / "scratch").mkdir()
+        with self.assertRaisesRegex(module.Refusal, re.escape("cannot write candidate entry zz-dup: File exists")):
+            module.export_candidate(self.unit.repo, "unused", self.tmp / "exported", self.tmp / "scratch")
+        self.assertEqual(victim.read_bytes(), b"HOST FILE\n")
+        self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
+
+    def test_entries_beneath_a_link_refuse_before_writing_on_a_case_folding_filesystem(self):
+        # Where the scratch filesystem folds case, `A` and `a` name one entry, so an ordinary tree (one that
+        # `git fsck --strict` accepts) can place an entry beneath a link to a host directory, or a file over a link
+        # to a host file. The export must refuse before it writes anything through the link.
+        unshare = shutil.which("unshare")
+        if unshare is None:
+            self.skipTest("needs unshare to mount a case-folding tmpfs in a user namespace")
+        mount_and_fold = 'mount -t tmpfs -o casefold tmpfs "$1" && mkdir "$1/fold" && chattr +F "$1/fold"'
+        probe_mount = self.tmp / "probe"
+        probe_mount.mkdir()
+        probe = sh(unshare, "-Urm", "sh", "-c", mount_and_fold + ' && touch "$1/fold/A" && test -e "$1/fold/a"',
+                   "sh", probe_mount, check=False)
+        if probe.returncode:
+            self.skipTest(f"cannot mount a case-folding tmpfs here: {probe.stderr.decode().strip()}")
+
+        repo = self.tmp / "repo"
+        sh("git", "init", "--quiet", repo, env=git_env())
+        victim_file = self.tmp / "host-victim.txt"
+        victim_file.write_bytes(b"HOST FILE\n")
+        victim_file.chmod(0o600)
+
+        def ordinary_commit(name, entries):
+            env = {**git_env(), "GIT_INDEX_FILE": str(self.tmp / f"index-{name}")}
+            for mode, data, path in entries:
+                blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=data, env=env,
+                                      stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+                sh("git", "-C", repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", env=env)
+            tree = sh("git", "-C", repo, "write-tree", env=env).stdout.decode().strip()
+            return subprocess.run(["git", "-C", str(repo), "commit-tree", tree], input=b"fixture: case folding\n",
+                                  env=env, stdout=subprocess.PIPE, check=True).stdout.decode().strip()
+
+        victims, cases = {}, {}
+        for name, entries, message in [
+                ("link-then-file", [("100755", b"PLANTED\n", "a/planted")],
+                 "candidate tree entry a/planted lies beneath a link"),
+                ("link-then-deeper-file", [("100755", b"PLANTED\n", "a/b/planted")],
+                 "candidate tree entry a/b/planted lies beneath a link"),
+                ("link-then-link", [("120000", b"/etc/hostname", "a/L")],
+                 "candidate tree entry a/L lies beneath a link")]:
+            victims[name] = self.tmp / f"host-victim-dir-{name}"
+            victims[name].mkdir()
+            # Git sorts `A` before `a`, so the link is exported first.
+            cases[name] = (ordinary_commit(name, [("120000", str(victims[name]).encode(), "A"), *entries]), message)
+        cases["link-then-file-over-a-host-file"] = (
+            ordinary_commit("over", [("120000", str(victim_file).encode(), "B"), ("100755", b"WRITTEN\n", "b")]),
+            "cannot write candidate entry b: File exists")
+        for name, (commit, _) in cases.items():
+            sh("git", "-C", repo, "fsck", "--strict", "--no-dangling", commit, env=git_env())
+
+        exporter = (
+            "import importlib.util, json, sys\n"
+            "from pathlib import Path\n"
+            "spec = importlib.util.spec_from_file_location('builder', sys.argv[1])\n"
+            "module = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(module)\n"
+            "results = {}\n"
+            "for name, commit in json.loads(sys.argv[3]).items():\n"
+            "    scratch = Path(sys.argv[2]) / 'fold' / name\n"
+            "    scratch.mkdir()\n"
+            "    try:\n"
+            "        module.export_candidate(Path(sys.argv[4]), commit, scratch / 'source', scratch)\n"
+            "        results[name] = 'exported'\n"
+            "    except module.Refusal as error:\n"
+            "        results[name] = str(error)\n"
+            "print(json.dumps(results))\n")
+        mount = self.tmp / "casefold"
+        mount.mkdir()
+        run = sh(unshare, "-Urm", "sh", "-c", mount_and_fold + ' && exec "$2" -I -c "$3" "$4" "$1" "$5" "$6"', "sh",
+                 mount, sys.executable, exporter, self.unit.repo / ".agents/fork-release/build.py",
+                 json.dumps({name: commit for name, (commit, _) in cases.items()}), repo)
+        results = json.loads(run.stdout)
+        for name, (_, message) in cases.items():
+            with self.subTest(case=name):
+                self.assertTrue(results[name].startswith(message), results[name])
+                if name in victims:
+                    self.assertEqual(list(victims[name].iterdir()), [])
+        self.assertEqual(victim_file.read_bytes(), b"HOST FILE\n")
+        self.assertEqual(victim_file.stat().st_mode & 0o777, 0o600)
+
+    def test_an_entry_too_deep_to_create_refuses_before_building(self):
+        path = "/".join(["d"] * 1200) + "/f"
+        candidate = derive_candidate(self.unit.repo, self.unit.candidates[SYNTHETIC], {path: b"deep\n"})
+        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "deep-baseline.json")
+        self.module = self.recording_builder(SYNTHETIC)
+        out = self.tmp / "out"
+        self.refused(candidate, SYNTHETIC, baseline, out, "--synthetic",
+                     pattern=rf"refused: cannot write candidate entry {re.escape(path)}: ")
+        self.assertFalse(out.exists() and any(out.iterdir()), "construct wrote outputs")
+        self.assertEqual(self.built, [], "the runtime was built from a tree the export could not write")
 
     def test_candidate_links_are_checked_under_the_resolved_root(self):
         # The export's root is reached through a short alias of a longer real directory. A link whose aliased
@@ -1834,15 +1958,21 @@ class PublicationStateTest(unittest.TestCase):
                     self.assertRegex(stderr, rf"^fork-release: refused: .*{pattern}")
                     self.assertEqual(stdout, "")
 
-    def test_an_empty_path_refuses_instead_of_skipping_the_check(self):
-        # An unset shell variable passed as the path must not turn a check into a silent pass.
+    def test_an_empty_path_runs_the_check_instead_of_skipping_it(self):
+        # An unset shell variable passed as the path must not turn a check into a silent pass. An empty path is
+        # the working directory: no record can be read there, and outputs verify only if they are there.
         manifest = self.output / "release-manifest.json"
-        for flag in ("--publication-state", "--outputs"):
-            with self.subTest(flag=flag):
+        for flag, where, verified in (("--publication-state", self.output, False), ("--outputs", self.tmp, False),
+                                      ("--outputs", self.output, True)):
+            with self.subTest(flag=flag, where=where.name), contextlib.chdir(where):
                 status, stdout, stderr = run_cli(self.module, "validate", manifest, flag, "")
-                self.assertEqual(status, 2, stdout + stderr)
-                self.assertRegex(stderr, "^fork-release: refused: ")
-                self.assertEqual(stdout, "")
+                if verified:
+                    self.assertEqual(status, 0, stderr)
+                    self.assertTrue(json.loads(stdout)["outputs_verified"])
+                else:
+                    self.assertEqual(status, 2, stdout + stderr)
+                    self.assertRegex(stderr, "^fork-release: refused: ")
+                    self.assertEqual(stdout, "")
 
 
 # --------------------------------------------------------------------------
