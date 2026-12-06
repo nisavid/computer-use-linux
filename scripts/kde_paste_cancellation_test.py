@@ -595,9 +595,10 @@ def scenario(binary, output, mode):
                     # serialization through the fixture and a subsequent request.
                     typing = None if mode in CANCELLATION_CASES else client.receive(2, time.monotonic() + 10)
                     # A typing response follows its cleanup; cancelled requests have none.
+                    restored = EXTERNAL if mode == CLIPBOARD_CHANGED else ORIGINAL
                     wait_for(
-                        lambda: True if snapshot(output)["clipboard"] != PREPARED else None,
-                        5, "prepared clipboard text was not cleaned up",
+                        lambda: True if snapshot(output)["clipboard"] == restored else None,
+                        5, "previous clipboard text was not restored",
                     )
                     before_probe = snapshot(output)
                     before_probe_events = fixture_events(output)

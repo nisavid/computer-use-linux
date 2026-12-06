@@ -667,13 +667,19 @@ def main():
     output = (args.output or Path(tempfile.mkdtemp(prefix='cul-input-observation-evidence-'))).resolve()
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
     cases = CASES if args.case == 'all' else (args.case,)
+    # Mirror the host's /lib64 so its program loader resolves in the sandbox.
+    host_lib64 = []
+    if Path('/lib64').is_symlink():
+        host_lib64 = ['--symlink', os.readlink('/lib64'), '/lib64']
+    elif Path('/lib64').is_dir():
+        host_lib64 = ['--ro-bind', '/lib64', '/lib64']
     failures = []
     for case in cases:
         case_output = output / case
         case_output.mkdir(mode=0o700, exist_ok=False)
         command = ['bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
             '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin',
-            '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib', '/lib64',
+            '--symlink', 'usr/lib', '/lib', *host_lib64,
             '--dir', '/etc', '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
             '--tmpfs', '/run', '--dir', '/home', '--dir', '/home/fixture',
             '--dir', '/fixture', '--ro-bind', str(binary), '/fixture/server',

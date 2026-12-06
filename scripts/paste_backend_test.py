@@ -1021,6 +1021,8 @@ def run(binary: Path, evidence_path: Path | None) -> int:
             actual = observed.get(name)
             if actual != expected:
                 failures.append({"field": name, "expected": expected, "observed": actual})
+        if scenario == "paste" and result.get("structuredContent", {}).get("ok") is not True:
+            failures.append({"field": "MCP paste ok", "expected": True, "observed": result})
         if scenario == "targeted-no-screenshot":
             inputs = [event for event in observed["trace"] if event["event"] in ("key", "semantic_paste")]
             if not inputs or any(event["window_id"] != TARGET_WINDOW for event in inputs):

@@ -36,9 +36,10 @@ about one application, explicitly target that application in every
    newlines. A focused editable role alone does not verify insertion.
 5. After an error or cancellation that may have submitted input, inspect the
    application before another mutating call. Cancellation before paste dispatch
-   stops the new paste. Cleanup restores previous text only while the clipboard
-   still contains the prepared value and preserves a detected external change;
-   it does not restore MIME data or history. Dispatch already in progress
+   stops the new paste. Cleanup restores previous text only if the clipboard
+   still contains the prepared value when it checks, preserving an external
+   change made before that check; the check and the restoring write are not
+   atomic, and cleanup does not restore MIME data or history. Dispatch already in progress
    finishes its cleanup. An ambiguous result does not authorize replay.
 
 Readiness reports describe available capabilities. Layout qualification is

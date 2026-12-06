@@ -9,7 +9,8 @@ fork's `Authorize` consent call.
 
 Set `CANDIDATE_BINARY` to the absolute path of the build to check, and keep a
 pristine build of the base revision as the negative control. Each fixture
-needs Python 3, PyGObject or Python D-Bus, `dbus-daemon`, and Bubblewrap.
+needs Python 3, PyGObject, `dbus-daemon`, and Bubblewrap;
+`scripts/paste_backend_test.py` also needs Python D-Bus (`dbus-python`).
 
 ## Literal routing and paste cleanup
 
@@ -62,7 +63,7 @@ Exit `0` means every assertion passed; the saved JSON lists any failures.
 
 ## Incidental capture
 
-`scripts/input_observation_test.py --binary "$CANDIDATE_BINARY"` runs every
+`python3 scripts/input_observation_test.py --binary "$CANDIDATE_BINARY"` runs every
 case in its own Bubblewrap namespace and writes evidence under a fresh
 directory. Non-screenshot actions must make zero screenshot portal requests
 and launch no capture command, including denied or failed attempts. The
@@ -70,7 +71,7 @@ and launch no capture command, including denied or failed attempts. The
 
 ## Accessibility scope
 
-`scripts/accessibility_scope_test.py "$CANDIDATE_BINARY" --case CASE` runs one
+`python3 scripts/accessibility_scope_test.py "$CANDIDATE_BINARY" --case CASE` runs one
 case in a private PID, network, and IPC namespace; `--case all` stops at the
 first failure. The cases cover unresolved window and pid scopes, a window
 without a pid, scoped and failed-scope caches, stale and unverifiable owners,
