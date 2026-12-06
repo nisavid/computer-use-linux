@@ -48,8 +48,13 @@ PASTE_REPLY_TIMEOUT = "paste-reply-timeout"
 CLIPBOARD_CHANGED = "clipboard-changed"
 # Fake Klipper ignores an empty write, leaving the previous clipboard in place.
 EMPTY_TEXT = "empty-text"
+# After an ambiguous write, cleanup's read and restoring write are each slow;
+# together they exceed one cleanup bound, but each fits its own.
+SLOW_CLEANUP_READ = "slow-cleanup-read"
+SLOW_READ_MS = 2200
+SLOW_WRITE_MS = 1500
 # Each refusal case must end without keyboard input or raw-helper launches.
-REFUSAL_CASES = {"read-error", "write-error", "start-denied"}
+REFUSAL_CASES = {"read-error", "write-error", "start-denied", SLOW_CLEANUP_READ}
 
 
 def require(condition, message):
@@ -255,6 +260,14 @@ class Klipper(dbus.service.Object):
         if self.state.mode == "cancel-read" and self.state.barrier_kind is None:
             self.state.hold_reply("clipboard_read_reply", lambda: reply(value), value=value)
             return
+        if self.state.mode == SLOW_CLEANUP_READ and value == PREPARED:
+            def slow_read():
+                self.state.record("slow_clipboard_read_reply", value=value)
+                reply(value)
+                return GLib.SOURCE_REMOVE
+
+            GLib.timeout_add(SLOW_READ_MS, slow_read)
+            return
         reply(value)
 
     @dbus.service.method(
@@ -265,12 +278,21 @@ class Klipper(dbus.service.Object):
             self.state.record("clipboard_write", value="", ignored=True)
             reply()
             return
+        if self.state.mode == SLOW_CLEANUP_READ and value == ORIGINAL:
+            def slow_write():
+                self.state.clipboard = str(value)
+                self.state.record("clipboard_write", value=str(value), slow=True)
+                reply()
+                return GLib.SOURCE_REMOVE
+
+            GLib.timeout_add(SLOW_WRITE_MS, slow_write)
+            return
         self.state.clipboard = str(value)
         if self.state.mode == "cancel-prepared" and value == PREPARED:
             self.state.hold_reply("prepared_reply", reply, value=str(value))
             return
         self.state.record("clipboard_write", value=str(value))
-        if self.state.mode == "write-error" and value == PREPARED:
+        if self.state.mode in ("write-error", SLOW_CLEANUP_READ) and value == PREPARED:
             # The write took effect, but its caller observes a failure.
             error(dbus.exceptions.DBusException(
                 "fixture ambiguous write", name="org.computeruse.Fixture.WriteFailed",
@@ -648,9 +670,19 @@ def scenario(binary, output, mode):
             not before_probe["keys"] and before_probe["field"] == INITIAL_FIELD,
             "refused request sent keyboard input",
         )
-        expected_writes = {"read-error": [], "start-denied": [], "write-error": [PREPARED, ORIGINAL]}
+        expected_writes = {"read-error": [], "start-denied": [], "write-error": [PREPARED, ORIGINAL],
+                           SLOW_CLEANUP_READ: [PREPARED, ORIGINAL]}
         require(writes == expected_writes[mode], f"unexpected clipboard writes {writes}")
         require("No input was sent" in action.get("message", ""), "refusal omitted its outcome")
+        if mode == SLOW_CLEANUP_READ:
+            require(
+                any(event["event"] == "slow_clipboard_read_reply" for event in events),
+                "cleanup did not wait for the slow clipboard read",
+            )
+            require(after_probe["clipboard"] == ORIGINAL, "previous clipboard text was not restored")
+            if "could not be restored" in action.get("message", ""):
+                print("RED: cleanup_restore_write_starved_by_read", file=sys.stderr)
+                return 1
         return 0
     if mode == "cancel-dispatched":
         check_paste_effect(fixture_events(output), after_probe)

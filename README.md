@@ -78,7 +78,7 @@ and measure from its clipped screenshot crop origin. Divide preview `x` and
 GDK surface or widget-local coordinates; decorations and clipping can change
 the origin. A missing window target is rejected.
 
-`type_text` accepts at most 1000 Unicode characters and 4000 UTF-8 bytes per request. Larger input is rejected before focus or input changes. Execution has a 60-second deadline, followed by at most six seconds of key-release and clipboard cleanup. A timeout can leave a typed prefix; inspect the target before retrying. Send larger text as separate bounded requests.
+`type_text` accepts at most 1000 Unicode characters and 4000 UTF-8 bytes per request. Larger input is rejected before focus or input changes. Execution has a 60-second deadline, followed by at most nine seconds of key-release and clipboard cleanup. A timeout can leave a typed prefix; inspect the target before retrying. Send larger text as separate bounded requests.
 
 Targeted `press_key`/`type_text` results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus. Click/screenshot/input results warn when the target window or coordinate is partially or fully off-screen. `get_app_state` returns a compact readiness block by default; pass `verbose: true` for the full diagnostics report. It also reports `tree_scoped` (false when no app target narrowed the AT-SPI tree, with a warning in `message`) and `accessibility_tree_truncated` (true when a node, depth, read, or metadata budget stopped traversal with unread elements left, or the shared connection failed).
 

@@ -30,6 +30,10 @@ creates a fresh evidence directory.
 - `read-error` fails the initial clipboard read.
 - `write-error` stores the prepared text and then fails the write reply, so
   the write took effect although it reported an error.
+- `slow-cleanup-read` fails the prepared write's reply as `write-error` does,
+  then answers cleanup's clipboard read after 2.2 seconds and applies the
+  restoring write after 1.5 more. Together they exceed one 3-second bound,
+  but each fits its own.
 - `start-denied` denies the first portal `Start`; the follow-up Escape
   obtains a new session.
 - `empty-text` types empty text while fake Klipper ignores empty writes, so
@@ -128,13 +132,17 @@ write, and the external text still on the clipboard afterwards. Exit `1`
 with `external_clipboard_change_overwritten` means restoration replaced the
 external change.
 
-The refusal cases `read-error`, `write-error`, and `start-denied` require an
-error result containing `No input was sent`, no keyboard notifications for
-the request, an unchanged field, and the expected clipboard writes: none for
-`read-error` and `start-denied`, and the prepared text followed by the
-restored original for `write-error`. Exit `1` with
-`unsupported_literal_fallback_attempted` means the server launched a raw
-typing helper after the KDE route failed.
+The refusal cases `read-error`, `write-error`, `slow-cleanup-read`, and
+`start-denied` require an error result containing `No input was sent`, no
+keyboard notifications for the request, an unchanged field, and the expected
+clipboard writes: none for `read-error` and `start-denied`, and the prepared
+text followed by the restored original for `write-error` and
+`slow-cleanup-read`. Exit `1` with `unsupported_literal_fallback_attempted`
+means the server launched a raw typing helper after the KDE route failed.
+`slow-cleanup-read` also requires that cleanup waited for the slow read and
+that the original text is back on the clipboard; exit `1` with
+`cleanup_restore_write_starved_by_read` means the result reported that the
+previous clipboard text could not be restored.
 
 For `empty-text`, exit `0` requires a successful result containing
 `No input was sent`, with no clipboard read or write, no portal session, no

@@ -5535,14 +5535,10 @@ async fn finish_typing_cleanup(
         }
     }
     if let Some(restore) = clipboard {
-        if !matches!(
-            timeout(
-                TYPE_TEXT_CLEANUP_TIMEOUT,
-                restore_kde_clipboard_text(&restore.prepared, &restore.previous)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        if restore_kde_clipboard_text_in_cleanup(&restore.prepared, &restore.previous)
+            .await
+            .is_err()
+        {
             errors.push("previous KDE clipboard contents could not be restored");
         }
     }
@@ -5848,6 +5844,27 @@ async fn restore_kde_clipboard_text(
 ) -> std::result::Result<(), String> {
     if kde_clipboard_contents().await? == prepared {
         kde_set_clipboard_contents(previous).await?;
+    }
+    Ok(())
+}
+
+/// Cleanup bounds the Klipper read and the restoring write separately, so a
+/// slow read cannot spend the write's own bound. A read that times out
+/// restores nothing: without it, an external copy could be overwritten.
+async fn restore_kde_clipboard_text_in_cleanup(
+    prepared: &str,
+    previous: &str,
+) -> std::result::Result<(), String> {
+    let current = timeout(TYPE_TEXT_CLEANUP_TIMEOUT, kde_clipboard_contents())
+        .await
+        .map_err(|_| "Klipper read timed out".to_string())??;
+    if current == prepared {
+        timeout(
+            TYPE_TEXT_CLEANUP_TIMEOUT,
+            kde_set_clipboard_contents(previous),
+        )
+        .await
+        .map_err(|_| "Klipper write timed out".to_string())??;
     }
     Ok(())
 }

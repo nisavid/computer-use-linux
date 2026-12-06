@@ -11,8 +11,9 @@
 The fork carries these runtime behavior changes:
 
 - `type_text` bounds each request to 1,000 characters and 4,000 bytes, a
-  60-second execution deadline, and bounded key-release and clipboard cleanup
-  that keeps input serialization even when the caller drops the request.
+  60-second execution deadline, and at most nine seconds of key-release and
+  clipboard cleanup that keeps input serialization even when the caller drops
+  the request.
 - KDE clipboard typing sends the paste chord as keysyms
   (`Control_L`/`Shift_L` with `v`/`Insert`) through the #50 single-commit
   permit path, not as physical keycodes. It observes request cancellation
@@ -21,7 +22,9 @@ The fork carries these runtime behavior changes:
   cleanup, and only after the chord's keys are released. The release wait is
   bounded: if it times out in-band and again in cleanup, the conditional
   restoration proceeds after the portal session is invalidated, without
-  waiting for it to close. Every KDE paste failure is terminal (no other route
+  waiting for it to close. Cleanup bounds the Klipper read and the restoring
+  write at 3 seconds each, so a slow read cannot spend the write's bound; a
+  read that times out restores nothing. Every KDE paste failure is terminal (no other route
   runs), and an ambiguous clipboard write is never replayed. Failures before
   paste dispatch (including a chord that fails before its dispatch commit)
   report that no input was sent, and failures after dispatch warn that input
