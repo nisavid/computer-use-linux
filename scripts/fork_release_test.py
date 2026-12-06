@@ -1039,11 +1039,12 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(victim.read_bytes(), b"HOST FILE\n")
         self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
 
-    def test_equivalent_names_on_a_case_folding_filesystem_cannot_redirect_the_export(self):
-        # Where the scratch filesystem folds case, `A` and `a` name one entry, so an ordinary tree (one that
-        # `git fsck --strict` accepts) can place an entry beneath a link to a host directory, or a file over a link
-        # to a host file. The export must refuse before it writes anything through the link. A link must also not
-        # pass the link check by spelling its way past what realpath can examine.
+    def test_confirmed_redirects_on_a_case_folding_filesystem_are_refused(self):
+        # Scratch that folds case is not supported (see docs/agents/release-unit.md), and the export's checks are
+        # no guarantee there: `A` and `a` name one entry. This is a regression test for the confirmed cases below.
+        # In each, an ordinary tree (one that `git fsck --strict` accepts) places an entry beneath a link to a host
+        # directory or a file over a link to a host file, or a link spells its way past what realpath can examine,
+        # and the export must refuse before anything is written through the link.
         unshare = shutil.which("unshare")
         if unshare is None:
             self.skipTest("needs unshare to mount a case-folding tmpfs in a user namespace")
