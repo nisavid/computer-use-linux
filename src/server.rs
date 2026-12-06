@@ -40,7 +40,10 @@ use std::{
     future::Future,
     path::Path,
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -78,6 +81,8 @@ const SHELL_RESPONSE_STREAM_BYTES: usize = 512 * 1024;
 struct CachedAccessibilitySnapshot {
     nodes: Vec<AccessibilityNode>,
     scope: CachedAccessibilityScope,
+    /// The `get_app_state` request that produced this snapshot, in start order.
+    request: u64,
 }
 
 #[derive(Clone, Default)]
@@ -93,6 +98,9 @@ enum CachedAccessibilityScope {
 #[derive(Clone, Default)]
 pub struct ComputerUseLinux {
     last_snapshot: Arc<Mutex<CachedAccessibilitySnapshot>>,
+    /// The last `get_app_state` request number handed out, so that a request
+    /// that started earlier cannot replace a later request's snapshot.
+    snapshot_requests: Arc<AtomicU64>,
     portal_pointer_session: Arc<Mutex<Option<PortalPointerSession>>>,
     portal_keyboard_session: Arc<Mutex<Option<PortalKeyboardSession>>>,
     /// Lazily-created uinput absolute pointer (preferred coordinate backend).
@@ -447,6 +455,9 @@ impl ComputerUseLinux {
         &self,
         Parameters(params): Parameters<GetAppStateParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        // Number the request when it starts: the latest requested scope, not
+        // the latest to finish, decides what element actions may use.
+        let snapshot_request = self.snapshot_requests.fetch_add(1, Ordering::SeqCst) + 1;
         let verbose = params.verbose.unwrap_or(false);
         let diagnostics = tokio::task::spawn_blocking(doctor_report)
             .await
@@ -560,7 +571,7 @@ impl ComputerUseLinux {
         } else {
             CachedAccessibilityScope::Unscoped
         };
-        self.commit_snapshot(&accessibility_tree, snapshot_scope)
+        self.commit_snapshot(&accessibility_tree, snapshot_scope, snapshot_request)
             .await;
         let mut message = if let Some(error) = &accessibility_error {
             format!("MCP registration is working, but AT-SPI tree extraction failed: {error}")
@@ -3969,16 +3980,35 @@ impl ComputerUseLinux {
     /// Readers may perform slow AT-SPI owner checks before resolving a click
     /// or scroll again. Keep the snapshot stable for the whole input operation;
     /// otherwise a checked index could resolve to a different app's node.
-    async fn commit_snapshot(&self, nodes: &[AccessibilityNode], scope: CachedAccessibilityScope) {
+    /// A snapshot from a request that started before the committed one is
+    /// discarded, so the latest requested scope decides even when an earlier
+    /// request finishes last.
+    async fn commit_snapshot(
+        &self,
+        nodes: &[AccessibilityNode],
+        scope: CachedAccessibilityScope,
+        request: u64,
+    ) {
         let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
-        self.cache_snapshot(nodes, scope);
+        if let Ok(mut cached) = self.last_snapshot.lock() {
+            if request > cached.request {
+                *cached = CachedAccessibilitySnapshot {
+                    nodes: nodes.to_vec(),
+                    scope,
+                    request,
+                };
+            }
+        }
     }
 
+    #[cfg(test)]
     fn cache_snapshot(&self, nodes: &[AccessibilityNode], scope: CachedAccessibilityScope) {
         if let Ok(mut cached) = self.last_snapshot.lock() {
+            let request = cached.request;
             *cached = CachedAccessibilitySnapshot {
                 nodes: nodes.to_vec(),
                 scope,
+                request,
             };
         }
     }
@@ -9781,6 +9811,7 @@ mod node_target_scope_tests {
             .commit_snapshot(
                 std::slice::from_ref(&original),
                 CachedAccessibilityScope::Scoped { pid: Some(10) },
+                1,
             )
             .await;
         // Element input retains this lock through ownership qualification and
@@ -9796,6 +9827,7 @@ mod node_target_scope_tests {
                 .commit_snapshot(
                     &[replacement],
                     CachedAccessibilityScope::Scoped { pid: Some(20) },
+                    2,
                 )
                 .await;
         });
@@ -9841,6 +9873,56 @@ mod node_target_scope_tests {
             snapshot.nodes[0].object_ref,
             ":1.20/org/a11y/atspi/accessible/99"
         );
+    }
+
+    #[tokio::test]
+    async fn the_latest_requested_snapshot_wins_in_either_completion_order() {
+        let earlier = cached_node(2, ":1.9/org/a11y/atspi/accessible/42");
+        // The later request fails fast and commits first; the earlier request
+        // finishes its tree walk last and must not revive its scope.
+        let backend = ComputerUseLinux::default();
+        backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 2)
+            .await;
+        backend
+            .commit_snapshot(
+                std::slice::from_ref(&earlier),
+                CachedAccessibilityScope::Scoped { pid: Some(10) },
+                1,
+            )
+            .await;
+        assert!(matches!(
+            backend.last_snapshot.lock().unwrap().scope,
+            CachedAccessibilityScope::Unresolved
+        ));
+        let error = backend
+            .check_object_ref_target(&earlier.object_ref, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("The latest requested accessibility scope failed"),
+            "{error}"
+        );
+        // The later request resolves and commits first; the earlier request
+        // fails last and must not discard the later scope.
+        let backend = ComputerUseLinux::default();
+        let later = cached_node(3, ":1.20/org/a11y/atspi/accessible/99");
+        backend
+            .commit_snapshot(
+                std::slice::from_ref(&later),
+                CachedAccessibilityScope::Scoped { pid: Some(20) },
+                2,
+            )
+            .await;
+        backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 1)
+            .await;
+        let snapshot = backend.last_snapshot.lock().unwrap();
+        assert!(matches!(
+            snapshot.scope,
+            CachedAccessibilityScope::Scoped { pid: Some(20) }
+        ));
+        assert_eq!(snapshot.nodes[0].object_ref, later.object_ref);
     }
 
     #[test]
