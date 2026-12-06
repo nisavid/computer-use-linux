@@ -5765,8 +5765,8 @@ async fn run_kde_clipboard_paste_text(
     };
 
     // Restoring while the chord is still held could paste the restored text.
-    // If release cleanup does not finish, typing cleanup closes the session
-    // and restores afterwards.
+    // On a timeout here, typing cleanup waits again; if that also times out, it
+    // invalidates the session and restores without waiting for it to close.
     if timeout(TYPE_TEXT_CLEANUP_TIMEOUT, session.wait_for_input_idle())
         .await
         .is_err()
