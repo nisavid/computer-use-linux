@@ -116,13 +116,19 @@ establish their observed scope; none substitutes for another.
 
 `.agents/fork-release/build.py` constructs and validates release units for this
 profile. `inputs.json` pins the Rust toolchain, target, and profile claims;
-`launcher.sh` is the package launcher template. It needs Python 3.11 or newer
-with `os.path.ALLOW_MISSING` (3.11.13, 3.12.11, 3.13.4, 3.14, or a distribution
-backport), Git, rustup with the pinned toolchain, a C toolchain, and `readelf`.
-`construct` builds candidate code and runs the runtime it builds with the
-invoking account's authority, so run it only on reviewed source. It refuses a
-candidate link that resolves outside the exported tree, so the build cannot
-read a host file through one; that check is not confinement (#76).
+`launcher.sh` is the package launcher template. The builder needs Python 3.11 or
+newer with `os.path.ALLOW_MISSING` (3.11.13, 3.12.11, 3.13.4, 3.14, or a
+distribution backport), Git, rustup with the pinned toolchain, a C toolchain,
+and `readelf`. `construct` builds candidate code and runs the runtime it builds
+with the invoking account's authority, so run it only on reviewed source. It
+refuses a candidate link that resolves outside the exported tree, so the build
+cannot read a host file through one; that check is not confinement (#76).
+`construct` exports the candidate under its temporary directory (`TMPDIR`), so
+keep that on a filesystem that neither folds case nor normalizes names. The
+builder does not detect one that does. On it, distinct candidate directories
+can merge into one, and a hostile candidate can make the export create files
+through one of the candidate's own links, possibly outside the export, before
+`construct` refuses.
 
 ```sh
 python3 .agents/fork-release/build.py construct --candidate <commit> \
@@ -151,8 +157,12 @@ not match the construction or its destinations, a real construction's
 publication-state record does not show that neither the version's tag nor any
 release of it exists, or the runtime does not answer MCP `initialize` (request
 ID 1) with a result reporting the full version. Every refusal in that list
-except the last comes before the build. It validates the manifest and every
-output, then writes `release-manifest.json` and its `.sha256` file.
+except the last comes before the build. On Python 3.11 and 3.12, a link through
+a regular file followed by `..` (such as `LICENSE/..`) is not refused: Python
+resolves it without examining the file, so it exports as a broken link, as a
+dangling link does, and nothing can be read through it. `construct` validates
+the manifest and every output, then writes `release-manifest.json` and its
+`.sha256` file.
 
 `construct` (on the candidate, before it builds, and on its outputs) and
 `validate --outputs` enforce one closed package-content policy, so a package can
@@ -307,8 +317,11 @@ The builder encodes choices this interface leaves open:
   vendored AT-SPI code that the runtime contains. The candidate may hold no
   other file under `THIRD_PARTY_LICENSES/`, and no file in its tree may cite
   `THIRD_PARTY_LICENSES/<name>` for any other name; either is refused before
-  the build until the builder packages that notice too. Notices of the Rust
-  crates that the runtime links statically are not packaged yet (#78).
+  the build until the builder packages that notice too. A file cites
+  `THIRD_PARTY_LICENSES/<name>` when `<name>` is spelled in ASCII letters,
+  digits, `-`, and `_`, with dots between them. The builder reads the longest
+  such spelling and does not detect a citation spelled otherwise. Notices of
+  the Rust crates that the runtime links statically are not packaged yet (#78).
 - **Package sources.** Every packaged file except the rendered launcher and pin
   comes from the candidate's raw Git blobs: the files under
   `plugins/computer-use-linux/`, `LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`,

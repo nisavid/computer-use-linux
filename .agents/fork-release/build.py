@@ -25,7 +25,8 @@ import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
-# The export resolves links with os.path.ALLOW_MISSING, which distributions backport, so test for it, not a version.
+# The export resolves links with os.path.ALLOW_MISSING. Distributions backport it, so test for the attribute,
+# not a patch version.
 if sys.version_info < (3, 11) or not hasattr(os.path, "ALLOW_MISSING"):
     sys.exit("fork-release: Python 3.11 or newer with os.path.ALLOW_MISSING is required "
              "(3.11.13, 3.12.11, 3.13.4, 3.14, or a distribution backport)")
@@ -57,7 +58,9 @@ NOTICE_DIR = "THIRD_PARTY_LICENSES"
 # License notices both packages carry at the plugin root, each the candidate's blob at the same path:
 # the repository license and the notice of the vendored AT-SPI code that the runtime contains.
 NOTICE_PATHS = (LICENSE_PATH, f"{NOTICE_DIR}/atspi-MIT.txt")
-# A name under NOTICE_DIR as text cites it; check_notice_coverage requires every one cited to be packaged.
+# Text cites NOTICE_DIR/<name> when <name> is spelled in ASCII letters, digits, "-", and "_", with dots between
+# them; this reads the longest such spelling and does not detect a citation spelled otherwise.
+# check_notice_coverage requires every one cited to be packaged.
 NOTICE_REFERENCE = re.compile(re.escape(NOTICE_DIR).encode() + rb"/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)")
 CATALOG_PLUGIN_ROOT = "plugins/computer-use-linux"
 # The catalog's marketplace entry must route to the plugin root the catalog carries.
@@ -478,8 +481,8 @@ def check_notice_coverage(repo, candidate):
     """Refuse a candidate holding or citing a third-party notice that the packages would not carry.
 
     Every entry under NOTICE_DIR, and every NOTICE_DIR/<name> that any blob in the candidate tree
-    cites, must be one of NOTICE_PATHS, so vendored code that cites a notice there cannot ship without
-    it. A new notice is refused until NOTICE_PATHS adds it.
+    cites (as NOTICE_REFERENCE reads a citation), must be one of NOTICE_PATHS, so vendored code that
+    cites a notice there cannot ship without it. A new notice is refused until NOTICE_PATHS adds it.
     """
     with tempfile.TemporaryDirectory(prefix="cul-fork-release-git-") as home:
         env = isolated_git_env(home)
@@ -742,9 +745,10 @@ def export_candidate(repo, candidate, destination, scratch):
     for mode, oid, path in entries:
         target = root / path
         try:
-            # Distinct paths can still name one entry on a filesystem that folds or normalizes names, so ask
-            # the filesystem before creating anything: no existing parent of the entry may be a link. A parent
-            # this cannot examine is one the export cannot create either, since both use this path.
+            # Behind the lexical checks above, ask the filesystem before creating anything: refuse an entry
+            # with an existing parent that it reports as a link. Scratch that folds case or normalizes names is
+            # not supported. There distinct paths can name one entry, and non-strict realpath can report a
+            # linked parent as its own path, so this guard is no guarantee there.
             require(os.path.realpath(target.parent) == str(target.parent),
                     f"candidate tree entry {path} lies beneath a link")
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -762,9 +766,12 @@ def export_candidate(repo, candidate, destination, scratch):
         except (RecursionError, ValueError) as error:  # too deep to create, or unencodable on this host
             raise Refusal(f"cannot write candidate entry {path}: {type(error).__name__}") from None
     # Resolve only once every entry exists, so a link through another link resolves as the build sees it.
-    # Nothing is written or read through a link before this check: each entry's parents held no link when
-    # it was created, and each entry was created anew. A link that cannot be resolved (a loop, a file used
-    # as a directory, or a spelling too long to examine) refuses, since the check cannot say where it leads.
+    # On supported scratch, nothing is written or read through a link before this check: each entry's
+    # parents held no link when it was created, and each entry was created anew. A link that cannot be
+    # resolved (a loop, a file used as a directory, or a spelling too long to examine) refuses, since the
+    # check cannot say where it leads. One exception: before 3.13, realpath drops a regular file followed
+    # by ".." without examining it, so such a link exports broken, as a dangling one does, and nothing can
+    # be read through it.
     for mode, oid, path in entries:
         if mode == "120000":
             try:
@@ -944,10 +951,10 @@ def mcp_server_version(command, env, timeout=30):
                                   + errors.read().decode("utf-8", "replace")[-2000:])
                 buffer += chunk
             response = load_json_bytes(buffer.split(b"\n", 1)[0], "initialize response")
-            # Only a JSON-RPC result answering this request (ID 1, an integer) reports the version.
+            # Only a JSON-RPC result answering this request (ID 1, an integer, and no error) reports the version.
             require(isinstance(response, dict) and response.get("jsonrpc") == "2.0"
                     and type(response.get("id")) is int and response["id"] == 1
-                    and isinstance(response.get("result"), dict),
+                    and isinstance(response.get("result"), dict) and "error" not in response,
                     f"runtime's first message is not a JSON-RPC 2.0 result for initialize (ID 1): {response!r:.200}")
             info = response["result"].get("serverInfo")
             info = info if isinstance(info, dict) else {}

@@ -1124,7 +1124,7 @@ class BuilderTest(unittest.TestCase):
             with self.subTest(case=name):
                 result, escapes = results[name]
                 self.assertTrue(result.startswith(message), result)
-                # A row with a link really escapes on this filesystem, so its refusal is what keeps the build out.
+                # When `link` is set, the row really escapes on this filesystem, so its refusal keeps the build out.
                 self.assertEqual(escapes, link is not None)
                 if name in victims:
                     self.assertEqual(list(victims[name].iterdir()), [])
@@ -2118,6 +2118,7 @@ class RuntimeProbeTest(unittest.TestCase):
             "a fractional ID": ANSWER.replace('"id":1', '"id":1.0'),
             "no JSON-RPC version": ANSWER.replace('"jsonrpc":"2.0",', ""),
             "an error": '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"x"}}',
+            "a result and an error": ANSWER[:-1] + ',"error":{"code":-32603,"message":"x"}}',
             "a notification first": '{"jsonrpc":"2.0","method":"notifications/message","params":{}}',
         }
         for name, answer in cases.items():
