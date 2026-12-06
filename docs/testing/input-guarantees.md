@@ -83,9 +83,10 @@ the owner lookup deadline, partial-coordinate scrolls, snapshot serialization,
 refusing to capture for an unresolved target, a window scope whose
 application discovery misses, which must still return the pid's own tree, and
 an earlier `get_app_state` that finishes after a later-started one has
-returned, which must be refused without element indices. No case covers an
-earlier result that finished first: its indices carry no snapshot identity
-and, once a newer `get_app_state` commits, resolve against the newer snapshot
-(#83). The fork's AT-SPI bus
+returned, which must be refused without element indices, and `snapshot_id`:
+an index or selector naming a replaced snapshot must be refused by every
+element tool before any input or window raise, including an earlier result
+that finished first once a later-started `get_app_state` commits, while the
+current id, no id, and an `element_identifier` still act. The fork's AT-SPI bus
 connection can time out before the owner lookup's own deadline, so
 `owner-timeout` accepts either bound as long as the action refuses.

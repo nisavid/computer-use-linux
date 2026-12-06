@@ -64,7 +64,7 @@ const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 const KDE_PASTE_CANCELLED: &str = "Text input cancelled before paste dispatch.";
 const TEXT_INPUT_CANCELLED: &str = "Text input cancelled before dispatch.";
 /// The refusal for a `get_app_state` whose snapshot a newer request replaced.
-const SUPERSEDED_APP_STATE_MESSAGE: &str = "This get_app_state request was superseded by a newer get_app_state request; use that request's result.";
+const SUPERSEDED_APP_STATE_MESSAGE: &str = "This get_app_state request was superseded by a newer get_app_state request; use that request's result and snapshot_id, or call get_app_state again.";
 const KDE_KLIPPER_SERVICE: &str = "org.kde.klipper";
 const KDE_KLIPPER_PATH: &str = "/klipper";
 const KDE_KLIPPER_INTERFACE: &str = "org.kde.klipper.klipper";
@@ -81,6 +81,9 @@ const SHELL_RESPONSE_STREAM_BYTES: usize = 512 * 1024;
 /// Nodes and their requested scope must come from the same snapshot.
 #[derive(Default)]
 struct CachedAccessibilitySnapshot {
+    /// The snapshot_id results return for this tree; empty before the first
+    /// store. Every store gets a new one.
+    id: String,
     nodes: Vec<AccessibilityNode>,
     scope: CachedAccessibilityScope,
     /// The `get_app_state` request that produced this snapshot, in start order.
@@ -97,9 +100,56 @@ enum CachedAccessibilityScope {
     Unresolved,
 }
 
+/// Snapshot ids: a random prefix per server and a serial. The prefix keeps an
+/// id from an earlier server process from naming a snapshot of this one.
+struct SnapshotIds {
+    prefix: String,
+    serial: AtomicU64,
+}
+
+impl Default for SnapshotIds {
+    fn default() -> Self {
+        Self {
+            prefix: format!(
+                "{:08x}",
+                getrandom::u32().unwrap_or_else(|_| std::process::id())
+            ),
+            serial: AtomicU64::new(0),
+        }
+    }
+}
+
+impl SnapshotIds {
+    fn next(&self) -> String {
+        let serial = self.serial.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("{}-{serial}", self.prefix)
+    }
+}
+
+/// Refuse a `snapshot_id` that does not name the cached snapshot `current`.
+/// Indices and selectors resolve only against the cached tree, so once a later
+/// get_app_state replaced the named one, its indices may name other elements.
+fn check_snapshot_id(requested: Option<&str>, current: &str) -> std::result::Result<(), String> {
+    let Some(requested) = trimmed_nonempty(requested) else {
+        return Ok(());
+    };
+    if requested == current {
+        return Ok(());
+    }
+    let reason = if current.is_empty() {
+        "no snapshot is cached".to_string()
+    } else {
+        "a later get_app_state replaced it".to_string()
+    };
+    Err(format!(
+        "snapshot_id {requested:?} is not the cached snapshot: {reason}, and its element indices could name other elements now. Call get_app_state and use the element_index values and snapshot_id it returns."
+    ))
+}
+
 #[derive(Clone, Default)]
 pub struct ComputerUseLinux {
     last_snapshot: Arc<Mutex<CachedAccessibilitySnapshot>>,
+    snapshot_ids: Arc<SnapshotIds>,
     /// The last `get_app_state` request number handed out, so that a request
     /// that started earlier cannot replace a later request's snapshot.
     snapshot_requests: Arc<AtomicU64>,
@@ -445,7 +495,7 @@ impl ComputerUseLinux {
     #[tool(
         name = "get_app_state",
         output_schema = rmcp::handler::server::tool::schema_for_output::<GetAppStateOutput>(),
-        description = "Start an app use session if needed, then get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Screenshot results include coordinate_width, coordinate_height, scale, format, and quality when the returned image is downscaled or compressed; callers can request jpeg/quality for compression before resizing.",
+        description = "Start an app use session if needed, then get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. The result's snapshot_id names the tree: element_index and selector actions that pass it are refused once a later get_app_state replaced it. Screenshot results include coordinate_width, coordinate_height, scale, format, and quality when the returned image is downscaled or compressed; callers can request jpeg/quality for compression before resizing.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -577,14 +627,17 @@ impl ComputerUseLinux {
         };
         // A newer request has already committed its snapshot, so this
         // response's indices would resolve against that snapshot; refuse it.
-        if !self
+        let Some(committed_id) = self
             .commit_snapshot(&accessibility_tree, snapshot_scope, snapshot_request)
             .await
-        {
+        else {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 SUPERSEDED_APP_STATE_MESSAGE,
             )]));
-        }
+        };
+        // A failed tree read still commits, so that older ids are refused,
+        // but returns no indices to name.
+        let snapshot_id = accessibility_error.is_none().then_some(committed_id);
         let mut message = if let Some(error) = &accessibility_error {
             format!("MCP registration is working, but AT-SPI tree extraction failed: {error}")
         } else if let Some(capture) = &screenshot {
@@ -648,6 +701,7 @@ impl ComputerUseLinux {
             backend: "linux-atspi".to_string(),
             screenshot: screenshot.as_ref().map(ScreenshotSummary::from),
             screenshot_error,
+            snapshot_id,
             accessibility_tree,
             accessibility_tree_raw_count,
             tree_scoped,
@@ -829,6 +883,20 @@ impl ComputerUseLinux {
     async fn click(&self, Parameters(mut params): Parameters<ClickParams>) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
         let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        // Before the window is raised: a refused call changes nothing.
+        if let Err(message) = self.check_element_snapshot(
+            "click",
+            params.snapshot_id.as_deref(),
+            params.element_index.is_some() || !params.selector().is_empty(),
+        ) {
+            return Json(ActionOutput {
+                ok: false,
+                implemented: true,
+                action: "click".to_string(),
+                message,
+                received,
+            });
+        }
         let mut portal_target_point = None;
         let mut target_pid = params.pid;
         // Raise the target window first (if specified) so the click lands on the
@@ -1199,6 +1267,21 @@ impl ComputerUseLinux {
     ) -> Json<ActionOutput> {
         let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         let received = Some(serde_json::json!(params.clone()));
+        // An element_identifier names the object itself, not a snapshot node.
+        if let Err(message) = self.check_element_snapshot(
+            "set_value",
+            params.snapshot_id.as_deref(),
+            trimmed_nonempty(params.element_identifier.as_deref()).is_none()
+                && (params.element_index.is_some() || !params.selector().is_empty()),
+        ) {
+            return Json(ActionOutput {
+                ok: false,
+                implemented: true,
+                action: "set_value".to_string(),
+                message,
+                received,
+            });
+        }
         let object_ref = match self.resolve_object_ref(
             params.element_index,
             params.element_identifier.as_deref(),
@@ -1276,6 +1359,19 @@ impl ComputerUseLinux {
             }
         };
         let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        if let Err(message) = self.check_element_snapshot(
+            "scroll",
+            params.snapshot_id.as_deref(),
+            params.element_index.is_some(),
+        ) {
+            return Json(ActionOutput {
+                ok: false,
+                implemented: true,
+                action: "scroll".to_string(),
+                message,
+                received,
+            });
+        }
         let mut portal_target_point = None;
         let mut target_pid = params.pid;
         // Raise/focus the target window first (parity with click) so wheel
@@ -1921,7 +2017,7 @@ impl ComputerUseLinux {
     // can't be env!("CARGO_PKG_VERSION"); the MCP safety check (CI) fails the
     // build if it drifts from the Cargo version.
     version = "0.7.10",
-    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If diagnostics report windowing.can_list_windows=false on GNOME, call setup_window_targeting to install the optional GNOME Shell extension backend, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend can capture size-bounded screenshots through GNOME Shell or XDG Desktop Portal, read AT-SPI trees with action/value metadata, invoke native AT-SPI actions, set AT-SPI values or editable text, list/focus compositor windows through registered Linux window backends when the session permits it, attach best-effort terminal tty/process metadata to terminal windows, send coordinate or element-targeted click/scroll/drag input through the Wayland remote desktop portal when available, and send literal type_text through KDE clipboard integration with a semantic paste shortcut on Plasma Wayland, through portal keysyms on other Wayland sessions, through xdotool on X11, or through wtype on compatible Wayland desktops. When none of these is available, type_text refuses without sending input; raw ydotool typing is layout-dependent and runs only when COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1 is set. A successful type_text result describes dispatch; read the application value back before claiming insertion. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus — treat that warning as the input not landing. Screenshot, click, and input results warn when the target window or coordinate is partially or fully off-screen; use move_window/resize_window (GNOME Shell extension backend) to bring a window fully on-screen before retrying. scroll accepts the same window targeting and relative coordinates as click. get_app_state returns a compact readiness block by default; pass verbose=true for the full diagnostics dump. An explicit get_app_state scope that does not resolve returns an accessibility error instead of an unrelated tree, and an unresolved or hidden window target refuses capture; element actions require the scope of the most recently committed get_app_state snapshot to have resolved and the element's current AT-SPI owner to be verified. A get_app_state commits its snapshot, including a failed scope, when it finishes, unless a get_app_state that started later has already committed; the earlier one is then refused and returns no element indices. Element indices carry no per-response snapshot identity and resolve against the most recently committed snapshot: after a newer get_app_state commits, an index from an older result resolves to whichever element has that index in the newer snapshot, and the owner check passes against the newer scope. That mismatch is caught only when click or scroll names a target whose pid does not own the element; perform_action and set_value have no target field. Use element indices only from the last get_app_state you called, after it returns. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, or read budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 2000 and 64), not by lowering max_nodes. Electron apps expose no AT-SPI tree unless launched with --force-renderer-accessibility."
+    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If diagnostics report windowing.can_list_windows=false on GNOME, call setup_window_targeting to install the optional GNOME Shell extension backend, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend can capture size-bounded screenshots through GNOME Shell or XDG Desktop Portal, read AT-SPI trees with action/value metadata, invoke native AT-SPI actions, set AT-SPI values or editable text, list/focus compositor windows through registered Linux window backends when the session permits it, attach best-effort terminal tty/process metadata to terminal windows, send coordinate or element-targeted click/scroll/drag input through the Wayland remote desktop portal when available, and send literal type_text through KDE clipboard integration with a semantic paste shortcut on Plasma Wayland, through portal keysyms on other Wayland sessions, through xdotool on X11, or through wtype on compatible Wayland desktops. When none of these is available, type_text refuses without sending input; raw ydotool typing is layout-dependent and runs only when COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1 is set. A successful type_text result describes dispatch; read the application value back before claiming insertion. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. Pass that result's snapshot_id with the index or selector to click, scroll, perform_action, or set_value: each committed get_app_state snapshot replaces the cached one, and a call whose snapshot_id does not name the cached snapshot is refused before any input. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus — treat that warning as the input not landing. Screenshot, click, and input results warn when the target window or coordinate is partially or fully off-screen; use move_window/resize_window (GNOME Shell extension backend) to bring a window fully on-screen before retrying. scroll accepts the same window targeting and relative coordinates as click. get_app_state returns a compact readiness block by default; pass verbose=true for the full diagnostics dump. An explicit get_app_state scope that does not resolve returns an accessibility error instead of an unrelated tree, and an unresolved or hidden window target refuses capture; element actions require the scope of the most recently committed get_app_state snapshot to have resolved and the element's current AT-SPI owner to be verified. A get_app_state commits its snapshot, including a failed scope, when it finishes, unless a get_app_state that started later has already committed; the earlier one is then refused and returns no element indices or snapshot_id. A result whose accessibility tree read failed carries no snapshot_id. An element_index or selector passed without snapshot_id resolves against the most recently committed snapshot: after a newer get_app_state commits, an index from an older result resolves to whichever element has that index in the newer snapshot, and the owner check passes against the newer scope; only a click or scroll that names a target whose pid does not own that element catches the mismatch. An element_identifier names the AT-SPI object itself and is not checked against snapshot_id. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, or read budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 2000 and 64), not by lowering max_nodes. Electron apps expose no AT-SPI tree unless launched with --force-renderer-accessibility."
 )]
 impl ServerHandler for ComputerUseLinux {}
 
@@ -2614,6 +2710,11 @@ struct GetAppStateOutput {
     /// Screenshot metadata; the image itself is the first `image` content block.
     screenshot: Option<ScreenshotSummary>,
     screenshot_error: Option<String>,
+    /// Names this result's tree. Pass it with element_index or selector
+    /// actions: a call against a tree a later get_app_state replaced is
+    /// refused. Absent when the tree read failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_id: Option<String>,
     accessibility_tree: Vec<AccessibilityNode>,
     accessibility_tree_raw_count: usize,
     /// True when the snapshot was limited to selected app roots rather than the
@@ -2638,6 +2739,12 @@ struct GetAppStateOutput {
 struct ClickParams {
     #[serde(default)]
     element_index: Option<u32>,
+    /// snapshot_id of the get_app_state result the element_index or
+    /// selector comes from. If a later get_app_state replaced it, the call is
+    /// refused before any input. Without it, the element resolves in the
+    /// latest snapshot.
+    #[serde(default)]
+    snapshot_id: Option<String>,
     #[serde(default)]
     role: Option<String>,
     #[serde(default)]
@@ -2713,6 +2820,12 @@ impl ClickParams {
 struct ActionParams {
     #[serde(default)]
     element_index: Option<u32>,
+    /// snapshot_id of the get_app_state result the element_index or
+    /// selector comes from. If a later get_app_state replaced it, the call is
+    /// refused before any input. Without it, the element resolves in the
+    /// latest snapshot.
+    #[serde(default)]
+    snapshot_id: Option<String>,
     #[serde(default)]
     element_identifier: Option<String>,
     #[serde(default)]
@@ -2742,6 +2855,12 @@ impl ActionParams {
 struct SetValueParams {
     #[serde(default)]
     element_index: Option<u32>,
+    /// snapshot_id of the get_app_state result the element_index or
+    /// selector comes from. If a later get_app_state replaced it, the call is
+    /// refused before any input. Without it, the element resolves in the
+    /// latest snapshot.
+    #[serde(default)]
+    snapshot_id: Option<String>,
     #[serde(default)]
     element_identifier: Option<String>,
     #[serde(default)]
@@ -2770,6 +2889,11 @@ impl SetValueParams {
 struct ScrollParams {
     #[serde(default)]
     element_index: Option<u32>,
+    /// snapshot_id of the get_app_state result the element_index comes
+    /// from. If a later get_app_state replaced it, the call is refused before
+    /// any input. Without it, the element resolves in the latest snapshot.
+    #[serde(default)]
+    snapshot_id: Option<String>,
     #[serde(default)]
     x: Option<i32>,
     #[serde(default)]
@@ -3997,39 +4121,72 @@ impl ComputerUseLinux {
     /// otherwise a checked index could resolve to a different app's node.
     /// A snapshot from a request that started before the committed one is
     /// discarded, so an earlier request that finishes last cannot replace a
-    /// later request's snapshot. Returns whether the snapshot was stored; a
-    /// poisoned cache stores nothing.
+    /// later request's snapshot. Returns the stored snapshot's new id, or
+    /// `None` when nothing was stored; a poisoned cache stores nothing.
     async fn commit_snapshot(
         &self,
         nodes: &[AccessibilityNode],
         scope: CachedAccessibilityScope,
         request: u64,
-    ) -> bool {
+    ) -> Option<String> {
         let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         let Ok(mut cached) = self.last_snapshot.lock() else {
-            return false;
+            return None;
         };
         if request <= cached.request {
-            return false;
+            return None;
         }
+        let id = self.snapshot_ids.next();
         *cached = CachedAccessibilitySnapshot {
+            id: id.clone(),
             nodes: nodes.to_vec(),
             scope,
             request,
         };
-        true
+        Some(id)
     }
 
     #[cfg(test)]
-    fn cache_snapshot(&self, nodes: &[AccessibilityNode], scope: CachedAccessibilityScope) {
+    fn cache_snapshot(
+        &self,
+        nodes: &[AccessibilityNode],
+        scope: CachedAccessibilityScope,
+    ) -> String {
+        let id = self.snapshot_ids.next();
         if let Ok(mut cached) = self.last_snapshot.lock() {
             let request = cached.request;
             *cached = CachedAccessibilitySnapshot {
+                id: id.clone(),
                 nodes: nodes.to_vec(),
                 scope,
                 request,
             };
         }
+        id
+    }
+
+    /// The snapshot_id of the cached tree, empty before the first store.
+    fn cached_snapshot_id(&self) -> String {
+        self.last_snapshot
+            .lock()
+            .map(|snapshot| snapshot.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Refuse an element call whose `snapshot_id` names a replaced snapshot.
+    /// Callers hold the input lock, which every store takes, so the snapshot
+    /// checked here is the one the call then resolves its element in.
+    fn check_element_snapshot(
+        &self,
+        action: &str,
+        snapshot_id: Option<&str>,
+        names_cached_element: bool,
+    ) -> std::result::Result<(), String> {
+        if !names_cached_element {
+            return Ok(());
+        }
+        check_snapshot_id(snapshot_id, &self.cached_snapshot_id())
+            .map_err(|message| format!("{action} was not sent: {message}"))
     }
 
     /// Verify the current bus owner against the cached scope and action target.
@@ -4239,6 +4396,21 @@ impl ComputerUseLinux {
     ) -> Json<ActionOutput> {
         let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         let received = Some(serde_json::json!(params.clone()));
+        // An element_identifier names the object itself, not a snapshot node.
+        if let Err(message) = self.check_element_snapshot(
+            "perform_action",
+            params.snapshot_id.as_deref(),
+            trimmed_nonempty(params.element_identifier.as_deref()).is_none()
+                && (params.element_index.is_some() || !params.selector().is_empty()),
+        ) {
+            return Json(ActionOutput {
+                ok: false,
+                implemented: true,
+                action: "perform_action".to_string(),
+                message,
+                received,
+            });
+        }
         let object_ref = match self.resolve_object_ref(
             params.element_index,
             params.element_identifier.as_deref(),
@@ -7001,6 +7173,7 @@ mod tests {
             backend: "linux-atspi".to_string(),
             screenshot: screenshot.map(ScreenshotSummary::from),
             screenshot_error: None,
+            snapshot_id: None,
             accessibility_tree: Vec::new(),
             accessibility_tree_raw_count: 0,
             tree_scoped: true,
@@ -9463,6 +9636,7 @@ mod tests {
     fn relative_scroll_translates_coordinates() {
         let mut params = ScrollParams {
             element_index: None,
+            snapshot_id: None,
             x: Some(10),
             y: Some(20),
             direction: "down".to_string(),
@@ -9483,6 +9657,7 @@ mod tests {
     fn window_targeted_scroll_defaults_to_window_center() {
         let mut params = ScrollParams {
             element_index: None,
+            snapshot_id: None,
             x: None,
             y: None,
             direction: "down".to_string(),
@@ -9503,6 +9678,7 @@ mod tests {
     fn window_targeted_scroll_with_empty_capture_rect_errors() {
         let mut params = ScrollParams {
             element_index: None,
+            snapshot_id: None,
             x: None,
             y: None,
             direction: "down".to_string(),
@@ -9524,6 +9700,7 @@ mod tests {
     fn relative_scroll_rejects_out_of_bounds() {
         let mut params = ScrollParams {
             element_index: None,
+            snapshot_id: None,
             x: Some(801),
             y: Some(20),
             direction: "down".to_string(),
@@ -9912,20 +10089,18 @@ mod node_target_scope_tests {
         // The later request fails fast and commits first; the earlier request
         // finishes its tree walk last and must not revive its scope.
         let backend = ComputerUseLinux::default();
-        assert!(
-            backend
-                .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 2)
-                .await
-        );
-        assert!(
-            !backend
-                .commit_snapshot(
-                    std::slice::from_ref(&earlier),
-                    CachedAccessibilityScope::Scoped { pid: Some(10) },
-                    1,
-                )
-                .await
-        );
+        assert!(backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 2)
+            .await
+            .is_some());
+        assert!(backend
+            .commit_snapshot(
+                std::slice::from_ref(&earlier),
+                CachedAccessibilityScope::Scoped { pid: Some(10) },
+                1,
+            )
+            .await
+            .is_none());
         assert!(matches!(
             backend.last_snapshot.lock().unwrap().scope,
             CachedAccessibilityScope::Unresolved
@@ -9942,20 +10117,18 @@ mod node_target_scope_tests {
         // fails last and must not discard the later scope.
         let backend = ComputerUseLinux::default();
         let later = cached_node(3, ":1.20/org/a11y/atspi/accessible/99");
-        assert!(
-            backend
-                .commit_snapshot(
-                    std::slice::from_ref(&later),
-                    CachedAccessibilityScope::Scoped { pid: Some(20) },
-                    2,
-                )
-                .await
-        );
-        assert!(
-            !backend
-                .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 1)
-                .await
-        );
+        assert!(backend
+            .commit_snapshot(
+                std::slice::from_ref(&later),
+                CachedAccessibilityScope::Scoped { pid: Some(20) },
+                2,
+            )
+            .await
+            .is_some());
+        assert!(backend
+            .commit_snapshot(&[], CachedAccessibilityScope::Unresolved, 1)
+            .await
+            .is_none());
         let snapshot = backend.last_snapshot.lock().unwrap();
         assert!(matches!(
             snapshot.scope,
@@ -9984,5 +10157,313 @@ mod node_target_scope_tests {
             backend.last_snapshot.lock().unwrap().scope,
             CachedAccessibilityScope::Scoped { pid: Some(11) }
         ));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_handle_tests {
+    use super::*;
+
+    const FIRST_REF: &str = ":1.10/org/a11y/atspi/accessible/7";
+    const SECOND_REF: &str = ":1.20/org/a11y/atspi/accessible/7";
+    const IDENTIFIER_REF: &str = ":1.30/org/a11y/atspi/accessible/9";
+
+    fn node(object_ref: &str) -> AccessibilityNode {
+        AccessibilityNode {
+            index: 0,
+            parent_index: None,
+            depth: 1,
+            object_ref: object_ref.to_string(),
+            role: "push button".to_string(),
+            name: Some("Save".to_string()),
+            description: None,
+            child_count: 0,
+            bounds: Some(Bounds {
+                x: 100,
+                y: 100,
+                width: 80,
+                height: 20,
+            }),
+            states: vec!["enabled".to_string()],
+            actions: vec![AccessibilityAction {
+                index: 0,
+                name: "click".to_string(),
+                description: String::new(),
+                keybinding: String::new(),
+            }],
+            value: None,
+            text: None,
+            supports_editable_text: true,
+        }
+    }
+
+    /// The next check after the snapshot check. An unresolved scope refuses
+    /// every element call before any bus lookup, so a call that passes the
+    /// snapshot check stops here without touching the desktop.
+    const SCOPE_REFUSAL: &str = "The latest requested accessibility scope failed";
+
+    #[test]
+    fn every_store_gets_a_new_id_and_servers_do_not_share_ids() {
+        let backend = ComputerUseLinux::default();
+        assert_eq!(backend.cached_snapshot_id(), "");
+        let first = backend.cache_snapshot(&[node(FIRST_REF)], CachedAccessibilityScope::Unscoped);
+        let second = backend.cache_snapshot(&[node(FIRST_REF)], CachedAccessibilityScope::Unscoped);
+        assert_ne!(first, second);
+        assert_eq!(backend.cached_snapshot_id(), second);
+        let (prefix, _) = first.split_once('-').unwrap();
+        assert!(second.starts_with(&format!("{prefix}-")), "{second}");
+        // A server started later, or another server, names its own snapshots.
+        let other = ComputerUseLinux::default()
+            .cache_snapshot(&[node(FIRST_REF)], CachedAccessibilityScope::Unscoped);
+        assert!(!other.starts_with(&format!("{prefix}-")), "{other}");
+    }
+
+    #[test]
+    fn snapshot_id_check() {
+        assert_eq!(check_snapshot_id(None, "ab-2"), Ok(()));
+        assert_eq!(check_snapshot_id(Some("  "), "ab-2"), Ok(()));
+        assert_eq!(check_snapshot_id(Some("ab-2"), "ab-2"), Ok(()));
+        assert_eq!(check_snapshot_id(Some(" ab-2 "), "ab-2"), Ok(()));
+        assert_eq!(
+            check_snapshot_id(Some("ab-1"), "ab-2"),
+            Err("snapshot_id \"ab-1\" is not the cached snapshot: a later get_app_state replaced it, and its element indices could name other elements now. Call get_app_state and use the element_index values and snapshot_id it returns.".to_string())
+        );
+        assert!(check_snapshot_id(Some("ab-1"), "")
+            .unwrap_err()
+            .starts_with(
+                "snapshot_id \"ab-1\" is not the cached snapshot: no snapshot is cached,"
+            ));
+    }
+
+    /// After a second snapshot replaces the first, the first snapshot's index
+    /// names a node of the second tree; naming the first snapshot refuses it on
+    /// every element tool, before the call resolves or checks the element.
+    #[tokio::test]
+    async fn an_index_from_a_replaced_snapshot_is_refused() {
+        let backend = ComputerUseLinux::default();
+        let first =
+            backend.cache_snapshot(&[node(FIRST_REF)], CachedAccessibilityScope::Unresolved);
+        let second =
+            backend.cache_snapshot(&[node(SECOND_REF)], CachedAccessibilityScope::Unresolved);
+        let stale = |action: &str, message: &str| {
+            assert!(
+                message.starts_with(&format!(
+                    "{action} was not sent: snapshot_id {first:?} is not the cached snapshot: a later get_app_state replaced it"
+                )),
+                "{message}"
+            );
+        };
+        let passed = |action: &str, message: &str| {
+            assert!(message.contains(SCOPE_REFUSAL), "{action}: {message}");
+        };
+        let click = |arguments: serde_json::Value| {
+            let backend = backend.clone();
+            async move {
+                let params: ClickParams = serde_json::from_value(arguments).unwrap();
+                backend.click(Parameters(params)).await.0
+            }
+        };
+        let scroll = |arguments: serde_json::Value| {
+            let backend = backend.clone();
+            async move {
+                let params: ScrollParams = serde_json::from_value(arguments).unwrap();
+                backend.scroll(Parameters(params)).await.0
+            }
+        };
+        let set_value = |arguments: serde_json::Value| {
+            let backend = backend.clone();
+            async move {
+                let params: SetValueParams = serde_json::from_value(arguments).unwrap();
+                backend.set_value(Parameters(params)).await.0
+            }
+        };
+        let perform_action = |arguments: serde_json::Value| {
+            let backend = backend.clone();
+            async move {
+                let params: ActionParams = serde_json::from_value(arguments).unwrap();
+                backend.perform_element_action(&params, None).await.0
+            }
+        };
+
+        for (by, current) in [
+            (
+                serde_json::json!({"element_index": 0}),
+                serde_json::json!({"element_index": 0, "snapshot_id": second}),
+            ),
+            (
+                serde_json::json!({"role": "push button"}),
+                serde_json::json!({"role": "push button", "snapshot_id": second}),
+            ),
+        ] {
+            let mut named_first = by.clone();
+            named_first["snapshot_id"] = serde_json::json!(first);
+            let result = click(named_first.clone()).await;
+            assert!(!result.ok);
+            stale("click", &result.message);
+            let result = perform_action(named_first.clone()).await;
+            assert!(!result.ok);
+            stale("perform_action", &result.message);
+            let mut with_value = named_first.clone();
+            with_value["value"] = serde_json::json!("typed");
+            let result = set_value(with_value).await;
+            assert!(!result.ok);
+            stale("set_value", &result.message);
+
+            // The current snapshot, or none named, passes to the next check.
+            for arguments in [by.clone(), current.clone()] {
+                passed("click", &click(arguments.clone()).await.message);
+                passed(
+                    "perform_action",
+                    &perform_action(arguments.clone()).await.message,
+                );
+                let mut with_value = arguments.clone();
+                with_value["value"] = serde_json::json!("typed");
+                passed("set_value", &set_value(with_value).await.message);
+            }
+        }
+        let result = scroll(serde_json::json!({
+            "element_index": 0, "snapshot_id": first, "direction": "down"
+        }))
+        .await;
+        assert!(!result.ok);
+        stale("scroll", &result.message);
+        for arguments in [
+            serde_json::json!({"element_index": 0, "direction": "down"}),
+            serde_json::json!({"element_index": 0, "snapshot_id": second, "direction": "down"}),
+        ] {
+            passed("scroll", &scroll(arguments).await.message);
+        }
+
+        // An element_identifier names the object itself, not a snapshot node,
+        // so the element_index beside it is not checked against snapshot_id.
+        let by_identifier = serde_json::json!({
+            "element_identifier": IDENTIFIER_REF, "element_index": 0, "snapshot_id": first
+        });
+        passed(
+            "perform_action",
+            &perform_action(by_identifier.clone()).await.message,
+        );
+        let mut with_value = by_identifier;
+        with_value["value"] = serde_json::json!("typed");
+        passed("set_value", &set_value(with_value).await.message);
+    }
+
+    /// The earlier request finishes first while the later one is pending: its
+    /// snapshot stays current, so its id is accepted, until the later request
+    /// commits and replaces it.
+    #[tokio::test]
+    async fn an_earlier_snapshot_stays_current_until_a_later_request_commits() {
+        let backend = ComputerUseLinux::default();
+        let earlier = backend.snapshot_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let later = backend.snapshot_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let earlier_id = backend
+            .commit_snapshot(
+                &[node(FIRST_REF)],
+                CachedAccessibilityScope::Scoped { pid: Some(10) },
+                earlier,
+            )
+            .await
+            .expect("the earlier request commits while the later one is pending");
+        assert_eq!(
+            backend.check_element_snapshot("perform_action", Some(&earlier_id), true),
+            Ok(())
+        );
+        let later_id = backend
+            .commit_snapshot(
+                &[node(SECOND_REF)],
+                CachedAccessibilityScope::Scoped { pid: Some(20) },
+                later,
+            )
+            .await
+            .expect("the later request commits");
+        assert!(backend
+            .check_element_snapshot("perform_action", Some(&earlier_id), true)
+            .unwrap_err()
+            .starts_with(&format!(
+                "perform_action was not sent: snapshot_id {earlier_id:?} is not the cached snapshot"
+            )));
+        assert_eq!(
+            backend.check_element_snapshot("perform_action", Some(&later_id), true),
+            Ok(())
+        );
+        // A call that names no cached element is not checked.
+        assert_eq!(
+            backend.check_element_snapshot("perform_action", Some(&earlier_id), false),
+            Ok(())
+        );
+    }
+
+    /// A newer request whose task is aborted before it stores replaces
+    /// nothing: the earlier request still commits, and its id stays
+    /// current. A request that finishes after a later one committed
+    /// stores nothing and leaves the later id current. Client cancellation
+    /// does not drop the handler: rmcp cancels only the request token, so a
+    /// cancelled get_app_state still commits.
+    #[tokio::test]
+    async fn only_a_committed_request_replaces_the_snapshot() {
+        let backend = ComputerUseLinux::default();
+        let earlier = backend.snapshot_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let newer = backend.snapshot_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        // The newer request waits for the input lock to commit, and its task
+        // is aborted while it waits.
+        let input_guard = Arc::clone(&backend.input_operation_lock).lock_owned().await;
+        let aborted = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .commit_snapshot(
+                        &[node(SECOND_REF)],
+                        CachedAccessibilityScope::Unscoped,
+                        newer,
+                    )
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        aborted.abort();
+        assert!(aborted.await.unwrap_err().is_cancelled());
+        drop(input_guard);
+        assert_eq!(backend.cached_snapshot_id(), "");
+        let earlier_id = backend
+            .commit_snapshot(
+                &[node(FIRST_REF)],
+                CachedAccessibilityScope::Unscoped,
+                earlier,
+            )
+            .await
+            .expect("a dropped newer commit does not supersede the earlier one");
+        assert_eq!(backend.cached_snapshot_id(), earlier_id);
+        assert_eq!(
+            backend.check_element_snapshot("click", Some(&earlier_id), true),
+            Ok(())
+        );
+
+        let earlier_start = backend.snapshot_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let later_start = backend.snapshot_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let later_id = backend
+            .commit_snapshot(
+                &[node(SECOND_REF)],
+                CachedAccessibilityScope::Unscoped,
+                later_start,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .commit_snapshot(
+                    &[node(FIRST_REF)],
+                    CachedAccessibilityScope::Unscoped,
+                    earlier_start
+                )
+                .await,
+            None
+        );
+        assert_eq!(backend.cached_snapshot_id(), later_id);
+    }
+
+    #[test]
+    fn a_superseded_get_app_state_names_the_way_back() {
+        assert!(SUPERSEDED_APP_STATE_MESSAGE.ends_with("or call get_app_state again."));
+        assert!(!SUPERSEDED_APP_STATE_MESSAGE.contains("index"));
     }
 }
