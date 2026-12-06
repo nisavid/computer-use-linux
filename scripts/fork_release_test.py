@@ -2059,7 +2059,7 @@ ANSWER = ('{"jsonrpc":"2.0","id":1,"result":{"serverInfo":'
 
 
 class RuntimeProbeTest(unittest.TestCase):
-    """The builder's real version probe against small stand-in MCP servers."""
+    """The builder's real version probe, and the contained-start client, against small stand-in MCP servers."""
 
     def setUp(self):
         self.module = load_builder(BUILDER)
@@ -2126,6 +2126,25 @@ class RuntimeProbeTest(unittest.TestCase):
                 command = self.server(f"read -r request\nprintf '%s\\n' '{answer}'\ncat >/dev/null\n")
                 self.assertIn("not a JSON-RPC 2.0 result for initialize (ID 1)",
                               self.probe(command).get("refusal", ""))
+
+    def test_contained_starts_count_only_results_to_requests_already_sent(self):
+        env = {"PATH": "/usr/bin:/bin"}
+        tools = '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+        responses, _ = mcp_session(self.server(
+            f"read -r request\nprintf '%s\\n' '{ANSWER}'\nread -r initialized\nread -r request\n"
+            f"printf '%s\\n' '{tools}'\ncat >/dev/null\n"), env, timeout=10)
+        self.assertEqual(sorted(responses), [1, 2])
+        cases = {
+            # The tools/list reply comes first, so it arrives before tools/list is sent.
+            "a tools/list reply before the request": ([tools, ANSWER], "answered no request it was sent"),
+            "a boolean ID": ([ANSWER.replace('"id":1', '"id":true')], "answered no request it was sent"),
+            "a result and an error": ([ANSWER[:-1] + ',"error":{"code":-32603,"message":"x"}}'], "request 1 failed"),
+        }
+        for name, (lines, pattern) in cases.items():
+            with self.subTest(case=name), self.assertRaisesRegex(AssertionError, pattern):
+                replies = " ".join(f"'{line}'" for line in lines)
+                mcp_session(self.server(f"read -r request\nprintf '%s\\n' {replies}\ncat >/dev/null\n"),
+                            env, timeout=10)
 
 
 # --------------------------------------------------------------------------
@@ -2312,14 +2331,15 @@ def mcp_session(command, env, timeout=60):
     """Initialize an MCP stdio server, then list its tools; return (responses, stderr).
 
     It follows the MCP lifecycle: `initialize`, then, only after a JSON-RPC result answers it,
-    `notifications/initialized` and `tools/list`.
+    `notifications/initialized` and `tools/list`. A message with an ID must answer a request already
+    sent, and a reply counts only as a result with no error, as the builder's version probe requires.
     """
     initialize = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                   "params": {"protocolVersion": "2024-11-05", "capabilities": {},
                              "clientInfo": {"name": "fork-release-contained-start", "version": "0"}}}
     initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
     list_tools = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
-    responses, buffer = {}, b""
+    responses, buffer, sent = {}, b"", set()
     # A file, not a pipe: the live server holds stderr open and may log freely.
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
@@ -2328,6 +2348,8 @@ def mcp_session(command, env, timeout=60):
         def send(*messages):
             for message in messages:
                 process.stdin.write((json.dumps(message) + "\n").encode())
+                if "id" in message:
+                    sent.add(message["id"])
             process.stdin.flush()
 
         def answer(request_id):
@@ -2349,9 +2371,13 @@ def mcp_session(command, env, timeout=60):
                     line, buffer = buffer.split(b"\n", 1)
                     response = json.loads(line)
                     if "id" in response:
+                        # Python takes True for 1 as a key, so check the type as well as the value.
+                        if type(response["id"]) is not int or response["id"] not in sent:
+                            raise AssertionError(f"MCP server answered no request it was sent: {response!r:.200}")
                         responses[response["id"]] = response
             response = responses[request_id]
-            if response.get("jsonrpc") != "2.0" or not isinstance(response.get("result"), dict):
+            if (response.get("jsonrpc") != "2.0" or not isinstance(response.get("result"), dict)
+                    or "error" in response):
                 raise AssertionError(f"MCP request {request_id} failed: {response!r}")
             return response
 
