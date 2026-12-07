@@ -150,16 +150,17 @@ builder files differ from its revision, `Cargo.toml`, `Cargo.lock`, or
 `package.json` disagrees with the full version, the candidate's plugin source,
 `LICENSE`, `THIRD_PARTY_LICENSES/atspi-MIT.txt`, or marketplace is not a regular
 file or breaks the package-content policy below, the candidate holds or cites a
-third-party notice that the packages do not carry, the candidate tree repeats a
-path, places an entry beneath another entry or a link, or holds an entry the
-export cannot write, a candidate link has an empty or NUL-bearing target, cannot
-be resolved (for example a loop, a file used as a directory, or a name too long
-to examine), or resolves outside the exported tree, the baseline binds another
-candidate, divergence digest, or version line, a real allocation receipt does
-not match the construction or its destinations, a real construction's
-publication-state record does not show that neither the version's tag nor any
-release of it exists, or the runtime does not answer MCP `initialize` (request
-ID 1) with a result reporting the full version. Every refusal in that list
+third-party notice that the packages do not carry, the candidate tree lists
+two files or links at one path, places an entry beneath another entry or
+a link, or holds an entry the export cannot write, a candidate link has
+an empty or NUL-bearing target, cannot be resolved (for example a loop,
+a file used as a directory, or a name too long to examine), or resolves
+outside the exported tree, the baseline binds another candidate, divergence
+digest, or version line, a real allocation receipt does not match the
+construction or its destinations, a real construction's publication-state
+record does not show that neither the version's tag nor any release of
+it exists, or the runtime does not answer MCP `initialize` (request ID 1)
+with a result reporting the full version. Every refusal in that list
 except the last comes before the build. Python 3.11 and 3.12 do not check that
 a regular file in a link's target is a directory; they fail on one only when
 they look up a name beneath it. So on those versions, a link that uses a regular
@@ -169,6 +170,13 @@ it resolves outside the exported tree or cannot be resolved for another reason,
 it exports as a broken link, as a dangling link does, and nothing can be read
 through it. `construct` validates the manifest and every output, then writes
 `release-manifest.json` and its `.sha256` file.
+
+`git fsck` rejects a tree that holds two directory entries with one name, but
+`construct` does not refuse such a tree. Unless a refusal above applies, the
+export merges the two into one directory with the contents of both, and the
+checks read the same merged contents. The one exception is the divergence
+record, which `construct` reads by its path: that lookup sees only the first of
+the two entries, so `construct` refuses when only the second holds the record.
 
 `construct` (on the candidate, before it builds, and on its outputs) and
 `validate --outputs` enforce one closed package-content policy, so a package can
