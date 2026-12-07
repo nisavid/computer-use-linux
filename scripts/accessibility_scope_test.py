@@ -121,13 +121,14 @@ class Service:
                     (self.connection.get_unique_name(), ROOT + '/entry')]
         return []
 
-    def release_window_lists(self):
+    def release_window_lists(self, count=None):
         _, GLib = gio()
+        released = self.held_window_lists[:count]
+        del self.held_window_lists[:count]
 
         def release():
-            for invocation in self.held_window_lists:
+            for invocation in released:
                 invocation.return_value(GLib.Variant('(s)', (json.dumps(self.windows),)))
-            self.held_window_lists.clear()
             return False
         GLib.idle_add(release)
 
@@ -671,6 +672,7 @@ else:
                     'superseded get_app_state returned element indices', result)
                 text = ' '.join(item.get('text', '') for item in result['content'])
                 assert 'superseded by a newer get_app_state request' in text and 'index' not in text, result
+                assert 'call get_app_state again' in text, result
                 state = tool_output(later)
                 assert state['tree_scoped'] and state['accessibility_error'] is None, state
                 names = {node.get('name') for node in state['accessibility_tree']}
@@ -679,6 +681,112 @@ else:
                 action = call('perform_action', {'element_index': button_b['index']})
                 assert action['ok'] and read_app(apps[1])['activations'] == 1, action
                 assert read_app(apps[0])['activations'] == 0, 'an action activated the superseded application'
+            elif case == 'snapshot-id':
+                # Indices are numbered from 0 in every snapshot, so after B's
+                # snapshot commits, A's indices name B's elements.
+                state_a = call('get_app_state', {'pid': apps[0]['pid'], 'include_screenshot': False})
+                assert state_a['tree_scoped'] and state_a['accessibility_error'] is None, state_a
+                id_a = state_a.get('snapshot_id')
+                button_a = next(n for n in state_a['accessibility_tree'] if n.get('name') == 'Fixture A button')
+                entry_a = next(n for n in state_a['accessibility_tree'] if n.get('name') == 'Fixture A entry')
+                state_b = call('get_app_state', {'pid': apps[1]['pid'], 'include_screenshot': False})
+                assert state_b['tree_scoped'] and state_b['accessibility_error'] is None, state_b
+                id_b = state_b.get('snapshot_id')
+                button_b = next(n for n in state_b['accessibility_tree'] if n.get('name') == 'Fixture B button')
+                entry_b = next(n for n in state_b['accessibility_tree'] if n.get('name') == 'Fixture B entry')
+                assert (button_a['index'], entry_a['index']) == (button_b['index'], entry_b['index']), (state_a, state_b)
+
+                def both_apps():
+                    return read_app(apps[0]), read_app(apps[1])
+
+                focus = [window['focused'] for window in service.windows]
+                before = both_apps()
+                for action, arguments in [
+                        ('perform_action', {'element_index': button_a['index']}),
+                        ('perform_action', {'role': 'push button'}),
+                        ('set_value', {'element_index': entry_a['index'], 'value': 'stale'}),
+                        ('set_value', {'role': 'entry', 'value': 'stale'}),
+                        ('click', {'element_index': button_a['index']}),
+                        ('click', {'role': 'push button'}),
+                        ('click', {'element_index': button_a['index'], 'window_id': 2}),
+                        ('scroll', {'element_index': button_a['index'], 'direction': 'down'}),
+                        ('scroll', {'element_index': button_a['index'], 'window_id': 2, 'direction': 'down'})]:
+                    result = call(action, {**arguments, 'snapshot_id': id_a})
+                    after = both_apps()
+                    assert not result['ok'] and after == before, (
+                        'an element call naming a replaced snapshot acted', action, arguments, result, before, after)
+                    assert result['message'].startswith(action + ' was not sent: snapshot_id ' + json.dumps(id_a)
+                                                        + ' is not the cached snapshot: a later get_app_state replaced it'), (action, result)
+                    assert [window['focused'] for window in service.windows] == focus, (
+                        'a refused call raised its window', action, service.windows)
+                assert isinstance(id_a, str) and isinstance(id_b, str) and id_a != id_b, (id_a, id_b)
+                prefix, serial = id_a.rsplit('-', 1)
+                assert serial.isdigit() and id_b == prefix + '-' + str(int(serial) + 1), (id_a, id_b)
+
+                result = call('perform_action', {'element_index': button_b['index'], 'snapshot_id': id_b})
+                assert result['ok'] and read_app(apps[1])['activations'] == 1, result
+                result = call('set_value', {'element_index': entry_b['index'], 'value': 'current', 'snapshot_id': id_b})
+                assert result['ok'] and read_app(apps[1])['text'] == 'current', result
+                # Without snapshot_id, the index resolves in the latest snapshot.
+                result = call('perform_action', {'element_index': button_b['index']})
+                assert result['ok'] and read_app(apps[1])['activations'] == 2, result
+                # An element_identifier names the object, not a snapshot node, so the
+                # stale index beside it is not checked.
+                result = call('perform_action', {'element_identifier': button_b['object_ref'],
+                                                 'element_index': button_a['index'], 'snapshot_id': id_a})
+                assert result['ok'] and read_app(apps[1])['activations'] == 3, result
+                assert read_app(apps[0]) == before[0], 'an action reached application A'
+
+                # A failed scope commits without an id, and the earlier id is refused.
+                state = call('get_app_state', {'title': 'Missing fixture title', 'include_screenshot': False})
+                assert state['accessibility_error'] and not state['accessibility_tree'], state
+                assert 'snapshot_id' not in state, state
+                before = both_apps()
+                result = call('perform_action', {'element_index': button_b['index'], 'snapshot_id': id_b})
+                assert not result['ok'] and both_apps() == before, result
+                assert 'is not the cached snapshot' in result['message'], result
+
+                # The earlier request finishes first while the later one is
+                # pending: its id stays current until the later one commits.
+                service.hold_next_window_list = True
+                earlier = start_call('get_app_state', {'window_id': 1, 'include_screenshot': False})
+                deadline = time.monotonic() + 5
+                while not service.held_window_lists and time.monotonic() < deadline:
+                    poll_responses(.05)
+                assert len(service.held_window_lists) == 1, 'the earlier get_app_state did not reach the held window lookup'
+                service.hold_next_window_list = True
+                later = start_call('get_app_state', {'window_id': 2, 'include_screenshot': False})
+                deadline = time.monotonic() + 5
+                while len(service.held_window_lists) < 2 and time.monotonic() < deadline:
+                    poll_responses(.05)
+                assert len(service.held_window_lists) == 2, 'the later get_app_state did not reach the held window lookup'
+                service.release_window_lists(1)
+                deadline = time.monotonic() + 10
+                while earlier not in responses and time.monotonic() < deadline:
+                    poll_responses(.05)
+                assert earlier in responses and later not in responses, 'the earlier get_app_state did not finish first'
+                state_e = tool_output(earlier)
+                id_e = state_e.get('snapshot_id')
+                button_e = next(n for n in state_e['accessibility_tree'] if n.get('name') == 'Fixture A button')
+                activations_a = read_app(apps[0])['activations']
+                result = call('perform_action', {'element_index': button_e['index'], 'snapshot_id': id_e})
+                assert result['ok'] and read_app(apps[0])['activations'] == activations_a + 1, result
+                assert later not in responses, 'the later get_app_state finished before the earlier id was used'
+                service.release_window_lists()
+                deadline = time.monotonic() + 10
+                while later not in responses and time.monotonic() < deadline:
+                    poll_responses(.05)
+                assert later in responses and not response_bytes, 'the later get_app_state did not finish'
+                state_l = tool_output(later)
+                id_l = state_l.get('snapshot_id')
+                assert isinstance(id_l, str) and id_l != id_e, (id_e, id_l)
+                before = both_apps()
+                result = call('perform_action', {'element_index': button_e['index'], 'snapshot_id': id_e})
+                assert not result['ok'] and both_apps() == before, result
+                assert 'is not the cached snapshot' in result['message'], result
+                button_l = next(n for n in state_l['accessibility_tree'] if n.get('name') == 'Fixture B button')
+                result = call('perform_action', {'element_index': button_l['index'], 'snapshot_id': id_l})
+                assert result['ok'] and read_app(apps[1])['activations'] == before[1]['activations'] + 1, result
             elif case == 'screenshot-target':
                 state = call('get_app_state', {'title': 'Missing fixture title', 'include_screenshot': True})
                 assert state['screenshot'] is None and state['screenshot_error'], state
@@ -702,7 +810,7 @@ def main():
     parser.add_argument('--case', default='all', choices=['all', 'unresolved-title', 'missing-pid',
         'unknown-owner', 'window-without-pid', 'scope-and-cache', 'failed-scope-cache', 'stale-owner',
         'owner-timeout', 'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target',
-        'discovery-miss', 'superseded-snapshot'])
+        'discovery-miss', 'superseded-snapshot', 'snapshot-id'])
     parser.add_argument('--private', action='store_true')
     parser.add_argument('--application', nargs=2, metavar=('ADDRESS', 'LABEL'))
     args = parser.parse_args()
@@ -717,7 +825,7 @@ def main():
         cases = ['unresolved-title', 'missing-pid', 'unknown-owner', 'window-without-pid',
                  'scope-and-cache', 'failed-scope-cache', 'stale-owner', 'owner-timeout',
                  'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target',
-                 'discovery-miss', 'superseded-snapshot'] if args.case == 'all' else [args.case]
+                 'discovery-miss', 'superseded-snapshot', 'snapshot-id'] if args.case == 'all' else [args.case]
         for case in cases:
             subprocess.run(['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                             '--unshare-pid', '--unshare-net', '--unshare-ipc', '--die-with-parent',

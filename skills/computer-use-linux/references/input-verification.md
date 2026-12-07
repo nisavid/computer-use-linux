@@ -22,13 +22,15 @@ about one application, explicitly target that application in every
    before using its indices. Element identifiers and indices require a current
    owner matching the scope of the most recently committed snapshot: that of
    the most recent `get_app_state` to finish without being refused as
-   superseded. Indices carry no per-response snapshot identity and resolve
-   against that snapshot, so once a newer `get_app_state` finishes, an index
-   from an older result resolves to whichever element has that index in the
-   newer snapshot. Only a `click` or `scroll` that names a target whose pid
-   does not own that element catches the mismatch; `perform_action` and
-   `set_value` have no target field. Use indices only from the last
-   `get_app_state` you called, after it returns.
+   superseded. Pass the `snapshot_id` of the result an index or selector came
+   from: once a newer `get_app_state` commits, `click`, `perform_action`, and
+   `set_value` refuse an index or selector that names the replaced snapshot,
+   and `scroll`, which takes an index but no selector, refuses such an index,
+   all before any input. Without
+   `snapshot_id`, an index resolves against the most recently committed
+   snapshot, so an index from an older result resolves to whichever element
+   has that index in the newer snapshot. An element identifier is not checked
+   against `snapshot_id`.
 3. Use `type_text` for text and `press_key` for a deliberate key or chord.
    Keep terminal targets explicit: terminal paste bindings can differ from
    ordinary editable widgets in the same window.

@@ -70,16 +70,15 @@ The fork carries these runtime behavior changes:
   refuse when the scope of the most recently committed `get_app_state`
   snapshot failed or does not contain the element, and require a verified
   current AT-SPI owner, with a 2-second lookup bound. A `get_app_state` that
-  finishes after one that started later has committed is refused and returns
-  no element indices. Element indices carry no per-response snapshot identity
-  and resolve against the most recently committed snapshot: an index from an
-  earlier result that finished first resolves, once a newer `get_app_state`
-  commits, to whichever element has that index in the newer snapshot, and the
-  owner check passes against the newer scope. Only a `click` or `scroll` that
-  names a target whose pid does not own that element catches the mismatch;
-  `perform_action` and `set_value` have no target field. Upstream's
-  `snapshot_id` handles (`d58a1e1`) add snapshot identity; porting them is
-  tracked in #83. Application discovery for a window or pid scope is
+  finishes after one that started later has committed is refused, returns no
+  element indices or `snapshot_id`, and says to use the newer request's result
+  and `snapshot_id` or to call `get_app_state` again. An element index or
+  selector passed without `snapshot_id` resolves against the most recently
+  committed snapshot: an index from an earlier result resolves, once a newer
+  `get_app_state` commits, to whichever element has that index in the newer
+  snapshot, and the owner check passes against the newer scope. Only a
+  `click` or `scroll` that names a target whose pid does not own that element
+  catches that mismatch. Application discovery for a window or pid scope is
   bounded at 2 seconds; when it misses, a scope with no explicit application
   name selects the pid's own roots.
   A window target with no known process id gets an
@@ -88,6 +87,29 @@ The fork carries these runtime behavior changes:
   both `x` and `y`) refuse; a scroll with a lone `x` or `y` takes the
   element's point and its owner check. `scripts/accessibility_scope_test.py`
   covers the public behavior.
+- `src/server.rs`: a port of upstream's `snapshot_id` handles (`d58a1e1`).
+  Each accepted `get_app_state` commit stores a new id, a random per-process
+  prefix and a serial, and the result returns it unless the tree read failed;
+  a failed read still commits, so earlier ids stop matching. `click`,
+  `scroll`, `perform_action` and `set_value` take an optional `snapshot_id`. A
+  call that names its element by `element_index` or selector (`scroll`:
+  `element_index` only) and passes an id other than the cached snapshot's is
+  refused under the input lock, before any window is raised or input is sent.
+  An `element_identifier` is not checked. Only a commit replaces the snapshot:
+  a newer request that has started but not committed leaves the earlier id
+  current. A client's cancellation does not stop a `get_app_state`: rmcp drops
+  its response, but the handler still runs and commits, so the earlier id is
+  then refused and the caller calls `get_app_state` again. The `snapshot-id`
+  case in `scripts/accessibility_scope_test.py` covers it.
+  Deliberate differences from upstream, one per line:
+  - No `get_tree_page`, `include_tree` observation or `perform_action` recovery exists here, so none returns or takes a `snapshot_id`.
+  - The refusal names "a later get_app_state" as the replacing cause, where upstream names "a later get_app_state, include_tree or perform_action recovery".
+  - Ids are assigned only by an accepted commit; a `get_app_state` refused as superseded (fork #73 behavior, absent upstream) stores no snapshot and returns no id.
+  - Field and tool descriptions name `get_app_state` where upstream names `get_app_state or include_tree`, and the `scroll` field names only `element_index`.
+  - The MCP `instructions` sentence names the four tools and refuses "a call whose snapshot_id does not name the cached snapshot" where upstream says "a call naming a replaced snapshot", and the fork adds sentences on calls without `snapshot_id` and on `element_identifier`.
+  - `SKILL.md` step 7 names the four tools and refuses a call that passes a replaced snapshot's `snapshot_id` with an index (or, on `click`, `perform_action` and `set_value`, a selector), where upstream says "a call that names a replaced snapshot", and adds a sentence on `element_identifier`.
+  - The README paragraph sits under the input notes and, like `SKILL.md` step 7, omits `get_tree_page` and `include_tree`; the npm README, which has no input contracts section here, and `CHANGELOG.md` are not changed.
+  - Unit tests drive the tool handlers against an unresolved cached scope, which refuses before any bus lookup, in place of upstream's `PointerChildHarness` and `perform_element_action_with`, which this fork lacks.
 - A successful `type_text` result reports dispatch, not insertion. The KDE
   success message reads "Paste shortcut sent through KDE clipboard
   integration." where upstream reads "Action pasted through KDE clipboard
