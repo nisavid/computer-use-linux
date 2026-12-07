@@ -171,12 +171,13 @@ it exports as a broken link, as a dangling link does, and nothing can be read
 through it. `construct` validates the manifest and every output, then writes
 `release-manifest.json` and its `.sha256` file.
 
-`git fsck` rejects a tree that holds two directory entries with one name, but
-`construct` does not refuse such a tree. Unless a refusal above applies, the
-export merges the two into one directory with the contents of both, and the
-checks read the same merged contents. The one exception is the divergence
-record, which `construct` reads by its path: that lookup sees only the first of
-the two entries, so `construct` refuses when only the second holds the record.
+`git fsck` rejects a tree that holds more than one directory entry with the same
+name, but `construct` does not refuse a tree for that reason. If `construct`
+exports such a tree, the export merges those entries into one directory that
+holds the contents of all of them. The builder does not support such trees: on
+one, the checks and the export can read different entries of the same name, and
+a lookup by path can fail and refuse. `construct` still packages only candidate
+bytes that the package-content policy checked before the build.
 
 `construct` (on the candidate, before it builds, and on its outputs) and
 `validate --outputs` enforce one closed package-content policy, so a package can
