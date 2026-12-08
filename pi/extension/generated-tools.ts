@@ -8,8 +8,8 @@ export interface GeneratedMcpToolDefinition {
 }
 
 export const GENERATED_SERVER_VERSION = "0.7.10";
-export const GENERATED_TOOL_CATALOG_HASH = "cbcf8c0f01c22cf51a1efa4b9ecba3baacc5c4c9644d8fee9ae2ed172f64bc8d";
-export const GENERATED_SHELL_TOOL_CATALOG_HASH = "ff7ab74875ac83b4ede30365c22ad2e142e5fa769e9142c992a8b66b68ccd993";
+export const GENERATED_TOOL_CATALOG_HASH = "239e20f8ea2b87d0c8d2c99f4ce8db6697cbcfc41b6fc8687d4fea91a92dc186";
+export const GENERATED_SHELL_TOOL_CATALOG_HASH = "4b65b854f891d3ded553648b4f4d6bb73f5c29f6960a01e725db3a8db6010deb";
 export const GENERATED_MCP_TOOLS =
 [
   {
@@ -165,6 +165,14 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "snapshot_id": {
+          "default": null,
+          "description": "snapshot_id of the get_app_state result the element_index or\nselector comes from. If a later get_app_state replaced it, the call is\nrefused before any input. Without it, the element resolves in the\nlatest snapshot.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "states": {
           "default": [],
           "items": {
@@ -295,7 +303,7 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": true
     },
-    "description": "Start an app use session if needed, then get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. Screenshot results include coordinate_width, coordinate_height, scale, format, and quality when the returned image is downscaled or compressed; callers can request jpeg/quality for compression before resizing.",
+    "description": "Start an app use session if needed, then get a size-bounded screenshot and accessibility state for a Linux app. Scope the accessibility tree with app_name_or_bundle_identifier or a window_id/pid/app_id/wm_class/title target; omitting a target returns the whole desktop tree and can flood context. The result's snapshot_id names the tree: element_index and selector actions that pass it are refused once a later get_app_state replaced it. Screenshot results include coordinate_width, coordinate_height, scale, format, and quality when the returned image is downscaled or compressed; callers can request jpeg/quality for compression before resizing.",
     "inputSchema": {
       "$defs": {
         "ScreenshotOutputFormat": {
@@ -654,6 +662,14 @@ export const GENERATED_MCP_TOOLS =
         },
         "role": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot_id": {
+          "default": null,
+          "description": "snapshot_id of the get_app_state result the element_index or\nselector comes from. If a later get_app_state replaced it, the call is\nrefused before any input. Without it, the element resolves in the\nlatest snapshot.",
           "type": [
             "string",
             "null"
@@ -1053,6 +1069,14 @@ export const GENERATED_MCP_TOOLS =
             "null"
           ]
         },
+        "snapshot_id": {
+          "default": null,
+          "description": "snapshot_id of the get_app_state result the element_index comes\nfrom. If a later get_app_state replaced it, the call is refused before\nany input. Without it, the element resolves in the latest snapshot.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "window_id": {
           "default": null,
           "minimum": 0,
@@ -1134,6 +1158,14 @@ export const GENERATED_MCP_TOOLS =
         },
         "role": {
           "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot_id": {
+          "default": null,
+          "description": "snapshot_id of the get_app_state result the element_index or\nselector comes from. If a later get_app_state replaced it, the call is\nrefused before any input. Without it, the element resolves in the\nlatest snapshot.",
           "type": [
             "string",
             "null"

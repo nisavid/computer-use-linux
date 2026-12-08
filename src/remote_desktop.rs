@@ -818,16 +818,26 @@ pub async fn drag(
     Ok(())
 }
 
+/// Returns false when the caller declines dispatch after portal preparation.
+/// The permit runs once, after the input-lock wait and the portal-owner
+/// check and before the first key press, so cancellation that arrives
+/// during those waits is still observed.
 pub async fn type_text_with_keysyms(
     session: &PortalKeyboardSession,
     keysyms: &[i32],
-) -> Result<()> {
+    permit_dispatch: impl FnOnce() -> bool,
+) -> Result<bool> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
     let proxy = remote_desktop_proxy(&session.connection).await?;
     let mut release_guard = KeyboardReleaseGuard::new(session, input_guard);
+    let mut permit_dispatch = Some(permit_dispatch);
     for keysym in keysyms {
         session.ensure_valid()?;
+        // Commit once, after validation and before arming the first release.
+        if permit_dispatch.take().is_some_and(|permit| !permit()) {
+            return Ok(false);
+        }
         release_guard.push(PortalKey::Keysym(*keysym));
         notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_PRESSED).await?;
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -835,24 +845,7 @@ pub async fn type_text_with_keysyms(
         release_guard.pop();
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    Ok(())
-}
-
-/// Returns false when the caller declines dispatch after portal preparation.
-pub async fn press_keycode_chord(
-    session: &PortalKeyboardSession,
-    modifiers: &[i32],
-    keycode: i32,
-    permit_dispatch: impl FnOnce() -> bool,
-) -> Result<bool> {
-    let modifiers: Vec<PortalKey> = modifiers.iter().copied().map(PortalKey::Keycode).collect();
-    press_key_chord_if(
-        session,
-        &modifiers,
-        PortalKey::Keycode(keycode),
-        permit_dispatch,
-    )
-    .await
+    Ok(true)
 }
 
 /// Press `key` while holding `modifiers`. Keysyms are resolved by the
@@ -868,7 +861,8 @@ pub async fn press_key_chord(
         .map(|_| ())
 }
 
-async fn press_key_chord_if(
+/// Returns false when the caller declines dispatch after portal preparation.
+pub async fn press_key_chord_if(
     session: &PortalKeyboardSession,
     modifiers: &[PortalKey],
     key: PortalKey,

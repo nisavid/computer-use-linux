@@ -202,10 +202,17 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
                 .0,
             DEVICE_KEYBOARD | DEVICE_POINTER
         );
-        type_text_with_keysyms(&keyboard, &[97]).await.unwrap();
-        assert!(press_keycode_chord(&keyboard, &[29], 30, || true)
+        assert!(type_text_with_keysyms(&keyboard, &[97], || true)
             .await
             .unwrap());
+        assert!(press_key_chord_if(
+            &keyboard,
+            &[PortalKey::Keycode(29)],
+            PortalKey::Keycode(30),
+            || true
+        )
+        .await
+        .unwrap());
         scroll(&pointer, None, ScrollDirection::Down, 1)
             .await
             .unwrap();
@@ -221,7 +228,7 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
             .await
             .unwrap();
         wait_until(|| !cached_keyboard.is_valid() && !cached_pointer.is_valid()).await;
-        assert!(type_text_with_keysyms(&cached_keyboard, &[98])
+        assert!(type_text_with_keysyms(&cached_keyboard, &[98], || true)
             .await
             .is_err());
         assert!(scroll(&cached_pointer, None, ScrollDirection::Down, 1)
@@ -275,7 +282,9 @@ async fn portal_owner_live_check_rejects_takeover_before_monitor_runs() {
         .await
         .unwrap();
     assert!(session.is_valid());
-    assert!(type_text_with_keysyms(&session, &[97]).await.is_err());
+    assert!(type_text_with_keysyms(&session, &[97], || true)
+        .await
+        .is_err());
     assert!(!session.is_valid());
     assert!(replacement.calls().is_empty());
 }
@@ -302,12 +311,14 @@ async fn portal_owner_release_and_reacquire_never_revives_a_session() {
         .unwrap();
     wait_until(|| !session.is_valid()).await;
     assert!(connection.ensure_current().await.is_err());
-    assert!(type_text_with_keysyms(&session, &[97]).await.is_err());
+    assert!(type_text_with_keysyms(&session, &[97], || true)
+        .await
+        .is_err());
     assert!(original.calls().is_empty());
     let fresh = PortalConnection::new(bus.connect().await).await.unwrap();
-    type_text_with_keysyms(&keyboard(&fresh), &[97])
+    assert!(type_text_with_keysyms(&keyboard(&fresh), &[97], || true)
         .await
-        .unwrap();
+        .unwrap());
 }
 #[tokio::test]
 async fn portal_owner_response_streams_reject_other_senders_on_both_paths() {
@@ -557,7 +568,7 @@ async fn typing_cancellation_releases_keys_and_closes_before_idle() {
     };
     let operation_session = session.clone();
     let task = tokio::spawn(async move {
-        type_text_with_keysyms(&operation_session, &[xkeysym::key::a as i32]).await
+        type_text_with_keysyms(&operation_session, &[xkeysym::key::a as i32], || true).await
     });
     let (state, reply) = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await
@@ -581,5 +592,61 @@ async fn typing_cancellation_releases_keys_and_closes_before_idle() {
     tokio::time::timeout(Duration::from_secs(5), idle)
         .await
         .unwrap();
+    assert!(session.input_lock.try_lock().is_ok());
+}
+#[tokio::test]
+async fn typing_permit_observes_cancellation_after_the_input_lock_wait() {
+    let bus = TestBus::start();
+    let service = bus.connect().await;
+    let client = bus.connect().await;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let path =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/test/permit").unwrap();
+    service
+        .object_server()
+        .at(PORTAL_DESKTOP_PATH, MockTypingPortal(tx.clone()))
+        .await
+        .unwrap();
+    service
+        .object_server()
+        .at(path.clone(), MockTypingSession(tx))
+        .await
+        .unwrap();
+    service.request_name(PORTAL_DESKTOP_SERVICE).await.unwrap();
+    let session = PortalKeyboardSession {
+        connection: PortalConnection::new(client).await.unwrap(),
+        session_handle: path,
+        input_lock: Arc::new(AsyncMutex::new(())),
+        valid: Arc::new(AtomicBool::new(true)),
+    };
+    // A release task or another operation holds the input lock.
+    let held = Arc::clone(&session.input_lock).lock_owned().await;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let operation_session = session.clone();
+    let permit_cancelled = Arc::clone(&cancelled);
+    let task = tokio::spawn(async move {
+        type_text_with_keysyms(&operation_session, &[xkeysym::key::a as i32], move || {
+            !permit_cancelled.load(Ordering::SeqCst)
+        })
+        .await
+    });
+    // Let the helper reach the lock wait, then cancel during it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!task.is_finished());
+    cancelled.store(true, Ordering::SeqCst);
+    drop(held);
+    let result = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the helper returns after the lock is released")
+        .unwrap();
+    assert!(
+        matches!(result, Ok(false)),
+        "cancellation during the lock wait must decline dispatch, got {result:?}"
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "no NotifyKeyboardKeysym may reach the portal"
+    );
+    assert!(session.is_valid());
     assert!(session.input_lock.try_lock().is_ok());
 }

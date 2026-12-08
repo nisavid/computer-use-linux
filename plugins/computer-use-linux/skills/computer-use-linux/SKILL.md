@@ -139,12 +139,12 @@ Pi native tools skip this MCP `command` config; see [Pi setup](references/pi-set
 4. If `can_build_accessibility_tree` is false, run `setup_accessibility` and restart the target app.
 5. If `can_query_windows` is false on GNOME Wayland, run `setup_window_targeting` and ask the user to log out and back in if setup says the shell extension needs a reload.
 6. Before targeted input, call `list_windows` or `focused_window` and verify the intended window by title, app id, pid, or wm class.
-7. Prefer semantic targeting from `get_app_state`: use element indices or role/name/text/states selectors.
+7. Prefer semantic targeting from `get_app_state`: use element indices or role/name/text/states selectors, and pass the `snapshot_id` of the result they came from. Each committed `get_app_state` replaces the one cached tree; a `click`, `scroll`, `perform_action`, or `set_value` call that passes a replaced snapshot's `snapshot_id` with an index (or, on `click`, `perform_action` and `set_value`, a selector) is refused before any input, so take the indices and `snapshot_id` from the newest result. A `perform_action` or `set_value` call that passes an `element_identifier` is not checked against `snapshot_id`, because the identifier names the AT-SPI object itself.
 8. Use coordinates only when the UI surface has no useful accessibility tree.
 9. For text input, prefer `type_text` with a target selector (`window_id`, `pid`, `app_id`, `wm_class`, `title`, `tty`, `terminal_pid`, `terminal_command`, or `terminal_cwd`) rather than relying on current focus.
-10. After mutating actions, re-check state with `get_app_state`, `focused_window`, or an app-specific readback.
+10. After mutating actions, re-check state with `get_app_state`, `focused_window`, or an app-specific readback. A successful `type_text` result describes dispatch, not insertion; follow [Verify desktop input](references/input-verification.md) before claiming text landed.
 
-`type_text` accepts at most 1000 Unicode characters and 4000 UTF-8 bytes per request. Larger input is rejected before focus or input changes. Execution has a 60-second deadline, followed by at most six seconds of key-release and clipboard cleanup. A timeout can leave a typed prefix; inspect the target before retrying. Send larger text as separate bounded requests.
+`type_text` accepts at most 1000 Unicode characters and 4000 UTF-8 bytes per request. Larger input is rejected before focus or input changes. Execution has a 60-second deadline, followed by at most nine seconds of key-release and clipboard cleanup. A timeout can leave a typed prefix; inspect the target before retrying. Send larger text as separate bounded requests.
 
 Plain left element/index/selector `click` prefers native AT-SPI `click`,
 `press`, or `toggle` over toolkit bounds, avoiding coordinate
@@ -172,6 +172,8 @@ directly to a window-relative click.
 - GNOME may show a portal prompt on the first screenshot or `get_app_state` call with screenshots enabled.
 - On GNOME Wayland, the remote-control portal asks on each new `computer-use-linux` process. `COMPUTER_USE_LINUX_PERSIST_REMOTE_DESKTOP=1` in the server environment asks the portal to remember the grant (GNOME starts with the remember box checked). Later processes reuse a single-use restore token stored mode 0600 in the user state directory. Unset is the default and prompts every time. The flag does nothing when ydotool, not the portal, is the input backend.
 - Desktop input is stateful. Avoid concurrent tool calls against this MCP server.
+- `type_text` refuses, without sending input, when no layout-safe literal backend is available. It does not fall back to raw ydotool typing unless `COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1` opts into that layout-dependent behavior.
+- An explicit `get_app_state` scope that does not resolve returns an error. Element actions refuse until a later `get_app_state` returns and replaces that result; they also refuse whenever the element's current owner cannot be verified. Obtain a fresh scoped `get_app_state` that resolves before acting.
 - Pi serializes the native Computer Use tools and keeps one process for the session. If that process exits, do not replay an ambiguous mutating call; obtain a fresh `get_app_state` before another element-based action.
 - `click`, `drag`, `press_key`, `type_text`, `perform_action`, and `set_value` can change real application state.
 - When ydotool is selected, `ydotoold` should run as a per-user service with its socket under `/run/user/$UID`, not as a system-wide service.
