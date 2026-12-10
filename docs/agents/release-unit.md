@@ -489,9 +489,9 @@ from the manifest. Before each upload it reads the draft and its assets again;
 an asset a competing writer uploaded meanwhile is left alone and judged by the
 final readback. A rerun of a complete stage writes nothing. After a `stage`
 run whose outcome is unknown, read the draft and its assets back with
-`observe --publication-state`, which writes nothing and is not blocked by a
-workflow change on `main`; run `stage` again only if assets are still missing,
-and only once `main`'s workflow files match the candidate's again.
+`observe`, run locally, which writes nothing and is not blocked by a workflow
+change on `main`; run `stage` again only if assets are still missing, and only
+once `main`'s workflow files match the candidate's again.
 
 `publish` requires that exactly the receipted release names the tag. When it
 is still a draft holding exactly the draft receipt's assets, `publish` sends
@@ -696,7 +696,7 @@ read `refs/heads/latest-stable`: read that ref back by dispatching `promote`
 again with the same preimage (a ref already at the derived promotion commit is
 verified without a write), or with `git ls-remote`.
 After an unknown `stage` result, read the draft and its assets back with
-`observe --publication-state`; a workflow change on `main` does not block it.
+`observe`, run locally; a workflow change on `main` does not block it.
 If assets are still missing, run `stage` again once `main`'s workflow files
 match the candidate's again (every `stage` run needs them to): it resumes a
 partial upload by uploading only what is missing. A `starter` asset holds no

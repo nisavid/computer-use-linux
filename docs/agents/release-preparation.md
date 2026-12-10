@@ -217,9 +217,9 @@ that is still pending refuse a candidate whose workflow files differ from
 publication rerun that finds the release already published, and promotion,
 record the comparison instead, so a later workflow change on `main` does not
 block them. After a staging run with an unknown outcome, read the draft and its
-assets back with `observe --publication-state`, which writes nothing and is
-not blocked by a workflow change on `main`; stage again only if assets are
-still missing, once `main`'s workflow files match the candidate's again.
+assets back with `observe`, run locally, which writes nothing and is not
+blocked by a workflow change on `main`; stage again only if assets are still
+missing, once `main`'s workflow files match the candidate's again.
 Promotion refuses a catalog tree that carries workflow files. It moves the
 ref with a push leased on the observed preimage, so a ref that moved, was
 rewound, was deleted, or appeared meanwhile refuses the push.
