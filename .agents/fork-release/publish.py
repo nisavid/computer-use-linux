@@ -1246,7 +1246,7 @@ def promote(ctx, record, gh, args):
         except ApiError as error:
             entry["outcome"] = "unknown"
             raise Stop("unknown", f"cannot read {STABLE_REF} back after the push: {error}",
-                       f"Read {STABLE_REF} back before any further write.", error.detail) from None
+                       readback_action("promote"), error.detail) from None
         record.observations["final_ref"] = final
         if final != target:
             entry["outcome"] = "rejected"

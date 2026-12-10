@@ -1454,6 +1454,7 @@ class PromoteTest(PublisherCase):
         self.assertEqual(receipt["status"], "unknown")
         self.assertEqual(self.effects(receipt), [("push", "unknown")])
         self.assertEqual(len(self.pushes), 1)
+        self.assert_stable_ref_recovery(receipt)
 
     def test_a_failed_public_download_withholds_promotion(self):
         name = sorted(self.fixture.assets())[0]
