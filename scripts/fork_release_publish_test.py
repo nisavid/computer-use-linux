@@ -595,6 +595,19 @@ class StageTest(PublisherCase):
         self.stage()
         self.assertEqual(self.stub.count("create"), 1)
 
+    def test_an_interrupted_create_names_the_restage_route(self):
+        def interrupted(instance, payload):
+            raise KeyboardInterrupt()
+
+        with unittest.mock.patch.object(self.publisher.GitHub, "create_release", interrupted):
+            receipt, _ = self.stage(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("create-draft", "sent")])
+        self.assertIn("Read the release, tag, and assets back with `observe`", receipt["next_action"])
+        self.assertIn("shows no release for the tag and this receipt reports no created draft, stage again",
+                      receipt["next_action"])
+        self.assertIn("wait until `observe` shows", receipt["next_action"])
+
     def test_an_unknown_create_with_nothing_visible_stops_unknown(self):
         self.stub.faults["create"] = "drop-before"
         receipt, _ = self.stage(expect=4)

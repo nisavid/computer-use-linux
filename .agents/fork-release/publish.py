@@ -1130,7 +1130,13 @@ def readback_action(operation, tail="before any further write"):
                 f"derived promotion commit, {tail}. Dispatching promote again with the same preimage is a retry, not a "
                 "read: it verifies a ref already at the promotion commit without a write, and pushes a ref still at "
                 "the preimage.")
-    return f"Read the release, tag, and assets back with `observe`, {tail}."
+    action = f"Read the release, tag, and assets back with `observe`, {tail}."
+    if operation == "stage":
+        # The docs' stage recovery: an absent release is staged again, but a reported draft is waited for first.
+        action += (" If it shows no release for the tag and this receipt reports no created draft, stage again: it "
+                   "creates the draft. When this receipt reports a created draft, wait until `observe` shows it before "
+                   "staging again.")
+    return action
 
 
 def remote_git(command, env, what):
