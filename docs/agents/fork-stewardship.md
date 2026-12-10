@@ -173,6 +173,13 @@ downloads. The npm publication workflow generates its manifest from immutable
 build artifacts. `CONTRIBUTING.md` records the trusted-build update procedure
 for source-distributed plugin pins.
 
+The fork release builder in `.agents/fork-release/` constructs the KDE Wayland
+x86_64 release unit; `scripts/fork_release_test.py` tests it, and
+`.github/workflows/fork-release.yml` runs those tests. The constructed packages
+replace upstream's plugin launcher and pin file with a launcher for one fixed
+fork release asset that needs no ARM or COSMIC helper artifact. The repository's
+`plugins/computer-use-linux/` source keeps the upstream launcher and pins.
+
 The fork also uses zbus 6 and private AT-SPI bindings in `src/atspi.rs` and
 `src/atspi/`. The published AT-SPI wrappers require zbus 5 and its retired
 standalone wire-format crates. The private bindings preserve this application's

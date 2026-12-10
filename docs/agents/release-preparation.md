@@ -134,7 +134,13 @@ source, freeze that new revision and renew affected checks/review and bindings
 before allocation. Actual allocation is a separately authorized, serialized
 operation that reobserves the inventory and retains its receipt.
 Changed exposed content keeps the old exposure and starts a new identity;
-changed unexposed content needs renewed construction/review evidence.
+changed unexposed content needs renewed construction/review evidence. Until
+reconciliation can bind an existing tag or draft (#69, for #56), the builder
+refuses real construction unless a passing publication-state record shows that
+neither the version's tag nor any release of it, draft included, exists:
+otherwise its manifest would omit their identities. The builder trusts that
+record, which its supplier must observe just before construction with access
+that lists drafts; see the [release-unit interfaces](release-unit.md).
 
 ## Construct and qualify one release unit
 
@@ -154,8 +160,21 @@ changed unexposed content needs renewed construction/review evidence.
    and native evidence to the actual source and runtime digest. Method tests,
    a successful API response, or prior-candidate observations retain their scope.
 
-Construction and qualification consume the interfaces; neither operation
-allocates or publishes by itself.
+The builder described in `release-unit.md` covers part of these steps. One
+`construct` run builds the runtime and records its locked inputs, packages both
+installation packages, binds them in a manifest, and validates that manifest
+and every output before writing it. `validate` repeats the manifest checks and,
+with `--outputs`, the output checks for a consumer. It proves only internal
+consistency and agreement of the outputs with the manifest it is given; a
+consumer compares its printed `manifest_sha256` with a digest held apart from
+the directory being validated (a copy retained from construction and kept
+outside that directory, or the digest recorded in review) before relying on the
+verdict. The `release-manifest.json.sha256` file inside that directory is not
+an independent anchor. Neither command produces reproducibility, refusal/cache,
+or contained-start evidence for a unit;
+`release-unit.md` gives the two-construction reproduction procedure and states
+which contained-start evidence is maintained. Construction and qualification
+consume the interfaces; neither operation allocates or publishes by itself.
 
 ## Stage, publish, and promote
 
