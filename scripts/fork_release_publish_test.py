@@ -1375,9 +1375,10 @@ class PromoteTest(PublisherCase):
         self.assert_stable_ref_recovery(receipt)
 
     def assert_stable_ref_recovery(self, receipt):
-        """observe does not read the stable ref: promote's recovery names the ref and the promote rerun."""
-        self.assertIn("refs/heads/latest-stable", receipt["next_action"])
-        self.assertIn("dispatch promote again with the same preimage", receipt["next_action"])
+        """observe does not read the stable ref: promote's recovery reads it with `git ls-remote`, and offers a
+        same-preimage promote only as a retry after that comparison, since a ref still at the preimage is pushed."""
+        self.assertIn("Read refs/heads/latest-stable back with `git ls-remote`", receipt["next_action"])
+        self.assertIn("with the same preimage is a retry, not a read", receipt["next_action"])
         self.assertNotIn("observe", receipt["next_action"])
 
     def test_promotion_after_a_workflow_change_on_main_records_it_and_proceeds(self):

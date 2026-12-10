@@ -699,9 +699,11 @@ These limits hold until a live run observes otherwise:
 After a `fail` or `unknown` receipt, or an interrupted run, read the
 destination back and compare it with the manifest and the last receipt before
 any further write. `observe` reads the release, tag, and assets. It does not
-read `refs/heads/latest-stable`: read that ref back by dispatching `promote`
-again with the same preimage (a ref already at the derived promotion commit is
-verified without a write), or with `git ls-remote`.
+read `refs/heads/latest-stable`: read that ref back with `git ls-remote` and
+compare it with the authorized preimage and the derived promotion commit.
+Dispatching `promote` again with the same preimage is a retry, not a read: it
+verifies a ref already at the derived promotion commit without a write, and
+pushes a ref still at the preimage.
 After an unknown `stage` result, read the draft and its assets back with
 `observe`, run locally; a workflow change on `main` does not block it.
 If assets are still missing, run `stage` again once `main`'s workflow files
@@ -713,9 +715,12 @@ and a new identity, never a replacement. After an unknown or failed `publish`
 result, dispatch `publish` again: a release that reads as published with the
 receipted assets is verified without a write, whatever workflow changes `main`
 has taken meanwhile. A release that still reads as a draft needs the write,
-which waits until `main`'s workflow files match the candidate's. After an unknown push, dispatch `promote`
-again with the same preimage: a ref that already is the derived promotion
-commit is verified without a write. After a "ref moved" result, read the ref
+which waits until `main`'s workflow files match the candidate's. After an
+unknown push, read the ref back with `git ls-remote` and compare it with the
+authorized preimage and the derived promotion commit. When it is one of the
+two and the authority for that preimage still holds, retry by dispatching
+`promote` again with the same preimage: a ref that already is the derived
+promotion commit is verified without a write. After a "ref moved" result, read the ref
 and obtain authority for its current preimage before promoting again. A
 workflow change on `main` after publication needs no recovery: `publish`'s
 readback and `promote` record it and proceed. A catalog tree that holds workflow files needs a new

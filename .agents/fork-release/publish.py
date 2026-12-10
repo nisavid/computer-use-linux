@@ -1126,8 +1126,10 @@ def parents(work, env, commit):
 def readback_action(operation, tail="before any further write"):
     """The recovery read for an unresolved run: `observe` covers the release, tag, and assets, not the stable ref."""
     if operation == "promote":
-        return (f"Read {STABLE_REF} back, {tail}: dispatch promote again with the same preimage (a ref already at "
-                "the derived promotion commit is verified without a write), or read it with `git ls-remote`.")
+        return (f"Read {STABLE_REF} back with `git ls-remote` and compare it with the authorized preimage and the "
+                f"derived promotion commit, {tail}. Dispatching promote again with the same preimage is a retry, not a "
+                "read: it verifies a ref already at the promotion commit without a write, and pushes a ref still at "
+                "the preimage.")
     return f"Read the release, tag, and assets back with `observe`, {tail}."
 
 
