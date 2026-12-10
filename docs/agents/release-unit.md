@@ -583,9 +583,10 @@ asset's name, a release's target, or an asset's state; an exception's text, a
 command's output or standard error, and the builder's diagnostics; an input
 receipt's keys and any kind or route the operation does not take; and an
 argument or workflow environment value it does not expect, which the receipt
-records as `unrecognized`. Such text reaches only a local terminal. In Actions
-the publisher prints only a summary of the receipt (status, kind, digests,
-identities, and effects) and its message.
+records as `unrecognized` (an unexpected `--manifest-sha256` as null). Such
+text reaches only a local terminal. In Actions the publisher prints a summary
+of the receipt (status, kind, digests, identities, effects, procedure
+revision, and next action) and its message.
 
 A shape check is the second line of defence. It applies to every receipt a
 workflow reads and to every receipt the publisher writes, and it matches only
@@ -802,23 +803,27 @@ fails. The way out is by hand:
      a `publish` rerun verifies the published release without a write, and
      `promote` proceeds. `stage` refuses a published release, since it
      changes only a draft. A `publish` that failed because the tag was
-     replaced needs the tag reconciled first, as the next paragraph
-     describes.
+     replaced or no longer peels to the candidate needs the tag reconciled
+     first, as the next paragraph describes.
 
 After an unknown or failed `publish` result, dispatch `publish` again: a
 release that reads as published with the receipted assets is verified without
 a write, whatever workflow changes `main` has taken meanwhile. A release that
 still reads as a draft needs the write, which waits until `main`'s workflow
 files match the candidate's. The exception is a `publish` that failed because
-the tag the draft receipt records was replaced during publication (its
-receipt says to reconcile the tag with the receipts): dispatching it again
-cannot recover it, since a rerun refuses the replaced tag before it verifies
-anything. Reconcile the tag with the receipts first. Have the repository
-owner, or someone with push access, restore the tag object the draft receipt
-records, outside the publisher (which never moves a tag), and then dispatch
-`publish` again to verify the release without a write. When the replacement
-must stand, the published release no longer matches its receipts: promotion
-stays withheld, and the release needs a recorded maintainer decision. After an
+the tag was replaced during publication or no longer peels to the candidate
+(its receipt says to reconcile the tag, and that promotion is withheld):
+dispatching it again cannot recover it, since a rerun refuses such a tag, or a
+missing one, and cannot pass. Reconcile the tag first,
+by hand: have the repository owner, or someone with push access, restore it
+outside the publisher, which never moves a tag. When the draft receipt
+records a tag, restore that tag object. When it records none, publication
+created the tag at the candidate and no receipt names the object it made:
+recreate the tag at the candidate commit. Then dispatch `publish` again; it
+verifies the release without a write, and its receipt records the tag it
+reads. When the replacement must stand, the published release no longer
+matches its receipts: promotion stays withheld, and the release needs a
+recorded maintainer decision. After an
 unknown push, read the ref back with `git ls-remote` and compare it with the
 authorized preimage and the derived promotion commit. When it is one of the
 two and the authority for that preimage still holds, retry by dispatching

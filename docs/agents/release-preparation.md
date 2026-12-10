@@ -237,7 +237,7 @@ Promotion refuses a catalog tree that carries workflow files. It moves the
 ref with a push leased on the observed preimage, so a ref that moved, was
 rewound, was deleted, or appeared meanwhile refuses the push.
 Workflow inputs, logs, and artifacts are public, so every receipt they carry
-is public-safe. Step 2 and the public downloads in step 3 are qualification,
+must be public-safe. Step 2 and the public downloads in step 3 are qualification,
 outside the publisher.
 
 Retain state transitions and their receipts separately. Native qualification,
