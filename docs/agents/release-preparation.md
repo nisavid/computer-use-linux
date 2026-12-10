@@ -135,12 +135,13 @@ before allocation. Actual allocation is a separately authorized, serialized
 operation that reobserves the inventory and retains its receipt.
 Changed exposed content keeps the old exposure and starts a new identity;
 changed unexposed content needs renewed construction/review evidence. Until
-reconciliation can bind an existing tag or draft (#69, for #56), the builder
-refuses real construction unless a passing publication-state record shows that
-neither the version's tag nor any release of it, draft included, exists:
-otherwise its manifest would omit their identities. The builder trusts that
-record, which its supplier must observe just before construction with access
-that lists drafts; see the [release-unit interfaces](release-unit.md).
+the builder can bind an existing tag or draft (#69), it refuses real
+construction unless a passing publication-state record shows that neither the
+version's tag nor any release of it, draft included, exists: otherwise its
+manifest would omit their identities. The builder trusts that record, which its
+supplier must observe just before construction with access that lists drafts;
+the publisher's `observe --publication-state` prints it. See the
+[release-unit interfaces](release-unit.md).
 
 ## Construct and qualify one release unit
 
@@ -204,6 +205,13 @@ consume the interfaces; neither operation allocates or publishes by itself.
    Reobserve the ref and catalog contents. A competing writer, failed public
    download, or incomplete receipt withholds promotion.
 
+The publisher in `release-unit.md` (Publisher) implements steps 1, 3, and 4
+as the `stage`, `publish`, and `promote` operations and their dispatched
+workflows. Each consumes the reviewed manifest digest and the passing receipts
+of the steps before it, reads every write back, and emits that stage's receipt.
+Step 2 and the public downloads in step 3 are qualification, outside the
+publisher.
+
 Retain state transitions and their receipts separately. Native qualification,
 installation/update, publication, catalog promotion, and a Linear release's
 Released state have distinct completion criteria. The first qualified release
@@ -213,7 +221,9 @@ and the automated synchronization/release lifecycle are separate milestones.
 
 On interruption or uncertain write outcome, read the release ID/state, tag
 object/commit, assets by provider identity and digest, account release/current
-association, reservations, and stable ref before another write. Compare with
+association, reservations, and stable ref before another write. The
+publisher's `observe` reads the release, tag, and assets; `release-unit.md`
+(Publisher, Recover) states how each operation resumes. Compare with
 the intended manifest and retained preimages. Resume only verified missing
 steps with current authority. A failed account update can leave a non-current
 release that consumed the version; record that exposure separately from repair

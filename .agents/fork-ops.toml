@@ -153,6 +153,34 @@ notes = "Launcher template for the constructed packages. It replaces upstream's 
 
 [[local_surfaces]]
 kind = "script"
+path = ".agents/fork-release/publish.py"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Stages a reviewed release unit as a draft, publishes it unchanged with latest selection off, promotes refs/heads/latest-stable from an authorized preimage, and observes the destination; validates before every write and reads every write back. See docs/agents/release-unit.md (Publisher)."
+
+[[local_surfaces]]
+kind = "other"
+path = ".github/workflows/fork-release-stage.yml"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Manual workflow_dispatch from main only. Read-only validation, then contents-write staging of one draft release from a unit artifact and its reviewed manifest digest."
+
+[[local_surfaces]]
+kind = "other"
+path = ".github/workflows/fork-release-promote.yml"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Manual workflow_dispatch from main only. Read-only validation, then contents-write publication of the staged draft or guarded promotion of refs/heads/latest-stable, chosen by the step input."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/fork_release_publish_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Publisher regressions against an in-process GitHub stub and local Git remotes, plus static checks of the publisher workflows' permissions, guards, and pins."
+
+[[local_surfaces]]
+kind = "script"
 path = "scripts/fork_release_test.py"
 domain = "validation"
 portability_hint = "fork-specific"
@@ -163,7 +191,7 @@ kind = "other"
 path = ".github/workflows/fork-release.yml"
 domain = "validation"
 portability_hint = "fork-specific"
-notes = "Runs scripts/fork_release_test.py on pull requests and pushes to main."
+notes = "Runs scripts/fork_release_test.py and scripts/fork_release_publish_test.py on pull requests and pushes to main."
 
 [[local_surfaces]]
 kind = "doc"
