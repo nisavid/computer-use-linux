@@ -497,10 +497,13 @@ an asset a competing writer uploaded meanwhile is left alone and judged by the
 final readback. A rerun of a complete stage writes nothing. After a `stage`
 run whose outcome is unknown, read the draft and its assets back with
 `observe`, run locally, which writes nothing and is not blocked by a workflow
-change on `main`. `observe` issues no draft receipt, so run `stage` again if
-assets are still missing or the run left no passing draft receipt, and only
-once `main`'s workflow files match the candidate's again; the rerun verifies
-the assets that already match without uploading them.
+change on `main`. Run `stage` again when `observe` shows the draft with assets
+missing, or the complete draft, which still needs the passing draft receipt
+that only `stage` issues, and only once `main`'s workflow files match the
+candidate's again; the rerun verifies the assets that already match without
+uploading them. When the receipt reports a created draft that the listing did
+not show, wait until `observe` shows that draft before staging again: staging
+while it is invisible creates a second draft.
 
 `publish` requires that exactly the receipted release names the tag. When it
 is still a draft holding exactly the draft receipt's assets, `publish` sends
@@ -722,11 +725,14 @@ verifies a ref already at the derived promotion commit without a write, and
 pushes a ref still at the preimage.
 After an unknown `stage` result, read the draft and its assets back with
 `observe`, run locally; a workflow change on `main` does not block it.
-If assets are still missing, or the run left no passing draft receipt, run
-`stage` again once `main`'s workflow files match the candidate's again (every
-`stage` run needs them to): it resumes a partial upload by uploading only what
-is missing, and it verifies a complete draft without a write and records the
-draft receipt. A `starter` asset holds no
+When it shows the draft with assets missing, or the complete draft, which
+still needs the passing draft receipt that only `stage` issues, run `stage`
+again once `main`'s workflow files match the candidate's again (every `stage`
+run needs them to): it resumes a partial upload by uploading only what is
+missing, and it verifies a complete draft without a write and records the
+draft receipt. When the receipt reports a created draft that the listing did
+not show, wait until `observe` shows that draft before staging again: staging
+while it is invisible creates a second draft. A `starter` asset holds no
 bytes; after reading it back, remove it by hand, then stage
 again. An asset with different bytes stays exposed and needs reconciliation
 and a new identity, never a replacement. After an unknown or failed `publish`

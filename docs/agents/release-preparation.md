@@ -218,10 +218,13 @@ publication rerun that finds the release already published, and promotion,
 record the comparison instead, so a later workflow change on `main` does not
 block them. After a staging run with an unknown outcome, read the draft and its
 assets back with `observe`, run locally, which writes nothing and is not
-blocked by a workflow change on `main`. `observe` issues no draft receipt, so
-stage again if assets are still missing or the run left no passing draft
-receipt, once `main`'s workflow files match the candidate's again; the rerun
-verifies the assets that already match without uploading them.
+blocked by a workflow change on `main`. Stage again when `observe` shows the
+draft with assets missing, or the complete draft, which still needs the
+passing draft receipt that only `stage` issues, once `main`'s workflow files
+match the candidate's again; the rerun verifies the assets that already match
+without uploading them. When the receipt reports a created draft that the
+listing did not show, wait until `observe` shows that draft before staging
+again: staging while it is invisible creates a second draft.
 Promotion refuses a catalog tree that carries workflow files. It moves the
 ref with a push leased on the observed preimage, so a ref that moved, was
 rewound, was deleted, or appeared meanwhile refuses the push.
