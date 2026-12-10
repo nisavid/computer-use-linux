@@ -222,7 +222,9 @@ blocked by a workflow change on `main`. Stage again when `observe` shows the
 draft with assets missing, or the complete draft, which still needs the
 passing draft receipt that only `stage` issues, once `main`'s workflow files
 match the candidate's again; the rerun verifies the assets that already match
-without uploading them. When the receipt reports a created draft that the
+without uploading them. When `observe` shows no release for the tag and the
+receipt reports no created draft, stage again, likewise once the workflow files
+match: it creates the draft. When the receipt reports a created draft that the
 listing did not show, wait until `observe` shows that draft before staging
 again: staging while it is invisible creates a second draft.
 Promotion refuses a catalog tree that carries workflow files. It moves the
