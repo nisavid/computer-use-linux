@@ -825,6 +825,61 @@ class PublicLogTest(PublisherCase):
         self.assert_public(output)
 
 
+class PublicTextTest(unittest.TestCase):
+    """A URL of this repository is exempt from the path and other-URL checks, never from the credential checks."""
+
+    REPO_URLS = ("https://github.com/nisavid/computer-use-linux",
+                 "https://api.github.com/repos/nisavid/computer-use-linux",
+                 "https://uploads.github.com/repos/nisavid/computer-use-linux")
+    SECRETS = {
+        "a token in the query": "{url}/releases?token=ghp_abcdefgh12345678",
+        "a token in the fragment": "{url}/releases/tag/v1.2.3#ghp_abcdefgh12345678",
+        "a token in the path": "{url}/releases/ghp_abcdefgh12345678",
+        "a fine-grained token": "{url}/git/ref?github_pat_11ABCDEFG",
+        "x-access-token": "{url}/releases?auth=x-access-token:abc",
+        "an encoded bearer": "{url}/releases?auth=Bearer%20abcdefgh",
+        "an email address": "{url}/releases/download/v1.2.3/someone@example.com",
+    }
+    PUBLIC = (
+        "https://github.com/nisavid/computer-use-linux/releases/tag/v0.1.0-fork.1",
+        "https://github.com/nisavid/computer-use-linux/releases/download/v0.1.0-fork.1/computer-use-linux.zip",
+        "https://github.com/nisavid/computer-use-linux/actions/runs/123456789/attempts/1",
+        "https://api.github.com/repos/nisavid/computer-use-linux/releases/42/assets?per_page=100&page=2",
+        "https://uploads.github.com/repos/nisavid/computer-use-linux/releases/42/assets?name=a.tar.gz",
+        "https://github.com/nisavid/computer-use-linux/blob/0123456789abcdef0123456789abcdef01234567/README.md",
+        "see https://github.com/nisavid/computer-use-linux/releases/tag/v0.1.0-fork.1 for details",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.publisher = load_module(ROOT / ".agents/fork-release/publish.py", "publisher_public_text")
+
+    def test_a_credential_inside_a_repository_url_is_not_public_safe(self):
+        for url in self.REPO_URLS:
+            for label, template in self.SECRETS.items():
+                text = template.format(url=url)
+                with self.subTest(label, url=url):
+                    self.assertIsNotNone(self.publisher.unsafe_reason(text), text)
+                    record = {"evidence": [text], "observations": {"url": text}}
+                    self.assertEqual(len(list(self.publisher.public_findings(record))), 2, text)
+                    self.assertEqual(self.publisher.redact(record),
+                                     {"evidence": ["withheld: not public-safe"],
+                                      "observations": {"url": "withheld: not public-safe"}})
+
+    def test_ordinary_repository_urls_stay_public_safe(self):
+        for text in self.PUBLIC:
+            with self.subTest(text):
+                self.assertIsNone(self.publisher.unsafe_reason(text))
+                self.assertEqual(list(self.publisher.public_findings({"url": text})), [])
+                self.assertEqual(self.publisher.redact({"url": text}), {"url": text})
+
+    def test_a_repository_url_does_not_hide_a_path_or_another_url_after_it(self):
+        for text in ("https://github.com/nisavid/computer-use-linux /home/someone/log",
+                     "https://github.com/nisavid/computer-use-linux https://example.com/x"):
+            with self.subTest(text):
+                self.assertIsNotNone(self.publisher.unsafe_reason(text))
+
+
 # --------------------------------------------------------------------------
 # publish
 

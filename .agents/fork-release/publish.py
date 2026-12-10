@@ -150,16 +150,18 @@ def strict_json(data, what):
 # The repository is public, and so are its workflow logs and artifacts. A receipt that a workflow reads or writes
 # may hold only versions, digests, release, tag, and ref names, public URLs of this repository, identifiers,
 # statuses, and fixed text. These checks hold every string to printable ASCII and refuse filesystem paths, other
-# URLs, email addresses, and credential shapes.
+# URLs, email addresses, and credential shapes. A URL of this repository is exempt only from the path and other-URL
+# checks: its text is still checked for email addresses and credentials.
 
 PUBLIC_URL = re.compile(r"https://(?:github\.com|api\.github\.com/repos|uploads\.github\.com/repos)/"
                         + re.escape(REPOSITORY) + r"(?:[/?#][\x21-\x7e]*)?")
+# (reason, pattern, whether a URL of this repository exempts its own text)
 UNSAFE_TEXT = (
-    ("a filesystem path", re.compile(r"(?:^|[\s'\"(\[{=,;:])~?/[A-Za-z0-9._-]")),
-    ("a URL outside this repository", re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")),
-    ("an email address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
-    ("a credential", re.compile(r"gh[pousr]_[A-Za-z0-9]{8,}|github_pat_|bearer\s|x-access-token|authorization:|"
-                                r"-----begin", re.IGNORECASE)),
+    ("a filesystem path", re.compile(r"(?:^|[\s'\"(\[{=,;:])~?/[A-Za-z0-9._-]"), True),
+    ("a URL outside this repository", re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://"), True),
+    ("an email address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"), False),
+    ("a credential", re.compile(r"gh[pousr]_[A-Za-z0-9]{8,}|github_pat_|bearer(?:\s|%20|\+)|x-access-token|"
+                                r"authorization:|-----begin", re.IGNORECASE), False),
 )
 
 
@@ -170,8 +172,8 @@ def unsafe_reason(text, limit=1000):
     if any(not (" " <= character <= "~") or character == "\\" for character in text):
         return "a control, non-ASCII, or backslash character"
     stripped = PUBLIC_URL.sub("", text)
-    for reason, pattern in UNSAFE_TEXT:
-        if pattern.search(stripped):
+    for reason, pattern, url_exempt in UNSAFE_TEXT:
+        if pattern.search(stripped if url_exempt else text):
             return reason
     return None
 
