@@ -658,8 +658,18 @@ the construction, native, route, and public-download receipts yet, so the
 workflow cannot run end to end until that producer, a follow-up outside #56,
 lands. `scripts/fork_release_publish_test.py` pins the publisher's side of the
 artifact interface, and that the script writes receipts where the workflow
-uploads them. An artifact expires after 90
-days: an expired unit is restaged from construction, never reused.
+uploads them.
+
+An artifact expires after 90 days, and construction cannot replace an expired
+unit once the version's tag or draft exists: it refuses to construct a version
+that has either. So retain the exact `release-unit.tar` and every receipt a
+later step names outside workflow artifacts until promotion passes. When the
+unit artifact or a receipt artifact has expired, upload the retained files
+unchanged as a unit artifact from a run in this repository, with the receipts
+as top-level `.json` files, and dispatch with that run's ID and the original
+manifest and receipt digests; the publisher accepts only files that match
+those digests. If the retained files are lost, reconcile the release with its
+inventory: construction cannot resume the same release.
 
 ```sh
 gh workflow run fork-release-publish.yml --repo nisavid/computer-use-linux --ref main \
