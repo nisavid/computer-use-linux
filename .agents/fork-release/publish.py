@@ -151,10 +151,14 @@ def strict_json(data, what):
 # may hold only versions, digests, release, tag, and ref names, public URLs of this repository, identifiers,
 # statuses, and fixed text. These checks hold every string to printable ASCII and refuse filesystem paths, other
 # URLs, email addresses, and credential shapes. A URL of this repository is exempt only from the path and other-URL
-# checks: its text is still checked for email addresses and credentials.
+# checks: its text is still checked for email addresses and credentials. No receipt the publisher writes holds a URL
+# (its messages name request paths only), so a repository URL may carry a path and nothing else: any query,
+# fragment, or userinfo is refused, with no allow-list of query shapes.
 
 PUBLIC_URL = re.compile(r"https://(?:github\.com|api\.github\.com/repos|uploads\.github\.com/repos)/"
-                        + re.escape(REPOSITORY) + r"(?:[/?#][\x21-\x7e]*)?")
+                        + re.escape(REPOSITORY) + r"(?=$|[/?#@\s])[\x21-\x7e]*")
+# A URL with userinfo (`scheme://user@host`), or a repository URL followed by a query, a fragment, or an `@`.
+UNSHAPED_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s]*@")
 # (reason, pattern, whether a URL of this repository exempts its own text)
 UNSAFE_TEXT = (
     ("a filesystem path", re.compile(r"(?:^|[\s'\"(\[{=,;:])~?/[A-Za-z0-9._-]"), True),
@@ -171,6 +175,8 @@ def unsafe_reason(text, limit=1000):
         return f"a string longer than {limit} characters"
     if any(not (" " <= character <= "~") or character == "\\" for character in text):
         return "a control, non-ASCII, or backslash character"
+    if UNSHAPED_URL.search(text) or any(set(url.group()) & set("?#@") for url in PUBLIC_URL.finditer(text)):
+        return "a URL with a query, fragment, or userinfo"
     stripped = PUBLIC_URL.sub("", text)
     for reason, pattern, url_exempt in UNSAFE_TEXT:
         if pattern.search(stripped if url_exempt else text):

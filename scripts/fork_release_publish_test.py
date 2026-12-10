@@ -730,6 +730,12 @@ class StageTest(PublisherCase):
             ("an account address", {"identities": {"account": "someone@example.com"}}, "an email address"),
             ("another URL", {"evidence": ["https://example.com/private"]}, "a URL outside this repository"),
             ("a token", {"observations": {"token": "ghp_" + "a" * 36}}, "a credential"),
+            ("a repository URL with a query",
+             {"evidence": ["https://github.com/nisavid/computer-use-linux/releases?access_token=xyz"]},
+             "a URL with a query, fragment, or userinfo"),
+            ("a repository URL with userinfo",
+             {"evidence": ["https://token@github.com/nisavid/computer-use-linux/releases"]},
+             "a URL with a query, fragment, or userinfo"),
             ("a multi-line body", {"observations": {"body": "line one\nline two"}}, "a control"),
         ]
         for label, override, pattern in cases:
@@ -893,7 +899,11 @@ class PublicLogTest(PublisherCase):
 
 
 class PublicTextTest(unittest.TestCase):
-    """A URL of this repository is exempt from the path and other-URL checks, never from the credential checks."""
+    """A URL of this repository is exempt from the path and other-URL checks, never from the credential checks.
+
+    No receipt the publisher emits holds a URL, so no query shape is allowed: a repository URL carries a path only,
+    never a query, a fragment, or userinfo.
+    """
 
     REPO_URLS = ("https://github.com/nisavid/computer-use-linux",
                  "https://api.github.com/repos/nisavid/computer-use-linux",
@@ -911,9 +921,12 @@ class PublicTextTest(unittest.TestCase):
         "https://github.com/nisavid/computer-use-linux/releases/tag/v0.1.0-fork.1",
         "https://github.com/nisavid/computer-use-linux/releases/download/v0.1.0-fork.1/computer-use-linux.zip",
         "https://github.com/nisavid/computer-use-linux/actions/runs/123456789/attempts/1",
-        "https://api.github.com/repos/nisavid/computer-use-linux/releases/42/assets?per_page=100&page=2",
-        "https://uploads.github.com/repos/nisavid/computer-use-linux/releases/42/assets?name=a.tar.gz",
+        "https://api.github.com/repos/nisavid/computer-use-linux/releases/42/assets",
+        "https://uploads.github.com/repos/nisavid/computer-use-linux/releases/42/assets",
         "https://github.com/nisavid/computer-use-linux/blob/0123456789abcdef0123456789abcdef01234567/README.md",
+        # The builder's runtime download URL, with the tag's `+` encoded.
+        "https://github.com/nisavid/computer-use-linux/releases/download/v0.7.11%2Bfrom.0.7.10/runtime.tar.gz",
+        "https://github.com/nisavid/computer-use-linux",
         "see https://github.com/nisavid/computer-use-linux/releases/tag/v0.1.0-fork.1 for details",
     )
 
@@ -939,6 +952,47 @@ class PublicTextTest(unittest.TestCase):
                 self.assertIsNone(self.publisher.unsafe_reason(text))
                 self.assertEqual(list(self.publisher.public_findings({"url": text})), [])
                 self.assertEqual(self.publisher.redact({"url": text}), {"url": text})
+
+    UNSHAPED = {
+        "an access token query": "{url}/releases?access_token=xyz",
+        "a token query": "{url}/releases?token=abc",
+        "an unlisted query": "{url}/releases?foo=bar",
+        "a paging query": "{url}/releases/42/assets?per_page=100&page=2",
+        "an upload name query": "{url}/releases/42/assets?name=a.tar.gz",
+        "an empty query": "{url}/releases?",
+        "a fragment": "{url}/releases/tag/v1.2.3#readme",
+        "an @ after the host": "{url}/releases@example",
+    }
+    USERINFO = (
+        "https://token@github.com/nisavid/computer-use-linux/releases",
+        "https://user:secret@api.github.com/repos/nisavid/computer-use-linux/releases",
+        "https://x-access@uploads.github.com/repos/nisavid/computer-use-linux/releases/1/assets",
+    )
+
+    def assert_refused_everywhere(self, text):
+        self.assertEqual(self.publisher.unsafe_reason(text), "a URL with a query, fragment, or userinfo", text)
+        record = {"evidence": [text], "observations": {"url": text}}
+        self.assertEqual([reason for _, reason in self.publisher.public_findings(record)],
+                         ["a URL with a query, fragment, or userinfo"] * 2, text)
+        self.assertEqual(self.publisher.redact(record), {"evidence": ["withheld: not public-safe"],
+                                                         "observations": {"url": "withheld: not public-safe"}})
+
+    def test_a_repository_url_with_a_query_or_fragment_is_refused_and_withheld(self):
+        for url in self.REPO_URLS:
+            for label, template in self.UNSHAPED.items():
+                with self.subTest(label, url=url):
+                    self.assert_refused_everywhere(template.format(url=url))
+
+    def test_a_url_with_userinfo_is_refused_and_withheld(self):
+        for text in self.USERINFO:
+            with self.subTest(text):
+                self.assert_refused_everywhere(text)
+
+    def test_a_longer_repository_name_is_not_this_repository(self):
+        for text in ("https://github.com/nisavid/computer-use-linux-other/releases",
+                     "https://github.com/nisavid/computer-use-linux.example.com/x"):
+            with self.subTest(text):
+                self.assertEqual(self.publisher.unsafe_reason(text), "a URL outside this repository")
 
     def test_a_repository_url_does_not_hide_a_path_or_another_url_after_it(self):
         for text in ("https://github.com/nisavid/computer-use-linux /home/someone/log",
