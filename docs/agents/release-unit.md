@@ -413,3 +413,164 @@ synthetic candidate, compares every output byte for byte, validates both
 constructions, and starts both packages in a bubblewrap container, failing
 without `bwrap`; `FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps those outputs and
 `evidence.json`.
+
+## Publisher
+
+`.agents/fork-release/publish.py` stages, publishes, and promotes one real
+release unit, and reads the release destination back. It loads the builder
+beside it for validation, and refuses to run when either file differs from the
+checked-out revision, which it records as `procedure_revision`. It needs what
+the builder needs, plus a `GITHUB_TOKEN` that can list draft releases. It
+serves only `nisavid/computer-use-linux`; no operation publishes a crate or an
+npm package, sets GitHub latest selection on, changes a protection rule, or
+moves, deletes, or replaces a tag, release, or asset.
+
+Each write operation takes the unit as its construction directory (`--unit`)
+or as a tar of that directory's files (`--unit-archive`, plain top-level files
+only), the manifest digest recorded at review (`--manifest-sha256`), held
+apart from the unit, and its prerequisite receipts (`--receipt`, repeatable).
+Before its first write it refuses unless the manifest hashes to that digest,
+the builder's `validate_manifest` and `verify_outputs` pass, the unit is not
+synthetic, every repository it names is this one, each receipt has exactly the
+receipt fields with the right types, and the operation's required receipts are
+present, `pass`, and bound to the same manifest digest. It then refuses unless
+the candidate commit exists in the repository, any existing tag
+`v<full-version>` peels to the candidate, and any tag or release identity the
+manifest binds matches what it observes. A route receipt names its route in
+`identities.route` (`account_zip` or `catalog`). A route receipt whose status
+is `fail` or `unknown`, such as one recording an account partial write,
+withholds the operation like a missing one.
+
+| Operation | Requires | Effect |
+| --- | --- | --- |
+| `stage` | construction | Create one draft for `v<full-version>` at the candidate, or reconcile the existing one, and upload only the missing approved assets. |
+| `publish` | draft, native, route (both) | Publish the receipted draft unchanged with `make_latest: "false"`. |
+| `promote` | publication, public-download, route (both) | Move `refs/heads/latest-stable` from the authorized preimage to the catalog commit. |
+
+`stage` refuses a published release, a prerelease, a draft for another source,
+two releases for the tag, an unapproved asset, an incomplete (`starter`)
+upload, and any asset whose provider digest, size, or retrieved bytes differ
+from the manifest. Before each upload it reads the draft and its assets again;
+an asset a competing writer uploaded meanwhile is left alone and judged by the
+final readback. A rerun of a complete stage writes nothing. `publish` refuses
+unless exactly the receipted release names the tag, is still a draft, and holds
+exactly the manifest's assets, then reads back that it is published with the
+same assets, that the tag now peels to the candidate, and that GitHub's latest
+release is not this one. `promote` refuses unless the receipted release is
+published with exactly the manifest's assets and each asset downloads
+anonymously at its public URL with the manifest's digest, and unless
+`refs/heads/latest-stable` is the authorized preimage (`--stable-preimage`, a
+commit ID, or `absent` for no ref). It pushes the catalog commit from the
+unit's catalog bundle with `--force-with-lease=refs/heads/latest-stable:<preimage>`
+(an empty preimage requires the ref to be absent), so a writer that moves the
+ref after the observation makes the push fail. It reads the ref and its tree
+back.
+
+A write whose result is unknown (a transport error, a timeout, or a 5xx, 408,
+or 429 response) is never sent again in the same run. The publisher reads the
+destination back: when the effect is visible it continues; otherwise it stops
+with status `unknown`. Each run prints one receipt of kind `draft`,
+`publication`, or `promotion` and writes it to `--receipt-out`.
+`observations.effects` lists every write and its outcome; `pass`, `refused`
+(nothing written), `fail` (written, or the readback contradicts the intent),
+and `unknown` exit 0, 2, 3, and 4. The draft receipt binds the release ID, the
+tag if one exists, and each asset's provider ID, size, state, and digest; the
+publication receipt adds the tag object and type, which belong in receipts
+rather than the manifest.
+
+```sh
+python3 .agents/fork-release/publish.py check --operation stage \
+  --unit <unit-directory> --manifest-sha256 <reviewed-digest> \
+  --receipt <construction-receipt.json>
+python3 .agents/fork-release/publish.py stage --unit <unit-directory> \
+  --manifest-sha256 <reviewed-digest> --receipt <construction-receipt.json> \
+  --receipt-out <draft-receipt.json>
+python3 .agents/fork-release/publish.py publish --unit <unit-directory> \
+  --manifest-sha256 <reviewed-digest> --receipt <draft-receipt.json> \
+  --receipt <native-receipt.json> --receipt <account-route-receipt.json> \
+  --receipt <catalog-route-receipt.json> --receipt-out <publication-receipt.json>
+python3 .agents/fork-release/publish.py promote --unit <unit-directory> \
+  --manifest-sha256 <reviewed-digest> --stable-preimage <commit-or-absent> \
+  --receipt <publication-receipt.json> --receipt <public-download-receipt.json> \
+  --receipt <account-route-receipt.json> --receipt <catalog-route-receipt.json> \
+  --receipt-out <promotion-receipt.json>
+python3 .agents/fork-release/publish.py observe --full-version <full-version>
+python3 .agents/fork-release/publish.py observe --full-version <full-version> \
+  --publication-state
+```
+
+`check` validates the unit and an operation's receipts offline and writes
+nothing. `observe` lists every release of the version's tag (drafts included)
+with its assets, the tag, and GitHub's latest release, and writes nothing.
+With `--publication-state` it prints the builder's publication-state record,
+and refuses when more than one release names the tag. That record is what a
+real `construct` consumes: observe it immediately before construction. After
+`stage` creates a draft, the record shows its release ID, so a renewed
+construction refuses until the builder can bind existing identities (#69).
+
+### Workflows
+
+`.github/workflows/fork-release-stage.yml` runs `stage`;
+`.github/workflows/fork-release-promote.yml` runs `publish` or `promote`, chosen
+by its `step` input. Both run only on `workflow_dispatch` from `main` in this
+repository. Their default permissions are none; a validation job with
+`contents: read` runs `check` first, and only the job that writes has
+`contents: write`. Every job has `actions: read` to download the unit. All three
+operations share the `fork-release-publication` concurrency group, which never
+cancels a running publication. GitHub keeps one pending run per group and
+cancels an older pending run when a newer one queues; a cancelled pending run
+has written nothing, and the publisher's own state checks still refuse a
+competing writer that the group does not cover.
+
+The unit arrives as an artifact of an earlier workflow run in this repository
+(`unit_run_id`, and `unit_artifact`, by default `fork-release-unit`). The
+artifact holds `release-unit.tar`, a tar of the construction directory's files,
+because an artifact does not keep file modes. No maintained workflow produces
+that artifact yet. `receipts` is a JSON array of the base64-encoded receipt
+files, decoded byte for byte, so their digests are those of the files. Workflow
+inputs are visible to anyone who can read the repository's runs, so pass only
+public-safe receipts and keep account identifiers in restricted receipts that
+those reference by digest. Each write job uploads its receipt as an artifact
+even when it fails.
+
+```sh
+gh workflow run fork-release-stage.yml --repo nisavid/computer-use-linux --ref main \
+  -f unit_run_id=<run-id> -f manifest_sha256=<reviewed-digest> \
+  -f receipts="[\"$(base64 -w0 <construction-receipt.json>)\"]"
+gh workflow run fork-release-promote.yml --repo nisavid/computer-use-linux --ref main \
+  -f step=promote -f unit_run_id=<run-id> -f manifest_sha256=<reviewed-digest> \
+  -f stable_preimage=<commit-or-absent> \
+  -f receipts="[\"$(base64 -w0 <publication-receipt.json>)\",\"$(base64 -w0 <public-download-receipt.json>)\",\"$(base64 -w0 <account-route-receipt.json>)\",\"$(base64 -w0 <catalog-route-receipt.json>)\"]"
+```
+
+These limits hold until a live run observes otherwise:
+
+- GitHub refuses a release update for the default token when the release's
+  target commit changes a workflow file relative to the default branch, so
+  publish a candidate whose workflows match `main`.
+- Catalog commits have no parent, so every promotion after the first replaces
+  the ref's history. A protection rule that forbids force pushes to
+  `latest-stable` makes `promote` fail; the publisher does not change it.
+- Whether GitHub treats a release published with `make_latest: "false"` as
+  latest when no other release is latest is unobserved; `publish` fails when
+  it is.
+- A tag that publication creates with the workflow token starts no workflow,
+  and `ci.yml`'s release jobs keep their upstream repository guard.
+
+### Recover
+
+After a `fail` or `unknown` receipt, or an interrupted run, run `observe` and
+compare it with the manifest and the last receipt before any further write.
+`stage` resumes a partial upload by uploading only what is missing. A `starter`
+asset holds no bytes; after reading it back, remove it by hand, then stage
+again. An asset with different bytes stays exposed and needs reconciliation
+and a new identity, never a replacement. A release that reads as published
+after an unknown `publish` result, or a stable ref that reads as the catalog
+commit after an unknown push, is the completed effect: record it, do not
+repeat it.
+
+`python3 scripts/fork_release_publish_test.py` is the publisher's regression
+test. It constructs a real unit from a stub runtime and a fixture allocation
+receipt, runs every operation against an in-process stub of the GitHub
+endpoints and local Git remotes, and checks the workflows' permissions, guards,
+and pins, and that the documented invocations parse. It reaches no GitHub host.

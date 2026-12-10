@@ -1,7 +1,8 @@
 name: fork release
 
 # Fork-local. Runs the release-unit builder and launcher regressions described
-# in docs/agents/release-unit.md (Builder). It builds a stub runtime only and
+# in docs/agents/release-unit.md (Builder) and the publisher regressions
+# (Publisher). It builds a stub runtime only, reaches no GitHub endpoint, and
 # allocates, tags, uploads, and publishes nothing.
 
 on:
@@ -23,3 +24,4 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/fork_release_test.py
+      - run: python3 scripts/fork_release_publish_test.py

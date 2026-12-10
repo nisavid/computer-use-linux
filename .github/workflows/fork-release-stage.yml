@@ -1,0 +1,113 @@
+name: fork release stage
+
+# Fork-local. Creates or reconciles the draft release of one reviewed release
+# unit and uploads only its missing assets; it never publishes, tags, or
+# replaces an asset. docs/agents/release-unit.md (Publisher) defines the inputs
+# and receipts; docs/agents/release-preparation.md is the procedure.
+# Publication and catalog promotion are separate dispatches of
+# fork-release-promote.yml. Upstream crate and npm publication stays in ci.yml
+# behind its upstream repository guard.
+
+on:
+  workflow_dispatch:
+    inputs:
+      unit_run_id:
+        description: ID of the workflow run whose artifact holds the constructed release unit
+        required: true
+      unit_artifact:
+        description: Name of that artifact; it holds release-unit.tar
+        required: true
+        default: fork-release-unit
+      manifest_sha256:
+        description: SHA-256 of the release manifest, as recorded at review
+        required: true
+      receipts:
+        description: JSON array of the prerequisite receipts (the passing construction receipt), base64-encoded, public-safe
+        required: true
+
+permissions: {}
+
+# One publication operation at a time across staging, publication, and promotion.
+concurrency:
+  group: fork-release-publication
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: validate the release unit
+    if: github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the publisher
+      actions: read # download the unit artifact from its run
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.unit_artifact }}
+          run-id: ${{ inputs.unit_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/unit
+      - name: write the prerequisite receipts
+        env:
+          RECEIPTS: ${{ inputs.receipts }}
+          RECEIPT_DIR: ${{ runner.temp }}/receipts
+        run: python3 .agents/fork-release/publish.py split-receipts
+      - name: check the unit and receipts offline
+        env:
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          receipts=()
+          for receipt in "$RUNNER_TEMP"/receipts/*.json; do receipts+=(--receipt "$receipt"); done
+          python3 .agents/fork-release/publish.py check --operation stage \
+            --unit-archive "$RUNNER_TEMP/unit/release-unit.tar" \
+            --manifest-sha256 "$MANIFEST_SHA256" "${receipts[@]}"
+
+  stage:
+    name: stage the draft release
+    needs: validate
+    if: github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create or reconcile the draft release and upload its missing assets
+      actions: read # download the unit artifact from its run
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.unit_artifact }}
+          run-id: ${{ inputs.unit_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/unit
+      - name: write the prerequisite receipts
+        env:
+          RECEIPTS: ${{ inputs.receipts }}
+          RECEIPT_DIR: ${{ runner.temp }}/receipts
+        run: python3 .agents/fork-release/publish.py split-receipts
+      - name: stage
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          receipts=()
+          for receipt in "$RUNNER_TEMP"/receipts/*.json; do receipts+=(--receipt "$receipt"); done
+          mkdir -p "$RUNNER_TEMP/out"
+          python3 .agents/fork-release/publish.py stage \
+            --unit-archive "$RUNNER_TEMP/unit/release-unit.tar" \
+            --manifest-sha256 "$MANIFEST_SHA256" "${receipts[@]}" \
+            --receipt-out "$RUNNER_TEMP/out/draft-receipt.json"
+      - name: keep the draft receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fork-release-draft-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: warn
