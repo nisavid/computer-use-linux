@@ -211,6 +211,12 @@ as the `stage`, `publish`, and `promote` steps of the dispatched
 `fork-release-publish.yml` workflow; they run nowhere else. Each consumes the
 reviewed manifest digest and the passing receipts of the steps before it,
 named by digest, reads every write back, and emits that stage's receipt.
+Staging and publication refuse a candidate whose workflow files differ from
+`main`. Promotion records that comparison instead, so a later workflow change
+on `main` does not strand a published release. It refuses a catalog tree that
+carries workflow files. It moves the ref with a push leased on the observed
+preimage, so a ref that moved, was rewound, was deleted, or appeared meanwhile
+refuses the push.
 Workflow inputs, logs, and artifacts are public, so every receipt they carry
 is public-safe. Step 2 and the public downloads in step 3 are qualification,
 outside the publisher.

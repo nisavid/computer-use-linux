@@ -156,7 +156,7 @@ kind = "script"
 path = ".agents/fork-release/publish.py"
 domain = "release-preparation"
 portability_hint = "fork-specific"
-notes = "Stages a reviewed release unit as a draft, publishes it unchanged with latest selection off, fast-forwards refs/heads/latest-stable from an authorized preimage to the catalog tree, and observes the destination; validates before every write and reads every write back. See docs/agents/release-unit.md (Publisher)."
+notes = "Stages a reviewed release unit as a draft, publishes it unchanged with latest selection off, fast-forwards refs/heads/latest-stable from an authorized preimage to the catalog tree with a push leased on that preimage, and observes the destination; validates before every write and reads every write back. See docs/agents/release-unit.md (Publisher)."
 
 [[local_surfaces]]
 kind = "other"

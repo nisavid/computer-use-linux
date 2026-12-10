@@ -434,9 +434,10 @@ changes a protection rule, or moves, deletes, or replaces a tag, release, or
 asset.
 
 `stage`, `publish`, and `promote` run only in the dispatched
-`fork-release-publish.yml` workflow on `main`: outside it they refuse unless
-every API, upload, and download URL is a loopback test stub. Locally, run
-`check`, `observe`, and the regression test.
+`fork-release-publish.yml` workflow on `main`. Outside it they refuse unless
+every API, upload, and download URL is a loopback test stub, and, for
+`promote`, `--git-remote` is an absolute local path. Locally, run `check`,
+`observe`, and the regression test.
 
 Each operation, and `check`, takes the unit as its construction directory
 (`--unit`) or as a tar of that directory's files (`--unit-archive`, plain
@@ -447,25 +448,32 @@ the file with that digest from the `--receipt-dir` directories; other files
 there are ignored. One shared prologue runs before any request or write. It
 refuses unless the publisher is committed, the manifest hashes to the reviewed
 digest, the builder's `validate_manifest` and `verify_outputs` pass, the unit
-is not synthetic, and every repository it names is this one. It refuses a
-candidate whose `.github/workflows` tree differs from that of the dispatched
-revision (`GITHUB_SHA`, or the checkout's `HEAD` locally), because the workflow
-token cannot update a release whose target changes a workflow file. It
-refuses unless each receipt has exactly the receipt fields with the right
+is not synthetic, and every repository it names is this one. It compares the
+candidate's `.github/workflows` tree with that of the dispatched revision
+(`GITHUB_SHA`, or the checkout's `HEAD` locally). `stage` and `publish` (and
+their `check`) refuse a difference, because the workflow token cannot create or
+update a release or tag whose commit changes a workflow file. `promote` never
+touches the release, the tag, or the candidate, so it records the comparison in
+its receipt instead; a workflow change on `main` after publication does not
+block promotion. The prologue also refuses unless each receipt has exactly the receipt fields with the right
 types and is public-safe (see below), and the operation's required receipts
 are present, `pass`, and bound to the same manifest digest. A route receipt
 names its route in `identities.route` (`account_zip` or `catalog`). A route
 receipt whose status is `fail` or `unknown`, such as one recording an account
-partial write, withholds the operation like a missing one. Each operation then
-refuses unless the candidate commit exists in the repository, any existing tag
-`v<full-version>` peels to the candidate, and any tag or release identity the
-manifest binds matches what it observes.
+partial write, withholds the operation like a missing one. Every operation
+then refuses unless any existing tag `v<full-version>` peels to the candidate
+and the tag identity the manifest binds matches what it observes. `stage` also
+checks the candidate commit through the API and checks a release ID that the
+manifest binds. `publish` and `promote` take the release from their receipts;
+in the workflow, the full-history checkout shows that the candidate is present.
+Binding a manifest release ID in `publish` and `promote` waits for the builder
+to bind existing identities (#69).
 
 | Operation | Requires | Emits | Effect |
 | --- | --- | --- | --- |
 | `stage` | construction | draft | Create one draft for `v<full-version>` at the candidate, or reconcile the existing one, and upload only the missing approved assets. |
 | `publish` | draft, native, route (both) | publication | Publish the receipted draft unchanged with `make_latest: "false"`, or verify an earlier run's publication without writing. |
-| `promote` | publication, public-download, route (both) | promotion | Fast-forward `refs/heads/latest-stable` from the authorized preimage to the promotion commit, or verify an earlier run's promotion without writing. |
+| `promote` | publication, public-download, route (both) | promotion | Fast-forward `refs/heads/latest-stable` from the authorized preimage to the promotion commit with a leased push, or verify an earlier run's promotion without writing. |
 
 `stage` refuses a published release, a prerelease, a draft for another source,
 two releases for the tag, an unapproved asset, an incomplete (`starter`)
@@ -489,19 +497,31 @@ the manifest's digest. `--stable-preimage` names the authorized preimage of
 the unit's catalog tree. With a preimage, its only parent is the preimage, and
 its identity, dates, and message are fixed by the catalog commit and the
 preimage, so every run derives the same commit. With `absent`, it is the
-parentless catalog commit itself. `promote` pushes it with a plain refspec (no
-`+`, no force, no lease), so the server takes only a fast-forward from the
-preimage, or the creation of an absent ref, and a writer that moved the ref
-after the observation makes the push fail. When the ref already is the
-promotion commit derived from the authorized preimage, `promote` writes
-nothing. It reads back the ref, its tree, and its parents, and the receipt
+parentless catalog commit itself. `promote` refuses a catalog tree that holds
+`.github/workflows`, the one case in which the workflow token's restriction
+could reach it. It pushes the promotion commit, which is a fast-forward from the
+observed preimage, with a lease on that preimage:
+`git push --force-with-lease=refs/heads/latest-stable:<observed-preimage>
+<remote> <promotion-commit>:refs/heads/latest-stable`. For an absent ref the
+lease is empty (`--force-with-lease=refs/heads/latest-stable:`), so the ref
+must still be absent. The update is still a fast-forward, so a branch rule
+that forbids non-fast-forward updates does not block it. The lease makes the
+remote refuse the push if the ref moved, was rewound to an ancestor of the
+preimage, was deleted, or appeared after the observation. A refused push ends
+`fail` with the result "ref moved": `promote` reads the ref back, records it,
+and never sends the push again. This is the publisher's only lease, and it
+never forces an unleased update. When the ref already is the promotion commit
+derived from the authorized preimage, `promote` writes nothing. It reads back the ref, its tree, and its parents, and the receipt
 binds `promotion_commit` with the authorized and observed preimages.
 
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
 429 response, or a 2xx response with an unreadable body) is never sent again
 in the same run. The publisher reads the destination back: when the effect is
 visible it continues; otherwise, or when the readback itself fails, it stops
-with status `unknown`. SIGTERM (an Actions cancellation or timeout) and an
+with status `unknown`. A failed or unreadable read after a write also ends
+`unknown`; `fail` is kept for a readback that contradicts the intent. Any other
+unexpected error still ends with a receipt (`unknown` once a write has been
+sent, `refused` before) and a message that names only the error's type. SIGTERM (an Actions cancellation or timeout) and an
 interrupt also stop the run with a receipt: `unknown` once a write has been
 sent, `refused` before. SIGKILL leaves no receipt; `observe` is then the only
 record.
@@ -604,17 +624,20 @@ repository, digests, and a commit ID.
 
 The unit artifact holds `release-unit.tar`, a tar of the construction
 directory's files (an artifact does not keep file modes), and may hold the
-unit's receipts as top-level `.json` files. Each `fork-release-publish` run
-uploads its receipt, even when it fails, as the artifact
+unit's receipts as top-level `.json` files. Every `fork-release-publish` run
+that reaches the publisher uploads its receipt, even when it fails, as the
+artifact
 `fork-release-receipt-<run-id>-<attempt>`. The script downloads the unit
 artifact and, for each run in `receipt_runs` that is a completed
 `fork-release-publish` run on `main`, its receipt artifacts. The publisher then
 reads exactly the receipts whose digests the dispatch names and verifies each
 on read. Nothing else carries receipt content: a receipt that no artifact
 holds cannot be named. No maintained workflow produces the unit artifact or
-the native, route, and public-download receipts yet, so the workflow cannot run
-end to end until that producer lands; it consumes the artifact interface that
-`scripts/fork_release_publish_test.py` pins. An artifact expires after 90
+the construction, native, route, and public-download receipts yet, so the
+workflow cannot run end to end until that producer, a follow-up outside #56,
+lands. `scripts/fork_release_publish_test.py` pins the publisher's side of the
+artifact interface, and that the script writes receipts where the workflow
+uploads them. An artifact expires after 90
 days: an expired unit is restaged from construction, never reused.
 
 ```sh
@@ -635,9 +658,16 @@ These limits hold until a live run observes otherwise:
   makes `promote` fail; the publisher does not change it.
 - Whether GitHub treats a release published with `make_latest: "false"` as
   latest when no other release is latest is unobserved. `publish` then fails
-  closed, after its one write: clear the selection by marking another release
-  latest, then dispatch `publish` again, which verifies the published release
-  without writing and records the publication receipt.
+  closed, after its one write. When another release exists, mark it latest,
+  then dispatch `publish` again, which verifies the published release without
+  writing and records the publication receipt. When no other release exists,
+  as for the fork's first release, the selection cannot be cleared that way:
+  `publish` stays failed and promotion is withheld until a recorded maintainer
+  decision. The publisher prescribes no remedy for that case.
+- The effect step runs the script with `exec`, so the publisher holds the
+  step's process and a cancellation or timeout signal reaches it. Whether the
+  runner signals that process or its group, and so whether a cancelled run
+  writes its `unknown` receipt, is unobserved.
 - The run fields that select receipt artifacts (`path`, `head_branch`, and
   `status` of a workflow run), and the stub's fidelity to the release and asset
   endpoints, are checked against live GitHub on the first live run.
@@ -653,7 +683,11 @@ and a new identity, never a replacement. After an unknown `publish` result,
 dispatch `publish` again: a release that reads as published with the receipted
 assets is verified without a write. After an unknown push, dispatch `promote`
 again with the same preimage: a ref that already is the derived promotion
-commit is verified without a write.
+commit is verified without a write. After a "ref moved" result, observe the
+ref and obtain authority for its current preimage before promoting again. A
+workflow change on `main` after publication needs no recovery: `promote`
+records it and proceeds. A catalog tree that holds workflow files needs a new
+unit.
 
 `python3 scripts/fork_release_publish_test.py` is the publisher's regression
 test. It constructs a real unit from a stub runtime and a fixture allocation
