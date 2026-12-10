@@ -364,6 +364,16 @@ def tearDownModule():
 # Test base
 
 
+PROXY_VARIABLES = ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+
+
+def case_environment(environ):
+    """The environment a case runs in: no inherited GitHub variables, and no proxy between the client and the stub."""
+    clean = {key: value for key, value in environ.items()
+             if not key.startswith("GITHUB_") and key.lower() not in PROXY_VARIABLES}
+    return {**clean, "GITHUB_TOKEN": TOKEN}
+
+
 class PublisherCase(unittest.TestCase):
     def setUp(self):
         self.fixture = Fixture.get()
@@ -375,8 +385,7 @@ class PublisherCase(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix="cul-fork-publish-case-")
         self.addCleanup(scratch.cleanup)
         self.tmp = Path(scratch.name)
-        clean = {key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")}
-        self.env = unittest.mock.patch.dict(os.environ, {**clean, "GITHUB_TOKEN": TOKEN}, clear=True)
+        self.env = unittest.mock.patch.dict(os.environ, case_environment(os.environ), clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
         self.receipt_count = 0
@@ -1152,6 +1161,13 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.effects(receipt), [("publish", "sent")])
                 self.assertRegex(receipt["observations"]["result"], "interrupted after a write was sent")
         self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+
+class CaseEnvironmentTest(unittest.TestCase):
+    def test_inherited_proxies_and_github_variables_are_dropped(self):
+        inherited = {"HTTP_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "ALL_PROXY": "x",
+                     "no_proxy": "example.invalid", "GITHUB_ACTIONS": "true", "PATH": "/usr/bin"}
+        self.assertEqual(case_environment(inherited), {"PATH": "/usr/bin", "GITHUB_TOKEN": TOKEN})
 
 
 # --------------------------------------------------------------------------
