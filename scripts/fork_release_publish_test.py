@@ -231,6 +231,8 @@ class Stub:
                     if release_id not in stub.releases:
                         return 404, {"message": "Not Found"}, "json"
                     if method == "GET":
+                        if isinstance(stub.faults.get("get-release"), tuple):
+                            return (*stub.faults["get-release"], "json")
                         if stub.faults.pop("get-release", None):
                             return 503, {"message": "injected read failure"}, "json"
                         return 200, stub.release_json(release_id), "json"
@@ -989,6 +991,22 @@ class OutsideTextTest(PublisherCase):
                 _, receipt = self.stage_planted(plant)
                 self.assertEqual(receipt["status"], "refused")
 
+    def test_a_base_url_path_stays_out(self):
+        for plant in PLANTS:
+            # A base URL whose path holds the repository, then outside text; the port is closed.
+            base = f"http://127.0.0.1:1/{OWNER_REPO}/{plant}"
+            for option in ("--api-url", "--uploads-url", "GITHUB_API_URL"):
+                with self.subTest(plant=plant, option=option):
+                    self.reset()
+                    args, env = self.common(), None
+                    if option == "GITHUB_API_URL":
+                        del args[args.index("--api-url"):args.index("--api-url") + 2]
+                        env = {"GITHUB_API_URL": base}
+                    else:
+                        args[args.index(option) + 1] = base
+                    _, receipt = self.stage_planted(plant, args=args, env=env)
+                    self.assertIn(receipt["status"], ("refused", "unknown"))
+
     def test_provider_release_fields_stay_out(self):
         for plant in PLANTS:
             for field in ("id", "target_commitish"):
@@ -998,6 +1016,14 @@ class OutsideTextTest(PublisherCase):
                     self.stub.releases[release_id][field] = plant
                     _, receipt = self.stage_planted(plant)
                     self.assertEqual(receipt["status"], "refused")
+            with self.subTest(plant=plant, field="id in the answer to a single-release read"):
+                self.reset()
+                release_id = self.stub.add_release(target=self.fixture.candidate)
+                # The listing is valid; only the read of that one release answers with another ID.
+                self.stub.faults["get-release"] = (200, self.stub.release_json(release_id) | {"id": plant,
+                                                                                                "draft": False})
+                _, receipt = self.stage_planted(plant)
+                self.assertNotEqual(receipt["status"], "pass")
             with self.subTest(plant=plant, field="id in the answer to a create"):
                 self.reset()
                 self.stub.faults["create"] = (201, {"id": plant, "tag_name": TAG, "draft": True})
@@ -1042,6 +1068,39 @@ class OutsideTextTest(PublisherCase):
                     self.stub.annotated.update(annotated)
                     _, receipt = self.stage_planted(plant)
                     self.assertIn(receipt["status"], ("refused", "unknown"))
+            # The longest chain the client peels: the object its last read returns is validated too.
+            for field, last in (("ID", {"sha": plant, "type": "commit"}), ("type", {"sha": candidate, "type": plant})):
+                with self.subTest(plant=plant, case=f"eighth peeled {field}", operation="stage"):
+                    self.reset()
+                    self.chain(last)
+                    _, receipt = self.stage_planted(plant)
+                    self.assertEqual(receipt["status"], "refused")
+                with self.subTest(plant=plant, case=f"eighth peeled {field}", operation="publish"):
+                    self.reset()
+                    receipt, _ = self.stage()
+                    draft = self.save(receipt, "draft.json")
+                    self.chain(last)
+                    _, published = self.planted(plant, "publish", receipts=self.publish_receipts(draft))
+                    self.assertEqual(published["status"], "refused")
+
+    def chain(self, last, depth=8):
+        """Point the tag at `depth` annotated tag objects in a row; the last one names `last`."""
+        objects = [f"{index:x}" * 40 for index in range(1, depth + 1)]
+        self.stub.tags[TAG] = {"sha": objects[0], "type": "tag"}
+        for here, there in zip(objects, objects[1:]):
+            self.stub.annotated[here] = {"sha": there, "type": "tag"}
+        self.stub.annotated[objects[-1]] = last
+
+    def test_the_longest_tag_chain_still_peels(self):
+        self.reset()
+        self.chain({"sha": self.fixture.candidate, "type": "commit"})
+        receipt, _ = self.stage()
+        self.assertEqual(receipt["identities"]["tag"], {"tag_object": "1" * 40, "tag_object_type": "tag",
+                                                        "commit": self.fixture.candidate})
+        self.reset()
+        self.chain({"sha": self.fixture.candidate, "type": "commit"}, depth=9)
+        receipt, _ = self.stage(expect=2)
+        self.assertIn("does not peel to a commit", receipt["observations"]["result"])
 
     def test_input_receipt_text_stays_out(self):
         for plant in PLANTS:

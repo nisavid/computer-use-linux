@@ -120,8 +120,9 @@ class UnknownOutcome(Exception):
 class ApiError(Exception):
     """A read failed, or the provider rejected a write; the body stays out of the message."""
 
-    def __init__(self, method, label, status, body=b"", unit: str | None = "HTTP"):
-        super().__init__(f"{method} {label} returned {unit} {status}" if unit else f"{method} {label} returned {status}")
+    def __init__(self, method, label, status=None, body=b"", unit="HTTP", reason=None):
+        # `reason` is fixed text that stands in for a status when the request ended without one.
+        super().__init__(f"{method} {label} returned {reason or f'{unit} {status}'}")
         self.status = status
         self.detail = body[:300].decode("utf-8", "replace") if isinstance(body, bytes) else str(body)[:300]
 
@@ -229,7 +230,8 @@ def redact(value) -> typing.Any:
 
 
 # Validated values: what a receipt may hold of a value from outside the publisher.
-UNRECOGNIZED = "unrecognized"  # the fixed code a receipt holds in place of an environment value it does not expect
+# The fixed code a receipt holds in place of an argument or environment value it does not expect.
+UNRECOGNIZED = "unrecognized"
 RUN_NUMBER = re.compile(r"[0-9]{1,20}")
 WORKFLOW_ENVIRONMENT = {
     "GITHUB_WORKFLOW_REF": lambda value: value == WORKFLOW_REF,
@@ -249,6 +251,11 @@ def workflow_invocation():
 def api_id(value):
     """A provider's release or asset ID: a positive integer, else None."""
     return value if type(value) is int and value > 0 else None
+
+
+def tag_identity_valid(object_id, object_type):
+    """Whether a tag's object is named as the publisher records one: a full object ID and the type tag or commit."""
+    return object_type in ("tag", "commit") and BUILDER.is_hex(object_id, HEX40)
 
 
 def object_id(text, what):
@@ -525,9 +532,13 @@ class GitHub:
         self.opener = urllib.request.build_opener(NoRedirect)
 
     def label(self, url):
-        """Name a request by its path within this repository: public-safe, and the same for any host."""
+        """Name a request by its path within this repository: public-safe, and the same for any host.
+
+        The path that follows the last repository segment is the one this client built; a base URL's path comes
+        before it, and may itself hold the repository.
+        """
         path = urllib.parse.urlsplit(url).path
-        index = path.find(f"/{self.repository}/")
+        index = path.rfind(f"/{self.repository}/")
         return path[index + len(self.repository) + 2:] if index >= 0 else "a redirected location"
 
     def _send(self, method, url, body=None, headers=None, auth=True):
@@ -553,7 +564,7 @@ class GitHub:
                     continue
                 return error.code, error.headers, payload
         # The last location is the provider's text: name the request this client made.
-        raise ApiError(method, self.label(requested), "too many redirects", url.encode(), unit=None)
+        raise ApiError(method, self.label(requested), body=url.encode(), reason="too many redirects")
 
     def _call(self, method, url, body=None, headers=None, auth=True, write=False):
         try:
@@ -650,10 +661,10 @@ class GitHub:
         obj = ref["object"]
         kind, sha = obj.get("type"), obj.get("sha")
         result = {"tag_object": sha, "tag_object_type": kind}
+        # Every object ID and type is validated before a request path or a receipt holds it: at each peel, and once
+        # more for the object that the last peel returns.
         for _ in range(8):
-            # Every object ID and type is validated before a request path or a receipt holds it.
-            require(kind in ("tag", "commit") and isinstance(sha, str) and HEX40.fullmatch(sha) is not None,
-                    f"tag {tag} does not peel to a commit")
+            require(tag_identity_valid(sha, kind), f"tag {tag} does not peel to a commit")
             if kind != "tag":
                 break
             peeled = self.get_json(f"/git/tags/{sha}")
@@ -661,7 +672,7 @@ class GitHub:
             if not isinstance(target, dict):
                 raise ApiError("GET", f"git/tags/{sha}", 200, b"a wrongly shaped tag object")
             kind, sha = target.get("type"), target.get("sha")
-        require(kind == "commit", f"tag {tag} does not peel to a commit")
+        require(kind == "commit" and tag_identity_valid(sha, kind), f"tag {tag} does not peel to a commit")
         result["commit"] = sha
         return result
 
@@ -744,8 +755,7 @@ def require_recorded_tag(tag, observed, recorded, source):
     if recorded is None:
         return
     want = (recorded.get("tag_object"), recorded.get("tag_object_type")) if isinstance(recorded, dict) else None
-    if want is None or not isinstance(want[0], str) or HEX40.fullmatch(want[0]) is None or \
-            want[1] not in ("tag", "commit"):
+    if want is None or not tag_identity_valid(*want):
         refuse(f"the {source} receipt records no valid tag identity")
     got = (observed["tag_object"], observed["tag_object_type"]) if observed else None
     if got != want:
@@ -1064,7 +1074,7 @@ def publish(ctx, record, gh, args):
     tag, candidate = tag_name(manifest), manifest["candidate_commit"]
     draft = ctx.receipts[("draft", None)]["identities"]
     release_id, receipted = draft.get("release_id"), draft.get("assets")
-    require(type(release_id) is int and release_id > 0, "the draft receipt binds no release_id")
+    require(api_id(release_id) is not None, "the draft receipt binds no release_id")
     require(isinstance(receipted, list) and receipted, "the draft receipt binds no assets")
     record.identities["release_id"] = release_id
     record.limitations += [
@@ -1168,7 +1178,7 @@ def remote_ref(remote, env):
     lines = [line.split("\t") for line in result.stdout.decode("utf-8", "replace").splitlines() if line]
     if any(len(line) != 2 or HEX40.fullmatch(line[0]) is None for line in lines):
         # A listing that is not `<object ID><tab><ref>` lines is outside text: name the read, not its output.
-        raise ApiError("git ls-remote", STABLE_REF, "an unreadable listing", result.stdout, unit=None)
+        raise ApiError("git ls-remote", STABLE_REF, body=result.stdout, reason="an unreadable listing")
     matches = [sha for sha, ref in lines if ref == STABLE_REF]
     require(len(matches) <= 1, f"{STABLE_REF} is listed more than once")
     return matches[0] if matches else None
@@ -1263,7 +1273,7 @@ def promote(ctx, record, gh, args):
     tag, full_version = tag_name(manifest), manifest["allocation"]["full_version"]
     catalog = manifest["catalog"]
     release_id = ctx.receipts[("publication", None)]["identities"].get("release_id")
-    require(type(release_id) is int and release_id > 0, "the publication receipt binds no release_id")
+    require(api_id(release_id) is not None, "the publication receipt binds no release_id")
     record.identities.update({"ref": STABLE_REF, "authorized_preimage": expected_pre,
                               "catalog_commit": catalog["commit"], "catalog_tree": catalog["tree"],
                               "release_id": release_id})
@@ -1499,7 +1509,8 @@ def report_refusal(error):
 
 
 def public_summary(receipt, text):
-    """What an Actions log shows of a receipt: statuses, digests, identifiers, and effects."""
+    """What an Actions log shows of a receipt: statuses, digests, identifiers, effects, the procedure revision, and the
+    next action."""
     effects = [{key: entry[key] for key in ("action", "outcome", "name", "release_id", "ref", "commit") if key in entry}
                for entry in receipt["observations"].get("effects", [])]
     return {"status": receipt["status"], "kind": receipt["kind"], "manifest_sha256": receipt["manifest_sha256"],
