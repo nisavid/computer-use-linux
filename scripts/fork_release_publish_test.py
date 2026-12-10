@@ -611,8 +611,8 @@ class StageTest(PublisherCase):
         self.assertIn("A draft-creation write without a release ID (`sent` or `unknown`) may have applied", action)
         self.assertIn("wait at least a minute, and stage again only if a second `observe` still shows no release",
                       action)
-        self.assertIn("`stage`, `publish`, and `promote` refuse until the draft that the passing draft receipt does "
-                      "not name is removed by hand", action)
+        self.assertIn("`stage`, `publish`, and `promote` refuse until the extra draft, the one the passing draft "
+                      "receipt does not name, is removed by hand; then dispatch again the step that refused", action)
         self.assertIn("(Publisher, Recover, in docs/agents/release-unit.md)", action)
         self.assertIn("wait until `observe` shows", action)
 
@@ -1333,6 +1333,22 @@ class PromoteTest(PublisherCase):
                 self.pushes.append(command)
             return original(command, env)
         self.publisher.GIT = counting
+
+    def test_a_lagging_draft_after_publication_refuses_promotion_until_removed(self):
+        extra = self.stub.add_release(target=self.fixture.candidate)  # a create the listing showed only now
+        receipt, stderr = self.promote(expect=2)
+        self.assertRegex(stderr, f"not exactly the receipted {self.release_id}")
+        self.assertIn("(Publisher, Recover, in docs/agents/release-unit.md)", receipt["next_action"])
+        self.assertEqual(self.pushes, [])
+        self.assertIsNone(self.stable())
+        # The receipted release is published, so stage cannot be the way out; deleting the extra draft by hand
+        # (outside the publisher) and dispatching the refused step again is.
+        del self.stub.releases[extra]
+        _, stderr = self.stage(expect=2)
+        self.assertRegex(stderr, "is already published")
+        receipt, _ = self.promote()
+        self.assertEqual(receipt["status"], "pass")
+        self.assertIsNotNone(self.stable())
 
     def promote_receipts(self, public_status="pass"):
         return [self.publication, self.receipt("public-download", status=public_status),

@@ -508,7 +508,7 @@ records no draft-creation write, run `stage` again, likewise once the workflow
 files match: it creates the draft. A draft-creation write without a release ID
 (`sent` or `unknown`) may have applied while the listing lags, so one empty
 `observe` does not prove that no draft exists; Recover gives the wait, the
-second read, and the way out when two drafts name the tag. When the receipt
+second read, and the way out when a second draft names the tag. When the receipt
 reports a created draft (with a release ID) that the listing did not show,
 wait until `observe` shows that draft before staging again: staging while it
 is invisible creates a second draft.
@@ -757,23 +757,31 @@ stage again. An asset with different bytes stays exposed and needs
 reconciliation and a new identity, never a replacement.
 
 A draft-creation write that applied but was not recorded can still surface
-after the second read, as a second draft for the tag. Nothing is published:
-`stage`, `publish`, and `promote` each refuse while two releases name the tag.
-The way out is by hand:
+after the second read, as a second draft for the tag. The extra draft is
+never published: while two releases name the tag, `stage`, `publish`, and
+`promote` each refuse, and a `publish` whose write has already been sent
+fails. The way out is by hand:
 
-1. Run `observe`: it lists every release that names the tag, so two drafts
-   show there with their release IDs.
-2. Keep one draft. Either may be kept, but keep the one that the latest
-   passing draft receipt names, if one does: it holds the staged assets, and
-   the other is usually empty.
+1. Run `observe`: it lists every release that names the tag, with its
+   release ID and whether it is a draft.
+2. Keep the receipted release: the one the latest passing draft receipt
+   names. When no passing draft receipt names either draft, either may be
+   kept; the other is usually empty.
 3. Have the repository owner, or someone with push access, delete the other
    draft by its release ID, outside the publisher, for example with
    `gh api -X DELETE repos/nisavid/computer-use-linux/releases/<id>`. The
    publisher never deletes a release.
-4. Run `observe` again and confirm that only the kept draft names the tag.
-5. Run `stage` again. It reconciles the kept draft, verifies its assets
-   before writing anything, uploads only what is missing, and issues the
-   draft receipt that `publish` then takes.
+4. Run `observe` again and confirm that only the kept release names the tag.
+5. Dispatch again the step that refused or failed:
+   - While the kept release is still a draft, run `stage` again. It
+     reconciles the kept draft, verifies its assets before writing anything,
+     uploads only what is missing, and issues the draft receipt that
+     `publish` then takes.
+   - Once the kept release is published (`publish` failed after its write,
+     or `publish` or `promote` refused after publication), dispatch that
+     `publish` or `promote` again: a `publish` rerun verifies the published
+     release without a write, and `promote` proceeds. `stage` refuses a
+     published release, since it changes only a draft.
 
 After an unknown or failed `publish` result, dispatch `publish` again: a release that reads as published with the
 receipted assets is verified without a write, whatever workflow changes `main`

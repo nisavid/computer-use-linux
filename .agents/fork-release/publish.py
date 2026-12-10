@@ -1154,10 +1154,11 @@ def readback_action(operation, tail="before any further write"):
         action += (" If it shows no release for the tag and this receipt records no draft-creation write, stage "
                    "again: it creates the draft. A draft-creation write without a release ID (`sent` or `unknown`) "
                    "may have applied while the listing lags: wait at least a minute, and stage again only if a "
-                   "second `observe` still shows no release. If two drafts later name the tag, `stage`, `publish`, "
-                   "and `promote` refuse until the draft that the passing draft receipt does not name is removed by "
-                   "hand (Publisher, Recover, in docs/agents/release-unit.md). When this receipt reports a created "
-                   "draft (with a release ID), wait until `observe` shows it before staging again.")
+                   "second `observe` still shows no release. If a second draft later names the tag, `stage`, "
+                   "`publish`, and `promote` refuse until the extra draft, the one the passing draft receipt does "
+                   "not name, is removed by hand; then dispatch again the step that refused (Publisher, Recover, in "
+                   "docs/agents/release-unit.md). When this receipt reports a created draft (with a release ID), "
+                   "wait until `observe` shows it before staging again.")
     return action
 
 
