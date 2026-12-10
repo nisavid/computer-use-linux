@@ -716,6 +716,11 @@ def verify_asset(gh, asset, expected):
     return None
 
 
+RECONCILE_ASSET = ("Preserve the exposed asset and reconcile it: an upload retry never replaces different bytes, "
+                   "and changed content needs a new identity. An incomplete (starter) upload holds no bytes; "
+                   "after reading it back, remove it by hand before staging again.")
+
+
 def verify_release_assets(gh, release_id, manifest):
     """Return ({name: verified asset}, missing names); refuse anything unapproved, incomplete, or different."""
     expected = expected_assets(manifest)
@@ -727,9 +732,7 @@ def verify_release_assets(gh, release_id, manifest):
                 "Reconcile the unapproved asset; the publisher never deletes or replaces one.")
         reason = verify_asset(gh, asset, expected[name])
         require(reason is None, f"asset {name!r} ({describe_asset(asset)}) differs from the manifest: {reason}",
-                "Preserve the exposed asset and reconcile it: an upload retry never replaces different bytes, "
-                "and changed content needs a new identity. An incomplete (starter) upload holds no bytes; "
-                "after reading it back, remove it by hand before staging again.")
+                RECONCILE_ASSET)
         present[name] = asset
     return present, sorted(set(expected) - set(present))
 
@@ -936,14 +939,22 @@ def stage(ctx, record, gh, args):
             entry["outcome"] = "applied"
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
+            unknown = f"the upload of {name} has an unknown outcome"
             assets = resolve(lambda: gh.release_assets(release_id),
-                             lambda value: any(asset.get("name") == name for asset in value),
-                             f"the upload of {name} has an unknown outcome",
-                             "Read the draft's assets back before any further write.")
-            if not any(asset.get("name") == name for asset in assets):
-                raise Stop("unknown", f"the upload of {name} has an unknown outcome and the asset is not visible",
+                             lambda value: any(asset.get("name") == name and asset.get("state") == "uploaded"
+                                               for asset in value),
+                             unknown, "Read the draft's assets back before any further write.")
+            visible = [asset for asset in assets if asset.get("name") == name]
+            if not visible:
+                raise Stop("unknown", f"{unknown} and the asset is not visible",
                            "Read the draft's assets back again; stage again only once the asset's absence is "
                            "confirmed.") from None
+            # Judge the visible asset before any further write: a name alone does not show its state or bytes.
+            reason = resolve(lambda: verify_asset(gh, visible[0], expected[name]), lambda value: True, unknown,
+                             "Read the draft's assets back before any further write.")
+            if reason is not None:
+                raise Stop("fail", f"{unknown}, and the visible asset ({describe_asset(visible[0])}) differs from "
+                           f"the manifest: {reason}", RECONCILE_ASSET) from None
             record.effect("upload-readback", name=name, outcome="visible")
         except ApiError as error:
             # A rejected upload (for example a name a competing writer took) wrote nothing; the readback decides.

@@ -619,6 +619,36 @@ class StageTest(PublisherCase):
         receipt, stderr = self.stage(expect=3)
         self.assertRegex(stderr, "incomplete upload")
         self.assertEqual(self.stub.count(f"upload:{name}"), 1)
+        # The uncertain upload is judged before any further write: no other asset is uploaded after it.
+        self.assertEqual([c for c in self.stub.calls if c.startswith("upload:")], [f"upload:{name}"])
+
+    def test_an_unknown_upload_whose_visible_bytes_differ_fails_before_another_write(self):
+        name = sorted(self.fixture.assets())[0]
+        original = self.publisher.GitHub.upload_asset
+
+        def corrupting(instance, release_id, asset, data, content_type):
+            original(instance, release_id, asset, b"x" + data if asset == name else data, content_type)
+            if asset == name:
+                raise self.publisher.UnknownOutcome("injected")
+
+        with unittest.mock.patch.object(self.publisher.GitHub, "upload_asset", corrupting):
+            receipt, stderr = self.stage(expect=3)
+        self.assertRegex(stderr, "differs from the manifest")
+        self.assertEqual([c for c in self.stub.calls if c.startswith("upload:")], [f"upload:{name}"])
+
+    def test_an_unknown_upload_whose_bytes_cannot_be_read_stays_unknown(self):
+        name = sorted(self.fixture.assets())[0]
+        self.stub.faults[f"upload:{name}"] = "drop-after"
+        publisher = self.publisher
+
+        def unreadable(instance, asset_id):
+            raise publisher.ApiError("GET", f"releases/assets/{asset_id}", 0, b"injected")
+
+        with unittest.mock.patch.object(self.publisher.GitHub, "asset_bytes", unreadable):
+            receipt, _ = self.stage(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(receipt["observations"]["result"], "reading it back failed")
+        self.assertEqual([c for c in self.stub.calls if c.startswith("upload:")], [f"upload:{name}"])
 
     def test_stale_or_missing_source_refuses_before_any_write(self):
         self.stub.tags[TAG] = {"sha": "e" * 40, "type": "commit"}
