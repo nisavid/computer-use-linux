@@ -200,17 +200,20 @@ consume the interfaces; neither operation allocates or publishes by itself.
    unchanged launchers, fresh caches, and no draft-only overrides. A draft
    receipt does not prove anonymous public download behavior.
 4. Only after required receipts pass, compare the observed preimage of
-   `refs/heads/latest-stable` with the authorized preimage and move it to the
-   verified immutable catalog commit. Handle an absent ref explicitly.
-   Reobserve the ref and catalog contents. A competing writer, failed public
-   download, or incomplete receipt withholds promotion.
+   `refs/heads/latest-stable` with the authorized preimage and fast-forward the
+   ref to a commit whose parent is that preimage and whose tree is the verified
+   catalog tree. Handle an absent ref explicitly: the parentless catalog commit
+   creates it. Reobserve the ref, its tree, and its parent. A competing writer,
+   failed public download, or incomplete receipt withholds promotion.
 
 The publisher in `release-unit.md` (Publisher) implements steps 1, 3, and 4
-as the `stage`, `publish`, and `promote` operations and their dispatched
-workflows. Each consumes the reviewed manifest digest and the passing receipts
-of the steps before it, reads every write back, and emits that stage's receipt.
-Step 2 and the public downloads in step 3 are qualification, outside the
-publisher.
+as the `stage`, `publish`, and `promote` steps of the dispatched
+`fork-release-publish.yml` workflow; they run nowhere else. Each consumes the
+reviewed manifest digest and the passing receipts of the steps before it,
+named by digest, reads every write back, and emits that stage's receipt.
+Workflow inputs, logs, and artifacts are public, so every receipt they carry
+is public-safe. Step 2 and the public downloads in step 3 are qualification,
+outside the publisher.
 
 Retain state transitions and their receipts separately. Native qualification,
 installation/update, publication, catalog promotion, and a Linear release's

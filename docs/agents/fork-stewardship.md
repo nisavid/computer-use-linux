@@ -177,8 +177,8 @@ The fork release builder in `.agents/fork-release/` constructs the KDE Wayland
 x86_64 release unit; `scripts/fork_release_test.py` tests it, and
 `.github/workflows/fork-release.yml` runs those tests. The publisher beside it,
 `publish.py`, stages, publishes, and promotes a reviewed unit through the
-manually dispatched `.github/workflows/fork-release-stage.yml` and
-`.github/workflows/fork-release-promote.yml`; `scripts/fork_release_publish_test.py`
+manually dispatched `.github/workflows/fork-release-publish.yml`;
+`scripts/fork_release_publish_test.py`
 tests it against stub endpoints, and `fork-release.yml` runs it too. The constructed packages
 replace upstream's plugin launcher and pin file with a launcher for one fixed
 fork release asset that needs no ARM or COSMIC helper artifact. The repository's

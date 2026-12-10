@@ -156,28 +156,28 @@ kind = "script"
 path = ".agents/fork-release/publish.py"
 domain = "release-preparation"
 portability_hint = "fork-specific"
-notes = "Stages a reviewed release unit as a draft, publishes it unchanged with latest selection off, promotes refs/heads/latest-stable from an authorized preimage, and observes the destination; validates before every write and reads every write back. See docs/agents/release-unit.md (Publisher)."
+notes = "Stages a reviewed release unit as a draft, publishes it unchanged with latest selection off, fast-forwards refs/heads/latest-stable from an authorized preimage to the catalog tree, and observes the destination; validates before every write and reads every write back. See docs/agents/release-unit.md (Publisher)."
 
 [[local_surfaces]]
 kind = "other"
-path = ".github/workflows/fork-release-stage.yml"
+path = ".github/workflows/fork-release-publish.yml"
 domain = "release-preparation"
 portability_hint = "fork-specific"
-notes = "Manual workflow_dispatch from main only. Read-only validation, then contents-write staging of one draft release from a unit artifact and its reviewed manifest digest."
+notes = "Manual workflow_dispatch from main only. A read-only validation job, then one contents-write job that runs the stage, publish, or promote step chosen by its input; inputs, logs, and artifacts carry only public-safe values."
 
 [[local_surfaces]]
-kind = "other"
-path = ".github/workflows/fork-release-promote.yml"
+kind = "script"
+path = ".agents/fork-release/run-in-actions.sh"
 domain = "release-preparation"
 portability_hint = "fork-specific"
-notes = "Manual workflow_dispatch from main only. Read-only validation, then contents-write publication of the staged draft or guarded promotion of refs/heads/latest-stable, chosen by the step input."
+notes = "Checks fork-release-publish.yml's inputs, downloads the unit artifact and named earlier runs' receipt artifacts, and runs the publisher with receipts selected by digest."
 
 [[local_surfaces]]
 kind = "script"
 path = "scripts/fork_release_publish_test.py"
 domain = "validation"
 portability_hint = "fork-specific"
-notes = "Publisher regressions against an in-process GitHub stub and local Git remotes, plus static checks of the publisher workflows' permissions, guards, and pins."
+notes = "Publisher regressions against an in-process GitHub stub and local Git remotes, plus static checks of the publisher workflow's permissions, guards, inputs, and pins."
 
 [[local_surfaces]]
 kind = "script"
