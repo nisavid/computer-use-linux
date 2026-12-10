@@ -225,10 +225,11 @@ match the candidate's again; the rerun verifies the assets that already match
 without uploading them. When `observe` shows no release for the tag and the
 receipt records no draft-creation write, stage again, likewise once the
 workflow files match: it creates the draft. After a draft-creation write
-without a release ID (`sent` or `unknown`), follow the release-unit
-interfaces' Publisher, Recover: wait at least a minute, stage again only if a
-second `observe` still shows no release, and remove a second draft by hand as
-it describes if one appears later. When the receipt
+without a release ID (`sent` or `unknown`), or a staging run that left no
+receipt at all (SIGKILL, so whether it sent the write is unknown), follow the
+release-unit interfaces' Publisher, Recover: wait at least a minute, stage
+again only if a second `observe` still shows no release, and remove a second
+draft by hand as it describes if one appears later. When the receipt
 reports a created draft (with a release ID) that the listing did not show, wait
 until `observe` shows that draft before staging again: staging while it is
 invisible creates a second draft.

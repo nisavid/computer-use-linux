@@ -507,8 +507,10 @@ uploading them. When `observe` shows no release for the tag and the receipt
 records no draft-creation write, run `stage` again, likewise once the workflow
 files match: it creates the draft. A draft-creation write without a release ID
 (`sent` or `unknown`) may have applied while the listing lags, so one empty
-`observe` does not prove that no draft exists; Recover gives the wait, the
-second read, and the way out when a second draft names the tag. When the receipt
+`observe` does not prove that no draft exists. A run that left no receipt at
+all (SIGKILL) may have sent that write too, so treat it the same way. Recover
+gives the wait, the second read, and the way out when a second draft names
+the tag. When the receipt
 reports a created draft (with a release ID) that the listing did not show,
 wait until `observe` shows that draft before staging again: staging while it
 is invisible creates a second draft.
@@ -762,9 +764,11 @@ missing, and it verifies a complete draft without a write and records the
 draft receipt. When it shows no release for the tag and the receipt records no
 draft-creation write, run `stage` again, likewise once the workflow files
 match: it creates the draft. After a draft-creation write without a release ID
-(`sent` or `unknown`), wait at least a minute, and stage again only if a
-second `observe` still shows no release: the write may have applied while the
-listing lags. When the receipt reports a created draft (with a release ID)
+(`sent` or `unknown`), or a `stage` run that left no receipt at all (SIGKILL,
+so whether it sent the write is unknown), wait at least a minute, and stage
+again only if a second `observe` still shows no release: the write may have
+applied while the listing lags. If a second draft names the tag later, use
+the way out below. When the receipt reports a created draft (with a release ID)
 that the listing did not show, wait until `observe` shows that draft before
 staging again: staging while it is invisible creates a second draft. A
 `starter` asset holds no bytes; after reading it back, remove it by hand, then
@@ -792,16 +796,29 @@ fails. The way out is by hand:
      reconciles the kept draft, verifies its assets before writing anything,
      uploads only what is missing, and issues the draft receipt that
      `publish` then takes.
-   - Once the kept release is published (`publish` failed after its write,
-     or `publish` or `promote` refused after publication), dispatch that
-     `publish` or `promote` again: a `publish` rerun verifies the published
-     release without a write, and `promote` proceeds. `stage` refuses a
-     published release, since it changes only a draft.
+   - Once the kept release is published (`publish` failed after its write
+     because a second release named the tag, or `publish` or `promote`
+     refused after publication), dispatch that `publish` or `promote` again:
+     a `publish` rerun verifies the published release without a write, and
+     `promote` proceeds. `stage` refuses a published release, since it
+     changes only a draft. A `publish` that failed because the tag was
+     replaced needs the tag reconciled first, as the next paragraph
+     describes.
 
-After an unknown or failed `publish` result, dispatch `publish` again: a release that reads as published with the
-receipted assets is verified without a write, whatever workflow changes `main`
-has taken meanwhile. A release that still reads as a draft needs the write,
-which waits until `main`'s workflow files match the candidate's. After an
+After an unknown or failed `publish` result, dispatch `publish` again: a
+release that reads as published with the receipted assets is verified without
+a write, whatever workflow changes `main` has taken meanwhile. A release that
+still reads as a draft needs the write, which waits until `main`'s workflow
+files match the candidate's. The exception is a `publish` that failed because
+the tag the draft receipt records was replaced during publication (its
+receipt says to reconcile the tag with the receipts): dispatching it again
+cannot recover it, since a rerun refuses the replaced tag before it verifies
+anything. Reconcile the tag with the receipts first. Have the repository
+owner, or someone with push access, restore the tag object the draft receipt
+records, outside the publisher (which never moves a tag), and then dispatch
+`publish` again to verify the release without a write. When the replacement
+must stand, the published release no longer matches its receipts: promotion
+stays withheld, and the release needs a recorded maintainer decision. After an
 unknown push, read the ref back with `git ls-remote` and compare it with the
 authorized preimage and the derived promotion commit. When it is one of the
 two and the authority for that preimage still holds, retry by dispatching
