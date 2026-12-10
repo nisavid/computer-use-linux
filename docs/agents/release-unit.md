@@ -570,10 +570,14 @@ digests, release, tag, and ref names, public URLs of this repository,
 identifiers, statuses, and fixed text. The publisher enforces this by shape,
 not by a per-kind field list: every string must be printable ASCII of at most
 1,000 characters, and none may hold a filesystem path, a URL outside this
-repository, an email address, or a credential. A URL of this repository may
-carry a path only: no query, fragment, or userinfo, since no receipt the
-publisher writes holds a URL. It refuses an input receipt
-that fails, and it replaces any such string in its own receipts with
+repository, an email address, or a credential. No receipt the publisher
+writes holds a URL, so a URL of this repository may carry a path only: a `?`,
+`#`, or `@` anywhere after the repository name is refused, and so is userinfo
+in any URL. A bare repository URL may end in `.git`, and it may be followed by
+the end of the string, a space, or sentence punctuation (`.`, `,`, `)`, `"`,
+`'`, `;`, `:`) before either; a longer repository name is a URL outside this
+repository. The publisher refuses an input receipt that fails, and it
+replaces any such string in its own receipts with
 `withheld: not public-safe`. Its messages carry only fixed text and
 public-safe values; a provider response body, Git's standard error, or an
 operating-system error reaches only a local terminal. In Actions it prints a

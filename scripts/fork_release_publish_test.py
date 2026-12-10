@@ -732,10 +732,10 @@ class StageTest(PublisherCase):
             ("a token", {"observations": {"token": "ghp_" + "a" * 36}}, "a credential"),
             ("a repository URL with a query",
              {"evidence": ["https://github.com/nisavid/computer-use-linux/releases?access_token=xyz"]},
-             "a URL with a query, fragment, or userinfo"),
+             "a URL with a query, a fragment, or an @ sign"),
             ("a repository URL with userinfo",
              {"evidence": ["https://token@github.com/nisavid/computer-use-linux/releases"]},
-             "a URL with a query, fragment, or userinfo"),
+             "a URL with a query, a fragment, or an @ sign"),
             ("a multi-line body", {"observations": {"body": "line one\nline two"}}, "a control"),
         ]
         for label, override, pattern in cases:
@@ -902,7 +902,8 @@ class PublicTextTest(unittest.TestCase):
     """A URL of this repository is exempt from the path and other-URL checks, never from the credential checks.
 
     No receipt the publisher emits holds a URL, so no query shape is allowed: a repository URL carries a path only,
-    never a query, a fragment, or userinfo.
+    never a query, a fragment, or an `@` (userinfo included). A bare repository URL may end in `.git` and in sentence
+    punctuation.
     """
 
     REPO_URLS = ("https://github.com/nisavid/computer-use-linux",
@@ -928,6 +929,19 @@ class PublicTextTest(unittest.TestCase):
         "https://github.com/nisavid/computer-use-linux/releases/download/v0.7.11%2Bfrom.0.7.10/runtime.tar.gz",
         "https://github.com/nisavid/computer-use-linux",
         "see https://github.com/nisavid/computer-use-linux/releases/tag/v0.1.0-fork.1 for details",
+        # Bare repository URLs: the clone URL, and the URL before a space or sentence punctuation.
+        "https://github.com/nisavid/computer-use-linux.git",
+        "clone https://github.com/nisavid/computer-use-linux.git, then build",
+        "(https://github.com/nisavid/computer-use-linux.git)",
+        "see https://github.com/nisavid/computer-use-linux for details",
+        "see https://github.com/nisavid/computer-use-linux.",
+        "see https://github.com/nisavid/computer-use-linux. Then publish.",
+        "the fork (https://github.com/nisavid/computer-use-linux) publishes it",
+        "\"https://github.com/nisavid/computer-use-linux\"",
+        "'https://github.com/nisavid/computer-use-linux';",
+        "https://github.com/nisavid/computer-use-linux: the fork",
+        "https://github.com/nisavid/computer-use-linux, then",
+        "https://api.github.com/repos/nisavid/computer-use-linux.",
     )
 
     @classmethod
@@ -953,7 +967,12 @@ class PublicTextTest(unittest.TestCase):
                 self.assertEqual(list(self.publisher.public_findings({"url": text})), [])
                 self.assertEqual(self.publisher.redact({"url": text}), {"url": text})
 
-    UNSHAPED = {
+    NOT_PATH_ONLY = {
+        "a token query on the bare name": "{url}?token=abc",
+        "a fragment on the bare name": "{url}#x",
+        "an @ on the bare name": "{url}@x",
+        "a fragment on the clone URL": "{url}.git#latest-stable",
+        "a query on the clone URL": "{url}.git?x=1",
         "an access token query": "{url}/releases?access_token=xyz",
         "a token query": "{url}/releases?token=abc",
         "an unlisted query": "{url}/releases?foo=bar",
@@ -970,16 +989,16 @@ class PublicTextTest(unittest.TestCase):
     )
 
     def assert_refused_everywhere(self, text):
-        self.assertEqual(self.publisher.unsafe_reason(text), "a URL with a query, fragment, or userinfo", text)
+        self.assertEqual(self.publisher.unsafe_reason(text), "a URL with a query, a fragment, or an @ sign", text)
         record = {"evidence": [text], "observations": {"url": text}}
         self.assertEqual([reason for _, reason in self.publisher.public_findings(record)],
-                         ["a URL with a query, fragment, or userinfo"] * 2, text)
+                         ["a URL with a query, a fragment, or an @ sign"] * 2, text)
         self.assertEqual(self.publisher.redact(record), {"evidence": ["withheld: not public-safe"],
                                                          "observations": {"url": "withheld: not public-safe"}})
 
     def test_a_repository_url_with_a_query_or_fragment_is_refused_and_withheld(self):
         for url in self.REPO_URLS:
-            for label, template in self.UNSHAPED.items():
+            for label, template in self.NOT_PATH_ONLY.items():
                 with self.subTest(label, url=url):
                     self.assert_refused_everywhere(template.format(url=url))
 
@@ -990,7 +1009,12 @@ class PublicTextTest(unittest.TestCase):
 
     def test_a_longer_repository_name_is_not_this_repository(self):
         for text in ("https://github.com/nisavid/computer-use-linux-other/releases",
-                     "https://github.com/nisavid/computer-use-linux.example.com/x"):
+                     "https://github.com/nisavid/computer-use-linux.example.com/x",
+                     "https://github.com/nisavid/computer-use-linux._x",
+                     "https://github.com/nisavid/computer-use-linux.gitx",
+                     "https://github.com/nisavid/computer-use-linux.git.x",
+                     "https://github.com/nisavid/computer-use-linux.git-other/x",
+                     "https://github.com/nisavid/computer-use-linux.x/releases"):
             with self.subTest(text):
                 self.assertEqual(self.publisher.unsafe_reason(text), "a URL outside this repository")
 
