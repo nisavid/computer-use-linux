@@ -604,9 +604,21 @@ class StageTest(PublisherCase):
         self.assertEqual(receipt["status"], "unknown")
         self.assertEqual(self.effects(receipt), [("create-draft", "sent")])
         self.assertIn("Read the release, tag, and assets back with `observe`", receipt["next_action"])
-        self.assertIn("shows no release for the tag and this receipt reports no created draft, stage again",
-                      receipt["next_action"])
-        self.assertIn("wait until `observe` shows", receipt["next_action"])
+        # A creation write with no release ID may have applied while the listing lags: it is not proof of absence.
+        action = receipt["next_action"]
+        self.assertIn("shows no release for the tag and this receipt records no draft-creation write, stage again",
+                      action)
+        self.assertIn("A draft-creation write without a release ID (`sent` or `unknown`) may have applied", action)
+        self.assertIn("read back again after at least a minute, and stage again only if it still shows no release",
+                      action)
+        self.assertIn("staging refuses until the extra draft is removed by hand", action)
+        self.assertIn("wait until `observe` shows", action)
+
+    def test_an_unknown_create_with_nothing_visible_names_the_second_read(self):
+        self.stub.faults["create"] = "drop-before"
+        receipt, _ = self.stage(expect=4)
+        self.assertIn("after at least a minute", receipt["next_action"])
+        self.assertIn("stage again only if it still shows no release", receipt["next_action"])
 
     def test_an_unknown_create_with_nothing_visible_stops_unknown(self):
         self.stub.faults["create"] = "drop-before"

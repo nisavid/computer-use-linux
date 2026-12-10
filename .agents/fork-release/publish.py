@@ -905,8 +905,7 @@ def stage(ctx, record, gh, args):
                             "Read the releases for this tag back before any further write.")
             if not found:
                 raise Stop("unknown", f"draft creation for {tag} has an unknown outcome, and no release is visible",
-                           "Read the releases for this tag back again before any further write; stage again only "
-                           "once no release for the tag is visible.") from None
+                           readback_action("stage")) from None
             created = found[0]
             record.effect("create-draft-readback", release_id=created.get("id"), outcome="visible")
         except ApiError as error:
@@ -1152,9 +1151,14 @@ def readback_action(operation, tail="before any further write"):
     action = f"Read the release, tag, and assets back with `observe`, {tail}."
     if operation == "stage":
         # The docs' stage recovery: an absent release is staged again, but a reported draft is waited for first.
-        action += (" If it shows no release for the tag and this receipt reports no created draft, stage again: it "
-                   "creates the draft. When this receipt reports a created draft, wait until `observe` shows it before "
-                   "staging again.")
+        # An empty listing is taken as absence; a creation write with no release ID gets a second, later read first,
+        # since the listing can lag a creation that applied.
+        action += (" If it shows no release for the tag and this receipt records no draft-creation write, stage "
+                   "again: it creates the draft. A draft-creation write without a release ID (`sent` or `unknown`) "
+                   "may have applied while the listing lags: read back again after at least a minute, and stage "
+                   "again only if it still shows no release; if a second draft appears later, staging refuses until "
+                   "the extra draft is removed by hand. When this receipt reports a created draft (with a release "
+                   "ID), wait until `observe` shows it before staging again.")
     return action
 
 

@@ -223,10 +223,15 @@ draft with assets missing, or the complete draft, which still needs the
 passing draft receipt that only `stage` issues, once `main`'s workflow files
 match the candidate's again; the rerun verifies the assets that already match
 without uploading them. When `observe` shows no release for the tag and the
-receipt reports no created draft, stage again, likewise once the workflow files
-match: it creates the draft. When the receipt reports a created draft that the
-listing did not show, wait until `observe` shows that draft before staging
-again: staging while it is invisible creates a second draft.
+receipt records no draft-creation write, stage again, likewise once the
+workflow files match: it creates the draft. After a draft-creation write
+without a release ID (`sent` or `unknown`), read back again after at least a
+minute and stage again only if it still shows no release: the write may have
+applied while the listing lags, and a second draft that appears later makes
+staging refuse until the extra draft is removed by hand. When the receipt
+reports a created draft (with a release ID) that the listing did not show, wait
+until `observe` shows that draft before staging again: staging while it is
+invisible creates a second draft.
 Promotion refuses a catalog tree that carries workflow files. It moves the
 ref with a push leased on the observed preimage, so a ref that moved, was
 rewound, was deleted, or appeared meanwhile refuses the push.
