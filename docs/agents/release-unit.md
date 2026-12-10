@@ -668,8 +668,12 @@ unit artifact or a receipt artifact has expired, upload the retained files
 unchanged as a unit artifact from a run in this repository, with the receipts
 as top-level `.json` files, and dispatch with that run's ID and the original
 manifest and receipt digests; the publisher accepts only files that match
-those digests. If the retained files are lost, reconcile the release with its
-inventory: construction cannot resume the same release.
+those digests. Leave out of `receipt_runs` every run whose receipt artifacts
+have expired, since downloading them fails the dispatch and the new unit
+artifact carries those receipts; when none remains, omit `receipt_runs`. If
+the retained files are lost, reconcile the release with its inventory:
+construction cannot resume the same release. The examples below are ordinary
+dispatches, whose `receipt_runs` name runs with live receipt artifacts.
 
 ```sh
 gh workflow run fork-release-publish.yml --repo nisavid/computer-use-linux --ref main \
