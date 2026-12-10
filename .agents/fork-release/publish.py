@@ -902,6 +902,11 @@ def stage(ctx, record, gh, args):
                        error.detail) from None
         settled = readback(lambda: gh.releases_for_tag(tag), lambda value: len(value) >= 1)
         ids = [item.get("id") for item in settled]
+        if not ids:
+            # The listing may lag the write; an empty one shows no competitor, only that the draft is not visible yet.
+            raise Stop("unknown", f"draft {created.get('id')} was created, but it is not visible in the listing of "
+                       f"the releases naming {tag}", "Read the releases for this tag back with `observe` before any "
+                       "further write; once the draft is visible, stage again to reconcile it.")
         if ids != [created.get("id")]:
             raise Stop("fail", f"after creating draft {created.get('id')}, the releases naming {tag} are {ids}: a "
                        "competing writer created another", "Reconcile the competing releases; stage refuses until "

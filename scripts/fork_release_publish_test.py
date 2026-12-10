@@ -547,6 +547,21 @@ class StageTest(PublisherCase):
         self.assertRegex(stderr, "competing writer")
         self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
 
+    def test_a_created_draft_the_listing_does_not_show_yet_is_unknown(self):
+        original = self.publisher.GitHub.releases_for_tag
+
+        def lagging(instance, tag):
+            return [] if "create" in self.stub.calls else original(instance, tag)
+
+        with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", lagging):
+            receipt, stderr = self.stage(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "not visible in the listing")
+        self.assertNotRegex(stderr, "competing")
+        self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
+        self.stage()  # once the listing shows the draft, staging reconciles it without creating another
+        self.assertEqual(self.stub.count("create"), 1)
+
     def test_a_competing_upload_of_the_same_bytes_is_reconciled(self):
         name = sorted(self.fixture.assets())[1]
         data = self.fixture.assets()[name]
