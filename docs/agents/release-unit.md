@@ -454,15 +454,17 @@ candidate's `.github/workflows` tree with that of the dispatched revision
 cannot create or update a release or tag whose commit changes a workflow file.
 `stage` (and its `check`) refuses a difference. `publish` refuses it only just
 before its one write; a rerun that reads back an earlier publication records the
-comparison and passes or fails on what it reads. `check --operation publish`
+comparison and passes or refuses on what it reads. `check --operation publish`
 sends no request, so it cannot tell a pending write from a readback; it records
 the comparison. `promote` never touches the release, the tag, or the candidate,
-so it records the comparison in its receipt instead. Recovery by readback is
-never blocked by a later workflow change on `main`; only a `publish` write that
-is still pending waits until `main`'s workflow files match the candidate's
-again. The prologue also refuses unless each receipt has exactly the receipt
-fields with the right types and is public-safe (see below), and the operation's required receipts
-are present, `pass`, and bound to the same manifest digest. A route receipt
+so it records the comparison in its receipt instead. A `publish` rerun that
+finds the release already published, and `promote`, are therefore not blocked
+by a later workflow change on `main`. Every `stage` run, even one that would
+write nothing, and a `publish` write that is still pending wait until `main`'s
+workflow files match the candidate's again. The prologue also refuses unless
+each receipt has exactly the receipt fields with the right types and is
+public-safe (see below), and the operation's required receipts are present,
+`pass`, and bound to the same manifest digest. A route receipt
 names its route in `identities.route` (`account_zip` or `catalog`). A route
 receipt whose status is `fail` or `unknown`, such as one recording an account
 partial write, withholds the operation like a missing one. Every operation
@@ -485,7 +487,11 @@ two releases for the tag, an unapproved asset, an incomplete (`starter`)
 upload, and any asset whose provider digest, size, or retrieved bytes differ
 from the manifest. Before each upload it reads the draft and its assets again;
 an asset a competing writer uploaded meanwhile is left alone and judged by the
-final readback. A rerun of a complete stage writes nothing.
+final readback. A rerun of a complete stage writes nothing. After a `stage`
+run whose outcome is unknown, read the draft and its assets back with
+`observe --publication-state`, which writes nothing and is not blocked by a
+workflow change on `main`; run `stage` again only if assets are still missing,
+and only once `main`'s workflow files match the candidate's again.
 
 `publish` requires that exactly the receipted release names the tag. When it
 is still a draft holding exactly the draft receipt's assets, `publish` sends
@@ -689,8 +695,12 @@ any further write. `observe` reads the release, tag, and assets. It does not
 read `refs/heads/latest-stable`: read that ref back by dispatching `promote`
 again with the same preimage (a ref already at the derived promotion commit is
 verified without a write), or with `git ls-remote`.
-`stage` resumes a partial upload by uploading only what is missing. A `starter`
-asset holds no bytes; after reading it back, remove it by hand, then stage
+After an unknown `stage` result, read the draft and its assets back with
+`observe --publication-state`; a workflow change on `main` does not block it.
+If assets are still missing, run `stage` again once `main`'s workflow files
+match the candidate's again (every `stage` run needs them to): it resumes a
+partial upload by uploading only what is missing. A `starter` asset holds no
+bytes; after reading it back, remove it by hand, then stage
 again. An asset with different bytes stays exposed and needs reconciliation
 and a new identity, never a replacement. After an unknown or failed `publish`
 result, dispatch `publish` again: a release that reads as published with the
