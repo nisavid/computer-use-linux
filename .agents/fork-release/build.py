@@ -213,6 +213,11 @@ def tag_for(full_version):
     return f"v{full_version}"
 
 
+def catalog_bundle_name(full_version):
+    """The construction output that carries refs/heads/catalog; it is not a release asset."""
+    return f"computer-use-linux-{full_version}-catalog.bundle"
+
+
 def runtime_url(full_version):
     tag = tag_for(full_version).replace("+", "%2B")
     return f"https://github.com/{REPOSITORY}/releases/download/{tag}/{RUNTIME_ASSET}"
@@ -1197,7 +1202,7 @@ def construct(args):
         catalog_repo, tree, commit = catalog_commit(
             catalog, {catalog_launcher}, scratch, source_record["commit_time"], full_version, candidate, runtime_sha256,
         )
-        bundle = output / f"computer-use-linux-{full_version}-catalog.bundle"
+        bundle = output / catalog_bundle_name(full_version)
         run(["git", "-C", str(catalog_repo), "bundle", "create", "--quiet", str(bundle), "refs/heads/catalog"],
             env=isolated_git_env(scratch))
 
@@ -1581,7 +1586,7 @@ def verify_outputs(manifest, output):
         directories = [entry["path"] for entry in entries if entry["type"] == "directory"]
         check_package_content(data, directories, full_version, f"package {role}",
                               package["launcher_path"][:-len(LAUNCHER_PATH)])
-    bundle = output / f"computer-use-linux-{full_version}-catalog.bundle"
+    bundle = output / catalog_bundle_name(full_version)
     require(bundle.is_file(), "missing catalog bundle")
     with tempfile.TemporaryDirectory(prefix="cul-catalog-verify-") as scratch:
         scratch = Path(scratch)
