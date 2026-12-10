@@ -978,7 +978,8 @@ def publish(ctx, record, gh, args):
         "Latest selection is observed through the provider's latest-release endpoint.",
         "Publication does not prove anonymous public download; a public-download receipt must follow.",
     ]
-    require_recorded_tag(tag, check_tag(gh, manifest, record.observations), draft.get("tag"), "draft")
+    observed_tag = check_tag(gh, manifest, record.observations)
+    require_recorded_tag(tag, observed_tag, draft.get("tag"), "draft")
     releases = gh.releases_for_tag(tag)
     already = len(releases) == 1 and releases[0].get("id") == release_id and releases[0].get("draft") is False
     if already:
@@ -989,6 +990,12 @@ def publish(ctx, record, gh, args):
         require([describe_asset(before[name]) for name in sorted(before)] == receipted,
                 f"draft {release_id} no longer holds the receipted assets", "Stage again and requalify the draft.")
         require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
+        # The write creates the tag only when none exists; it must not adopt one that appeared after staging.
+        # (A verify-only rerun cannot tell its own earlier creation from a replacement, so it does not check this.)
+        if draft.get("tag") is None and observed_tag is not None:
+            refuse(f"the draft receipt records no tag, but tag {tag} now exists as {observed_tag['tag_object']} "
+                   f"({observed_tag['tag_object_type']})",
+                   "Reconcile the tag, then run stage again so that a new draft receipt records it.")
         entry = record.write("publish", release_id=release_id)
         try:
             gh.update_release(release_id, {"draft": False, "make_latest": "false"})

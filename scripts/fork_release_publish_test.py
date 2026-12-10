@@ -1012,6 +1012,16 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
+    def test_a_tag_that_appeared_after_a_tagless_draft_receipt_refuses_the_write(self):
+        self.assertIsNone(json.loads(self.draft.read_text())["identities"]["tag"])
+        self.annotate("d" * 40)  # a tag the publisher did not create, at the candidate
+        receipt, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, "the draft receipt records no tag")
+        self.assertRegex(receipt["next_action"], "run stage again")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
     def test_the_tag_staging_recorded_is_the_tag_publication_records(self):
         self.annotate("a" * 40)
         staged, _ = self.stage()
@@ -1089,7 +1099,8 @@ class PublishTest(PublisherCase):
 
         for label, patched in (("interrupt", interrupt), ("SIGTERM", terminate)):
             with self.subTest(label):
-                self.stub.releases[self.release_id]["draft"] = True
+                self.stub.releases[self.release_id]["draft"] = True  # each case starts from the staged draft:
+                self.stub.tags.pop(TAG, None)  # a draft has no tag; publication creates it
                 with unittest.mock.patch.object(self.publisher.GitHub, "update_release", patched):
                     receipt, _ = self.publish(expect=4)
                 self.assertEqual(receipt["status"], "unknown")

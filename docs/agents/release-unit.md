@@ -474,8 +474,12 @@ checks the candidate commit through the API and checks a release ID that the
 manifest binds. `publish` and `promote` take the release from their receipts;
 in the workflow, the full-history checkout shows that the candidate is present.
 They also refuse a tag whose object or type differs from the one the draft
-receipt (for `publish`) or the publication receipt (for `promote`) records; a
-draft receipt that records no tag lets `publish` create it.
+receipt (for `publish`) or the publication receipt (for `promote`) records.
+When the draft receipt records no tag, the `publish` write creates it, and
+`publish` refuses to write if a tag has appeared since staging: reconcile the
+tag, then run `stage` again so that a new draft receipt records it. A
+verify-only `publish` rerun cannot tell its own earlier creation from a
+replacement, so it records the tag it reads.
 Binding a manifest release ID in `publish` and `promote` waits for the builder
 to bind existing identities (#69).
 
