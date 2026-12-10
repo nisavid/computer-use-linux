@@ -824,7 +824,8 @@ def unit_directory(args, scratch):
         directory.mkdir()
         extract_unit(args.unit_archive, directory)
         return directory
-    return Path(args.unit)
+    # Resolve once: later Git commands run with `-C` in a scratch repository, where a relative path would not resolve.
+    return Path(args.unit).resolve()
 
 
 def prepare(args, operation, scratch):

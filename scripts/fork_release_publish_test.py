@@ -1250,6 +1250,17 @@ class PromoteTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
         self.assertEqual(len(self.pushes), 1)
 
+    def test_a_relative_unit_path_promotes(self):
+        # `git -C` runs in the scratch repository, so the catalog bundle's path must not depend on the caller's cwd.
+        unit = Path(self.fixture.unit)
+        cwd = os.getcwd()
+        os.chdir(unit.parent)
+        self.addCleanup(os.chdir, cwd)
+        receipt, _ = self.operation("promote", "--stable-preimage", "absent", "--git-remote", self.remote,
+                                    receipts=self.promote_receipts(), unit=unit.name)
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(self.stable(), self.fixture.manifest["catalog"]["commit"])
+
     def test_promotion_fast_forwards_from_the_authorized_preimage(self):
         previous = self.seed_stable()
         receipt, _ = self.promote(preimage=previous)
