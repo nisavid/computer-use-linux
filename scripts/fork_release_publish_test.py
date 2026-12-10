@@ -1157,6 +1157,22 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
+    def test_a_tag_replaced_during_publication_fails_the_publication(self):
+        self.annotate("a" * 40)
+        staged, _ = self.stage()
+        draft = self.save(staged, "draft-tagged.json")
+        self.stub.before["publish"] = lambda stub: self.annotate("b" * 40)  # same candidate, another tag object
+        receipt, stderr = self.publish(expect=3, receipts=self.publish_receipts(draft))
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "after publication, tag .* reads as b{40} \\(tag\\), not the tag object a{40} "
+                                 "\\(tag\\) that the draft receipt records")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertNotIn("tag_object", receipt["identities"])
+        # A verify-only rerun refuses the replaced tag before reading the release.
+        receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(draft))
+        self.assertRegex(stderr, "not the tag object a{40} \\(tag\\) that the draft receipt records")
+        self.assertEqual(self.effects(receipt), [])
+
     def test_a_tag_that_appeared_after_a_tagless_draft_receipt_refuses_the_write(self):
         self.assertIsNone(json.loads(self.draft.read_text())["identities"]["tag"])
         self.annotate("d" * 40)  # a tag the publisher did not create, at the candidate

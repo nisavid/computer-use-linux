@@ -474,7 +474,9 @@ checks the candidate commit through the API and checks a release ID that the
 manifest binds. `publish` and `promote` take the release from their receipts;
 in the workflow, the full-history checkout shows that the candidate is present.
 They also refuse a tag whose object or type differs from the one the draft
-receipt (for `publish`) or the publication receipt (for `promote`) records.
+receipt (for `publish`) or the publication receipt (for `promote`) records;
+`publish` checks this again after its write, so a tag replaced at the same
+candidate during publication fails the run and is not recorded as passing.
 When the draft receipt records no tag, the `publish` write creates it, and
 `publish` refuses to write if a tag has appeared since staging: reconcile the
 tag, then run `stage` again so that a new draft receipt records it. A

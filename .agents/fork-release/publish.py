@@ -1054,6 +1054,15 @@ def publish(ctx, record, gh, args):
     if observed_tag is None or observed_tag["commit"] != candidate:
         raise Stop(failed, f"after publication, tag {tag} reads as {observed_tag}, not the candidate {candidate}",
                    "Reconcile the tag; promotion is withheld.")
+    # A tag the draft receipt recorded must still be that tag object: a replacement at the same candidate during
+    # publication is not the staged tag. With no recorded tag, publication created it, and this receipt records it.
+    if draft.get("tag") is not None:
+        got = (observed_tag["tag_object"], observed_tag["tag_object_type"])
+        want = (draft["tag"]["tag_object"], draft["tag"]["tag_object_type"])
+        if got != want:
+            raise Stop(failed, f"after publication, tag {tag} reads as {got[0]} ({got[1]}), not the tag object "
+                       f"{want[0]} ({want[1]}) that the draft receipt records: the tag was replaced",
+                       "Reconcile the tag with the receipts; promotion is withheld.")
     latest = gh.latest_release_id()
     record.observations.update({"release_state": "published", "latest_release_id": latest, "assets_unchanged": True})
     record.identities.update({"tag_object": observed_tag["tag_object"], "tag_object_type": observed_tag["tag_object_type"],
