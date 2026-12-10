@@ -571,23 +571,38 @@ in receipts rather than the manifest.
 ### Public-safe records
 
 The repository is public, so its workflow inputs, run logs, and artifacts are
-public. A receipt that a workflow reads or writes holds only versions,
-digests, release, tag, and ref names, public URLs of this repository,
-identifiers, statuses, and fixed text. The publisher enforces this by shape,
-not by a per-kind field list: every string must be printable ASCII of at most
-1,000 characters, and none may hold a filesystem path, a URL outside this
-repository, an email address, or a credential. No receipt the publisher
-writes holds a URL, so a URL of this repository may carry a path only: a `?`,
-`#`, or `@` anywhere after the repository name is refused, and so is userinfo
-in any URL. A bare repository URL may end in `.git`, and it may be followed by
-the end of the string, a space, or sentence punctuation (`.`, `,`, `)`, `"`,
-`'`, `;`, `:`) before either; a longer repository name is a URL outside this
-repository. The publisher refuses an input receipt that fails, and it
-replaces any such string in its own receipts with
-`withheld: not public-safe`. Its messages carry only fixed text and
-public-safe values; a provider response body, Git's standard error, or an
-operating-system error reaches only a local terminal. In Actions it prints a
-summary of the receipt (status, kind, digests, identities, and effects).
+public. The publisher builds every string of a receipt it writes only from
+fixed text and values it has validated: versions, digests, commit and object
+IDs, numeric release and asset IDs, the manifest's asset names, statuses, and
+its own request paths. Text from outside the publisher never reaches a
+receipt. That covers a provider's response body, reason phrase, and redirect
+location; a provider field it has not validated, such as an unapproved
+asset's name, a release's target, or an asset's state; an exception's text, a
+command's output or standard error, and the builder's diagnostics; an input
+receipt's keys and any kind or route the operation does not take; and an
+argument or workflow environment value it does not expect, which the receipt
+records as `unrecognized`. Such text reaches only a local terminal. In Actions
+the publisher prints only a summary of the receipt (status, kind, digests,
+identities, and effects) and its message.
+
+A shape check is the second line of defence. It applies to every receipt a
+workflow reads and to every receipt the publisher writes, and it matches only
+the shapes it lists: every string must be printable ASCII of at most 1,000
+characters, and none may hold a filesystem path, a URL outside this
+repository, an email address, or a listed credential shape (GitHub token
+prefixes, a bearer token or `Authorization:` header, `x-access-token`, or a
+PEM block). A credential of another shape, such as `token=...` or
+`password: ...`, passes it; the guarantee above does not rest on it. No
+receipt the publisher writes holds a URL, so a URL of this repository may
+carry a path only: a `?`, `#`, or `@` anywhere after the repository name is
+refused, and so is userinfo in any URL. A bare repository URL may end in
+`.git`, and it may be followed by the end of the string, a space, or sentence
+punctuation (`.`, `,`, `)`, `"`, `'`, `;`, `:`) before either; a longer
+repository name is a URL outside this repository. The publisher refuses an
+input receipt that fails, and it replaces any such string in its own receipts
+with `withheld: not public-safe`. An input receipt is already public when a
+workflow reads it, so whoever writes one keeps credentials out of it; the
+publisher copies from it only values it validates.
 Account identifiers and other private observations need a restricted record
 outside workflow artifacts, which the public receipt names by digest; no such
 channel exists yet.

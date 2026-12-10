@@ -66,6 +66,8 @@ class Stub:
         self.next_id = 100
         self.latest_id = None
         self.latest_override = None
+        self.reason = None  # a reason phrase for every response, in place of the standard one
+        self.loop = None  # a Location that the releases listing, and the location itself, redirect to
         # operation -> "drop-before" | "drop-after" | "starter" | "garbage" | int status | (status, body) | "corrupt"
         self.faults = {}
         self.before = {}  # operation -> callable(stub), run once before the operation applies
@@ -150,7 +152,7 @@ class Stub:
             def reply(self, status, body=b"", content_type="application/json", headers=None):
                 if not isinstance(body, bytes):
                     body = json.dumps(body).encode()
-                self.send_response(status)
+                self.send_response(status, stub.reason)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 for name, value in (headers or {}).items():
@@ -199,10 +201,14 @@ class Stub:
             def route(self, method, path, query, payload):
                 repo = f"/repos/{OWNER_REPO}"
                 page = int(query.get("page", ["1"])[0])
+                if stub.loop and method == "GET" and (path == f"{repo}/releases" or path.startswith(f"{repo}/loop/")):
+                    return 302, stub.loop, "redirect"
                 match = re.fullmatch(rf"{repo}/releases", path)
                 if match and method == "GET":
                     if stub.faults.get("list-releases") == "garbage":
                         return 200, b"<html>not json</html>", "bytes"
+                    if isinstance(stub.faults.get("list-releases"), tuple):
+                        return (*stub.faults["list-releases"], "json")
                     items = [stub.release_json(i) for i in sorted(stub.releases, reverse=True)]
                     return 200, items[(page - 1) * 100:page * 100], "json"
                 if match and method == "POST":
@@ -522,7 +528,8 @@ class StageTest(PublisherCase):
         release_id = self.stub.add_release(target=self.fixture.candidate)
         self.stub.add_asset(release_id, "notes.txt", b"extra")
         _, stderr = self.stage(expect=2)
-        self.assertRegex(stderr, "unapproved asset 'notes.txt'")
+        # The provider's name for it stays in the local detail; the message names the asset by its ID.
+        self.assertRegex(stderr, r"refused: the release holds an unapproved asset \(ID \d+\)\n.*'notes.txt'")
         self.stub.releases[release_id]["assets"].clear()
         name = sorted(self.fixture.assets())[0]
         self.stub.add_asset(release_id, name, b"", state="starter")
@@ -533,7 +540,7 @@ class StageTest(PublisherCase):
         cases = [
             ("published", dict(draft=False, target=self.fixture.candidate), "already published"),
             ("prerelease", dict(target=self.fixture.candidate, prerelease=True), "is a prerelease"),
-            ("other source", dict(target="f" * 40), "not the candidate"),
+            ("other source", dict(target="f" * 40), "targets another commit than the candidate"),
         ]
         for label, release, pattern in cases:
             with self.subTest(label):
@@ -916,6 +923,284 @@ class PublicLogTest(PublisherCase):
             receipt, _ = promote.promote(expect=3, output=output)
         self.assertEqual(receipt["status"], "fail")
         self.assert_public(output)
+
+
+# Generic credentials that no listed credential shape matches, and the secret part of each.
+PLANTS = ("token=abc123", "password: hunter2")
+SECRET_PARTS = ("abc123", "hunter2")
+
+
+class OutsideTextTest(PublisherCase):
+    """No outside text reaches a receipt or the Actions log: receipt text is built only from fixed text and values
+    the publisher validated.
+
+    Each test plants a generic credential, one that no listed credential shape matches, in one source of outside
+    text, runs an operation as the dispatched workflow would, and requires that no part of it reaches the receipt,
+    the Actions log, or the summary. The shape check is the second line of defence and cannot catch these.
+    """
+
+    def reset(self):
+        stub = self.stub
+        with stub.lock:
+            for store in (stub.releases, stub.assets, stub.tags, stub.annotated, stub.faults, stub.before):
+                store.clear()
+            stub.calls.clear()
+            stub.latest_id = stub.latest_override = stub.reason = stub.loop = None
+
+    def planted(self, plant, command, *extra, receipts=(), args=None, env=None, parts=SECRET_PARTS):
+        """Run one operation in Actions mode; return (exit status, receipt) once no part of `plant` is anywhere."""
+        out = self.tmp / f"planted-{len(list(self.tmp.iterdir()))}.json"
+        argv = [command, *(self.common() if args is None else args), *extra, "--receipt-out", out]
+        for path in receipts:
+            argv += ["--receipt", path]
+        variables = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF, **(env or {})}
+        with unittest.mock.patch.dict(os.environ, variables):
+            status, stdout, stderr = self.run_cli(*argv)
+        text = out.read_text()
+        for where, value in (("receipt", text), ("summary", stdout), ("log", stderr)):
+            for part in (plant, *parts):
+                self.assertNotIn(part, value, f"{part!r} reached the {where}")
+        receipt = json.loads(text)
+        self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+        return status, receipt
+
+    def stage_planted(self, plant, **kwargs):
+        return self.planted(plant, "stage", receipts=[self.receipt("construction")], **kwargs)
+
+    def test_a_provider_response_body_and_reason_phrase_stay_out(self):
+        for plant in PLANTS:
+            body = {"message": plant, "errors": [{"code": plant}], "documentation_url": plant}
+            for label, fault, outcome in (("rejected write", ("create", (422, body)), "refused"),
+                                          ("unknown write", ("create", (502, body)), "unknown"),
+                                          ("failed read", ("list-releases", (500, body)), "refused")):
+                with self.subTest(plant=plant, case=label):
+                    self.reset()
+                    self.stub.reason = plant
+                    self.stub.faults[fault[0]] = fault[1]
+                    _, receipt = self.stage_planted(plant)
+                    self.assertEqual(receipt["status"], outcome)
+
+    def test_a_redirect_location_stays_out(self):
+        for plant in PLANTS:
+            with self.subTest(plant=plant):
+                self.reset()
+                self.stub.loop = (f"{self.stub.base}/repos/{OWNER_REPO}/loop/"
+                                  f"{urllib.parse.quote(plant, safe='=:')}")
+                _, receipt = self.stage_planted(plant)
+                self.assertEqual(receipt["status"], "refused")
+
+    def test_provider_release_fields_stay_out(self):
+        for plant in PLANTS:
+            for field in ("id", "target_commitish"):
+                with self.subTest(plant=plant, field=field):
+                    self.reset()
+                    release_id = self.stub.add_release(target=self.fixture.candidate)
+                    self.stub.releases[release_id][field] = plant
+                    _, receipt = self.stage_planted(plant)
+                    self.assertEqual(receipt["status"], "refused")
+            with self.subTest(plant=plant, field="id in the answer to a create"):
+                self.reset()
+                self.stub.faults["create"] = (201, {"id": plant, "tag_name": TAG, "draft": True})
+                _, receipt = self.stage_planted(plant)
+                self.assertEqual(receipt["status"], "unknown")
+            with self.subTest(plant=plant, field="latest id"):
+                self.reset()
+                receipt, _ = self.stage()
+                draft = self.save(receipt, "draft.json")
+                other = self.stub.add_release(tag="v9.9.9", draft=False)
+                self.stub.releases[other]["id"] = plant
+                self.stub.latest_override = other
+                self.planted(plant, "publish", receipts=self.publish_receipts(draft))
+
+    def test_provider_asset_fields_stay_out(self):
+        name = sorted(self.fixture.assets())[0]
+        data = self.fixture.assets()[name]
+        for plant in PLANTS:
+            for field in ("name", "id", "state", "size", "digest"):
+                with self.subTest(plant=plant, field=field):
+                    self.reset()
+                    release_id = self.stub.add_release(target=self.fixture.candidate)
+                    asset_id = self.stub.add_asset(release_id, name, data)
+                    self.stub.assets[asset_id][field] = plant
+                    _, receipt = self.stage_planted(plant)
+                    self.assertEqual(receipt["status"], "refused")
+
+    def test_provider_tag_fields_stay_out(self):
+        candidate, tag_object = self.fixture.candidate, "a" * 40
+        for plant in PLANTS:
+            cases = {"tag object of an annotated ref": ({"sha": plant, "type": "tag"}, {}),
+                     "commit of a lightweight ref": ({"sha": plant, "type": "commit"}, {}),
+                     "object type": ({"sha": candidate, "type": plant}, {}),
+                     "peeled object": ({"sha": tag_object, "type": "tag"},
+                                       {tag_object: {"sha": plant, "type": "commit"}}),
+                     "peeled type": ({"sha": tag_object, "type": "tag"},
+                                     {tag_object: {"sha": candidate, "type": plant}})}
+            for label, (ref, annotated) in cases.items():
+                with self.subTest(plant=plant, case=label):
+                    self.reset()
+                    self.stub.tags[TAG] = ref
+                    self.stub.annotated.update(annotated)
+                    _, receipt = self.stage_planted(plant)
+                    self.assertIn(receipt["status"], ("refused", "unknown"))
+
+    def test_input_receipt_text_stays_out(self):
+        for plant in PLANTS:
+            with self.subTest(plant=plant, case="an unknown kind"):
+                self.planted(plant, "stage", receipts=[self.receipt("construction"), self.receipt(plant)])
+            with self.subTest(plant=plant, case="a repeated unknown kind"):
+                self.planted(plant, "stage", receipts=[self.receipt("construction"), self.receipt(plant),
+                                                       self.receipt(plant)])
+            with self.subTest(plant=plant, case="a repeated unknown route"):
+                self.planted(plant, "stage", receipts=[self.receipt("construction"),
+                                                       self.receipt("route", route=plant),
+                                                       self.receipt("route", route=plant)])
+            with self.subTest(plant=plant, case="a key beside a refused value"):
+                path = self.receipt("construction")
+                record = json.loads(path.read_text())
+                record["observations"] = {plant: "/home/someone/build.log"}
+                path.write_text(json.dumps(record))
+                self.planted(plant, "stage", receipts=[path])
+            with self.subTest(plant=plant, case="a recorded tag object"):
+                self.reset()
+                receipt, _ = self.stage()
+                receipt["identities"]["tag"] = {"tag_object": plant, "tag_object_type": "commit"}
+                draft = self.save(receipt, "draft.json")
+                _, published = self.planted(plant, "publish", receipts=self.publish_receipts(draft))
+                self.assertEqual(published["status"], "refused")
+
+    def test_command_line_values_stay_out(self):
+        for plant in PLANTS:
+            with self.subTest(plant=plant, option="--manifest-sha256"):
+                args = self.common()
+                args[args.index("--manifest-sha256") + 1] = plant
+                self.planted(plant, "stage", receipts=[self.receipt("construction")], args=args)
+            with self.subTest(plant=plant, option="--repository"):
+                self.planted(plant, "stage", "--repository", plant, receipts=[self.receipt("construction")])
+
+    def test_workflow_environment_values_stay_out(self):
+        for plant in PLANTS:
+            for variable in ("GITHUB_WORKFLOW_REF", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA",
+                             "GITHUB_REF"):
+                with self.subTest(plant=plant, variable=variable):
+                    self.reset()
+                    self.stage_planted(plant, env={variable: plant})
+
+    def test_the_builders_diagnostics_stay_out(self):
+        for plant in PLANTS:
+            with self.subTest(plant=plant):
+                unit = self.tmp / f"unit-{PLANTS.index(plant)}"
+                shutil.copytree(self.fixture.unit, unit)
+                manifest = json.loads((unit / "release-manifest.json").read_text())
+                manifest[plant] = plant
+                data = json.dumps(manifest).encode()
+                (unit / "release-manifest.json").write_bytes(data)
+                args = self.common(unit)
+                args[args.index("--manifest-sha256") + 1] = sha256(data)
+                _, receipt = self.planted(plant, "stage", args=args,
+                                          receipts=[self.receipt("construction", digest=sha256(data))])
+                self.assertRegex(receipt["observations"]["result"], "builder refuses the unit")
+
+    def test_an_archive_entry_name_stays_out(self):
+        # A name of the archive's safe shape (`abc123`) is outside text too.
+        for plant in (*PLANTS, "abc123", "hunter2"):
+            with self.subTest(plant=plant):
+                archive = self.tmp / f"bad-{len(list(self.tmp.iterdir()))}.tar"
+                with tarfile.open(archive, "w") as tar:
+                    link = tarfile.TarInfo(plant)
+                    link.type, link.linkname = tarfile.SYMTYPE, "release-manifest.json"
+                    tar.addfile(link)
+                args = self.common()
+                args[args.index("--unit"):args.index("--unit") + 2] = ["--unit-archive", archive]
+                _, receipt = self.planted(plant, "stage", args=args, receipts=[self.receipt("construction")])
+                self.assertRegex(receipt["observations"]["result"], "not a plain top-level file")
+
+    def test_unexpected_exception_text_stays_out(self):
+        for plant in PLANTS:
+            with self.subTest(plant=plant, where="an unexpected error"):
+                self.reset()
+                with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag",
+                                                side_effect=RuntimeError(plant)):
+                    _, receipt = self.stage_planted(plant)
+                self.assertEqual(receipt["status"], "refused")
+            with self.subTest(plant=plant, where="a connection error during a write"):
+                self.reset()
+                original = self.publisher.GitHub._send
+
+                def failing(instance, method, url, *args, **kwargs):
+                    if method == "POST":
+                        raise OSError(plant)
+                    return original(instance, method, url, *args, **kwargs)
+                with unittest.mock.patch.object(self.publisher.GitHub, "_send", failing):
+                    _, receipt = self.stage_planted(plant)
+                self.assertEqual(receipt["status"], "unknown")
+
+    def test_git_output_stays_out(self):
+        PromoteTest.prepare(self)
+        original_run, original_git, original_subprocess = self.publisher.run, self.publisher.GIT, subprocess.run
+
+        def replying(command, plant, stdout=True):
+            # No newline on stderr: a control character would let the shape check withhold it on its own.
+            text = f"{plant}\n".encode() if stdout else plant.encode()
+            return subprocess.CompletedProcess(command, 0 if stdout else 1, text if stdout else b"",
+                                               b"" if stdout else text)
+
+        def ls_remote(plant):
+            return lambda command, env: (subprocess.CompletedProcess(
+                command, 0, f"{plant}\trefs/heads/latest-stable\n".encode(), b"")
+                if "ls-remote" in command else original_git(command, env))
+
+        def via_run(match, plant):
+            return lambda command, what, env=None: plant if match(command) else original_run(command, what, env=env)
+
+        def via_subprocess(match, plant, stdout=True):
+            return lambda command, *args, **kwargs: replying(command, plant, stdout) if match(command) else \
+                original_subprocess(command, *args, **kwargs)
+
+        def push_failing(plant):
+            return lambda command, env: replying(command, plant, stdout=False) if "push" in command else \
+                original_git(command, env)
+
+        cases = {
+            "the checkout revision": ("absent", "run", lambda p: via_run(lambda c: c[-1] == "HEAD^{commit}", p)),
+            "the workflows tree": ("absent", "subprocess", lambda p: via_subprocess(
+                lambda c: c[-1].endswith(":.github/workflows"), p)),
+            "the listed stable ref": ("absent", "GIT", ls_remote),
+            "the catalog commit": ("absent", "run", lambda p: via_run(lambda c: c[-1] == "refs/heads/catalog", p)),
+            # promote's own fetch of the bundle, in its scratch repository (the builder fetches it too, earlier)
+            "a fetch's stderr": ("absent", "subprocess", lambda p: via_subprocess(
+                lambda c: "fetch" in c and any(str(word).endswith("catalog.git") for word in c), p, stdout=False)),
+            "the derived promotion commit": ("seed", "subprocess", lambda p: via_subprocess(
+                lambda c: "commit-tree" in c, p)),
+            "a push's stderr": ("absent", "GIT", push_failing),
+            "the read-back commit": ("absent", "run", lambda p: via_run(lambda c: c[-1] == "refs/heads/readback", p)),
+            "the read-back parents": ("absent", "run", lambda p: via_run(lambda c: "--parents" in c, p)),
+        }
+        for plant in PLANTS:
+            for label, (preimage, where, make) in cases.items():
+                with self.subTest(plant=plant, case=label):
+                    self.set_stable(None)
+                    if preimage == "seed":
+                        preimage = PromoteTest.seed_stable(self)
+                    replacement = make(plant)
+                    if where == "run":
+                        patch = unittest.mock.patch.object(self.publisher, "run", replacement)
+                    elif where == "GIT":
+                        patch = unittest.mock.patch.object(self.publisher, "GIT", replacement)
+                    else:
+                        patch = unittest.mock.patch.object(subprocess, "run", replacement)
+                    with patch:
+                        status, _ = self.planted(plant, "promote", "--stable-preimage", preimage, "--git-remote",
+                                                 self.remote, receipts=PromoteTest.promote_receipts(self))
+                    self.assertNotEqual(status, 0)
+
+    def set_stable(self, commit):
+        PromoteTest.set_stable(self, commit)
+
+    def stable(self):
+        return PromoteTest.stable(self)
+
+    def make_commit(self, message, parent=None):
+        return PromoteTest.make_commit(self, message, parent)
 
 
 class PublicTextTest(unittest.TestCase):
