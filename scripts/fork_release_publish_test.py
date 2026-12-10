@@ -609,16 +609,24 @@ class StageTest(PublisherCase):
         self.assertIn("shows no release for the tag and this receipt records no draft-creation write, stage again",
                       action)
         self.assertIn("A draft-creation write without a release ID (`sent` or `unknown`) may have applied", action)
-        self.assertIn("read back again after at least a minute, and stage again only if it still shows no release",
+        self.assertIn("wait at least a minute, and stage again only if a second `observe` still shows no release",
                       action)
-        self.assertIn("staging refuses until the extra draft is removed by hand", action)
+        self.assertIn("`stage`, `publish`, and `promote` refuse until the draft that the passing draft receipt does "
+                      "not name is removed by hand", action)
+        self.assertIn("(Publisher, Recover, in docs/agents/release-unit.md)", action)
         self.assertIn("wait until `observe` shows", action)
 
-    def test_an_unknown_create_with_nothing_visible_names_the_second_read(self):
+    def test_both_exits_of_an_unknown_create_name_the_stage_recovery(self):
         self.stub.faults["create"] = "drop-before"
         receipt, _ = self.stage(expect=4)
-        self.assertIn("after at least a minute", receipt["next_action"])
-        self.assertIn("stage again only if it still shows no release", receipt["next_action"])
+        self.assertEqual(receipt["next_action"], self.publisher.readback_action("stage"))
+        # The same create whose readback fails ends with the same recovery.
+        self.stub.faults["create"] = "drop-before"
+        self.stub.before["create"] = lambda stub: stub.faults.__setitem__("list-releases", "garbage")
+        receipt, stderr = self.stage(expect=4)
+        self.assertRegex(stderr, "reading it back failed")
+        self.assertEqual(self.effects(receipt), [("create-draft", "unknown")])
+        self.assertEqual(receipt["next_action"], self.publisher.readback_action("stage"))
 
     def test_an_unknown_create_with_nothing_visible_stops_unknown(self):
         self.stub.faults["create"] = "drop-before"
@@ -1184,6 +1192,14 @@ class PublishTest(PublisherCase):
         receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(draft))
         self.assertRegex(stderr, "not the tag object a{40} \\(tag\\) that the draft receipt records")
         self.assertEqual(self.effects(receipt), [])
+
+    def test_a_lagging_second_draft_refuses_publication_and_names_the_recovery(self):
+        self.stub.add_release(target=self.fixture.candidate)  # an earlier create that the listing showed only now
+        receipt, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, f"not exactly the receipted {self.release_id}")
+        self.assertIn("(Publisher, Recover, in docs/agents/release-unit.md)", receipt["next_action"])
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
 
     def test_a_tag_that_appeared_after_a_tagless_draft_receipt_refuses_the_write(self):
         self.assertIsNone(json.loads(self.draft.read_text())["identities"]["tag"])

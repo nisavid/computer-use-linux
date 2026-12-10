@@ -506,14 +506,12 @@ candidate's again; the rerun verifies the assets that already match without
 uploading them. When `observe` shows no release for the tag and the receipt
 records no draft-creation write, run `stage` again, likewise once the workflow
 files match: it creates the draft. A draft-creation write without a release ID
-(`sent` or `unknown`) may have applied while the listing lags, so `observe`
-showing no release does not prove that none exists: read back again after at
-least a minute, and stage again only if it still shows no release. If a second
-draft appears later, `stage` refuses until the extra draft is removed by hand;
-the publisher never deletes a release. When the receipt reports a created
-draft (with a release ID) that the listing did not show, wait until `observe`
-shows that draft before staging again: staging while it is invisible creates
-a second draft.
+(`sent` or `unknown`) may have applied while the listing lags, so one empty
+`observe` does not prove that no draft exists; Recover gives the wait, the
+second read, and the way out when two drafts name the tag. When the receipt
+reports a created draft (with a release ID) that the listing did not show,
+wait until `observe` shows that draft before staging again: staging while it
+is invisible creates a second draft.
 
 `publish` requires that exactly the receipted release names the tag. When it
 is still a draft holding exactly the draft receipt's assets, `publish` sends
@@ -749,16 +747,35 @@ missing, and it verifies a complete draft without a write and records the
 draft receipt. When it shows no release for the tag and the receipt records no
 draft-creation write, run `stage` again, likewise once the workflow files
 match: it creates the draft. After a draft-creation write without a release ID
-(`sent` or `unknown`), read back again after at least a minute and stage again
-only if it still shows no release: the write may have applied while the
-listing lags, and a second draft that appears later makes `stage` refuse until
-the extra draft is removed by hand. When the receipt reports a created draft
-(with a release ID) that the listing did not show, wait until `observe` shows
-that draft before staging again: staging while it is invisible creates a
-second draft. A `starter` asset holds
-no bytes; after reading it back, remove it by hand, then stage again. An asset with different bytes stays exposed and needs reconciliation
-and a new identity, never a replacement. After an unknown or failed `publish`
-result, dispatch `publish` again: a release that reads as published with the
+(`sent` or `unknown`), wait at least a minute, and stage again only if a
+second `observe` still shows no release: the write may have applied while the
+listing lags. When the receipt reports a created draft (with a release ID)
+that the listing did not show, wait until `observe` shows that draft before
+staging again: staging while it is invisible creates a second draft. A
+`starter` asset holds no bytes; after reading it back, remove it by hand, then
+stage again. An asset with different bytes stays exposed and needs
+reconciliation and a new identity, never a replacement.
+
+A draft-creation write that applied but was not recorded can still surface
+after the second read, as a second draft for the tag. Nothing is published:
+`stage`, `publish`, and `promote` each refuse while two releases name the tag.
+The way out is by hand:
+
+1. Run `observe`: it lists every release that names the tag, so two drafts
+   show there with their release IDs.
+2. Keep one draft. Either may be kept, but keep the one that the latest
+   passing draft receipt names, if one does: it holds the staged assets, and
+   the other is usually empty.
+3. Have the repository owner, or someone with push access, delete the other
+   draft by its release ID, outside the publisher, for example with
+   `gh api -X DELETE repos/nisavid/computer-use-linux/releases/<id>`. The
+   publisher never deletes a release.
+4. Run `observe` again and confirm that only the kept draft names the tag.
+5. Run `stage` again. It reconciles the kept draft, verifies its assets
+   before writing anything, uploads only what is missing, and issues the
+   draft receipt that `publish` then takes.
+
+After an unknown or failed `publish` result, dispatch `publish` again: a release that reads as published with the
 receipted assets is verified without a write, whatever workflow changes `main`
 has taken meanwhile. A release that still reads as a draft needs the write,
 which waits until `main`'s workflow files match the candidate's. After an

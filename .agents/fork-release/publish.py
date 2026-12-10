@@ -753,7 +753,8 @@ def receipted_release(gh, manifest, release_id, draft):
     releases = gh.releases_for_tag(tag)
     ids = [release.get("id") for release in releases]
     require(ids == [release_id], f"the releases naming {tag} are {ids}, not exactly the receipted {release_id}",
-            "Reconcile the releases for this tag before continuing.")
+            "Reconcile the releases for this tag before continuing (Publisher, Recover, in "
+            "docs/agents/release-unit.md).")
     release = releases[0]
     check_release(release, manifest, draft=draft)
     present, missing = verify_release_assets(gh, release_id, manifest)
@@ -901,8 +902,7 @@ def stage(ctx, record, gh, args):
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
             found = resolve(lambda: gh.releases_for_tag(tag), lambda value: len(value) > 0,
-                            f"draft creation for {tag} has an unknown outcome",
-                            "Read the releases for this tag back before any further write.")
+                            f"draft creation for {tag} has an unknown outcome", readback_action("stage"))
             if not found:
                 raise Stop("unknown", f"draft creation for {tag} has an unknown outcome, and no release is visible",
                            readback_action("stage")) from None
@@ -1055,13 +1055,11 @@ def publish(ctx, record, gh, args):
                    "Reconcile the tag; promotion is withheld.")
     # A tag the draft receipt recorded must still be that tag object: a replacement at the same candidate during
     # publication is not the staged tag. With no recorded tag, publication created it, and this receipt records it.
-    if draft.get("tag") is not None:
-        got = (observed_tag["tag_object"], observed_tag["tag_object_type"])
-        want = (draft["tag"]["tag_object"], draft["tag"]["tag_object_type"])
-        if got != want:
-            raise Stop(failed, f"after publication, tag {tag} reads as {got[0]} ({got[1]}), not the tag object "
-                       f"{want[0]} ({want[1]}) that the draft receipt records: the tag was replaced",
-                       "Reconcile the tag with the receipts; promotion is withheld.")
+    try:
+        require_recorded_tag(tag, observed_tag, draft.get("tag"), "draft")
+    except Stop as stop:
+        raise Stop(failed, f"after publication, {stop}",
+                   "Reconcile the tag with the receipts; promotion is withheld.") from None
     latest = gh.latest_release_id()
     record.observations.update({"release_state": "published", "latest_release_id": latest, "assets_unchanged": True})
     record.identities.update({"tag_object": observed_tag["tag_object"], "tag_object_type": observed_tag["tag_object_type"],
@@ -1155,10 +1153,11 @@ def readback_action(operation, tail="before any further write"):
         # since the listing can lag a creation that applied.
         action += (" If it shows no release for the tag and this receipt records no draft-creation write, stage "
                    "again: it creates the draft. A draft-creation write without a release ID (`sent` or `unknown`) "
-                   "may have applied while the listing lags: read back again after at least a minute, and stage "
-                   "again only if it still shows no release; if a second draft appears later, staging refuses until "
-                   "the extra draft is removed by hand. When this receipt reports a created draft (with a release "
-                   "ID), wait until `observe` shows it before staging again.")
+                   "may have applied while the listing lags: wait at least a minute, and stage again only if a "
+                   "second `observe` still shows no release. If two drafts later name the tag, `stage`, `publish`, "
+                   "and `promote` refuse until the draft that the passing draft receipt does not name is removed by "
+                   "hand (Publisher, Recover, in docs/agents/release-unit.md). When this receipt reports a created "
+                   "draft (with a release ID), wait until `observe` shows it before staging again.")
     return action
 
 
