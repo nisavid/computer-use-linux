@@ -761,22 +761,18 @@ class StageTest(PublisherCase):
 
 
 class WorkflowFilesTest(PublisherCase):
-    """stage and publish refuse a candidate whose workflow files differ from the dispatched revision."""
+    """stage refuses a candidate whose workflow files differ from the dispatched revision, before any request."""
 
-    def test_differing_workflow_files_refuse_stage_publish_and_their_checks(self):
-        draft = self.receipt("draft", release_id=101, assets=[{"id": 1}])
-        receipts = {"stage": [self.receipt("construction")], "publish": self.publish_receipts(draft)}
+    def test_differing_workflow_files_refuse_stage_and_its_check(self):
+        paths = [self.receipt("construction")]
         change_workflows(self, self.fixture.repo)
-        for operation, paths in receipts.items():
-            with self.subTest(operation):
-                receipt, stderr = self.operation(operation, receipts=paths, expect=2)
-                self.assertRegex(stderr, "carries other .github/workflows files than the dispatched revision")
-                self.assertEqual(self.effects(receipt), [])
-            with self.subTest(f"check {operation}"):
-                status, _, stderr = self.run_cli("check", "--operation", operation, *self.common()[6:],
-                                                 *sum((["--receipt", path] for path in paths), []))
-                self.assertEqual(status, 2)
-                self.assertRegex(stderr, "carries other .github/workflows files")
+        receipt, stderr = self.operation("stage", receipts=paths, expect=2)
+        self.assertRegex(stderr, "carries other .github/workflows files than the dispatched revision")
+        self.assertEqual(self.effects(receipt), [])
+        status, _, stderr = self.run_cli("check", "--operation", "stage", *self.common()[6:],
+                                         *sum((["--receipt", path] for path in paths), []))
+        self.assertEqual(status, 2)
+        self.assertRegex(stderr, "carries other .github/workflows files")
         self.assertEqual(self.stub.requests, [])
 
 
@@ -918,6 +914,31 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.stub.count("publish"), 1)
         self.assertEqual(self.effects(receipt), [("publish", "already-published")])
         self.promote_accepts(receipt)
+
+    def test_a_verify_only_rerun_after_a_workflow_change_on_main_passes_on_readback(self):
+        self.stub.latest_override = self.release_id
+        receipt, _ = self.publish(expect=3)
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertRegex(receipt["next_action"], "whatever workflow changes main has taken meanwhile")
+        change_workflows(self, self.fixture.repo)
+        self.stub.latest_override = None
+        receipt, _ = self.publish()
+        self.assertEqual(self.stub.count("publish"), 1)
+        self.assertEqual(self.effects(receipt), [("publish", "already-published")])
+        self.assertIs(receipt["observations"]["workflows"]["workflows_match"], False)
+
+    def test_a_pending_publish_write_refuses_while_main_has_other_workflow_files(self):
+        change_workflows(self, self.fixture.repo)
+        status, stdout, stderr = self.run_cli("check", "--operation", "publish", *self.common()[6:],
+                                              *sum((["--receipt", p] for p in self.publish_receipts(self.draft)), []))
+        self.assertEqual(status, 0, stderr)  # offline, check cannot tell a pending write from a readback
+        self.assertIs(json.loads(stdout)["workflows_match"], False)
+        receipt, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, "carries other .github/workflows files than the dispatched revision")
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
     def test_an_unknown_publication_is_read_back_and_a_rerun_resumes(self):
         self.stub.faults["publish"] = "drop-after"
@@ -1174,6 +1195,28 @@ class PromoteTest(PublisherCase):
         self.assertEqual(receipt["status"], "unknown")
         self.assertEqual(self.effects(receipt), [("push", "applied")])
         self.assertEqual(self.stable(), receipt["identities"]["promotion_commit"])
+        self.assert_stable_ref_recovery(receipt)
+
+    def test_an_interrupt_after_the_push_is_unknown_and_names_the_stable_ref(self):
+        previous = self.seed_stable()
+        counting = self.publisher.GIT
+
+        def interrupt_after_push(command, env):
+            result = counting(command, env)
+            if "push" in command:
+                raise KeyboardInterrupt()
+            return result
+        self.publisher.GIT = interrupt_after_push
+        receipt, _ = self.promote(preimage=previous, expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("push", "sent")])
+        self.assert_stable_ref_recovery(receipt)
+
+    def assert_stable_ref_recovery(self, receipt):
+        """observe does not read the stable ref: promote's recovery names the ref and the promote rerun."""
+        self.assertIn("refs/heads/latest-stable", receipt["next_action"])
+        self.assertIn("dispatch promote again with the same preimage", receipt["next_action"])
+        self.assertNotIn("observe", receipt["next_action"])
 
     def test_promotion_after_a_workflow_change_on_main_records_it_and_proceeds(self):
         change_workflows(self, self.fixture.repo)
@@ -1372,7 +1415,8 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("bash .agents/fork-release/run-in-actions.sh", block, job)
             if job in self.EFFECT_JOBS:
                 self.assertRegex(block, r"\n    needs: validate\n", job)
-                self.assertIn("run-in-actions.sh run", block)
+                # exec, here and in the script: the publisher is the step's process and receives its signals.
+                self.assertIn("run: exec bash .agents/fork-release/run-in-actions.sh run", block)
             else:
                 self.assertIn("run-in-actions.sh check", block)
                 self.assertNotIn("GITHUB_TOKEN:", block, "only the effect job holds the write token for the publisher")
@@ -1396,6 +1440,8 @@ class WorkflowTest(unittest.TestCase):
                      "STABLE_PREIMAGE"):
             self.assertRegex(script, rf"\${{?{name}\b", f"the script must check {name}")
         self.assertNotIn("set -x", script)
+        self.assertRegex(script, r'(?m)^  exec python3 "\$publisher" check --operation "\$STEP" ')
+        self.assertRegex(script, r'(?m)^exec python3 "\$publisher" "\$STEP" ')
         work = re.search(r'(?m)^work="\$RUNNER_TEMP/([^"]+)"$', script).group(1)
         out = re.search(r'--receipt-out "\$work/([^"$]+)/\$STEP-receipt\.json"', script).group(1)
         upload = re.search(r"(?m)^ +path: \$\{\{ runner\.temp \}\}/(\S+)$", text).group(1)

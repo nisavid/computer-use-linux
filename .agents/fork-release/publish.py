@@ -6,8 +6,8 @@ release unit and uploads only its missing assets. `publish` publishes that
 existing draft unchanged, with GitHub latest selection off. `promote` moves
 `refs/heads/latest-stable` by a fast-forward from its authorized preimage to a
 commit that holds the unit's catalog tree. `check` validates a unit and an
-operation's receipts without a token or a write; `observe` reads the release
-destination back without writing.
+operation's receipts without a token or a write; `observe` reads the release,
+tag, and assets back without writing.
 
 The write operations run only in the dispatched fork-release-publish.yml
 workflow. Each validates the unit with the builder in this directory and
@@ -71,8 +71,10 @@ MANIFEST_NAME = "release-manifest.json"
 WORKFLOW_PATH = ".github/workflows/fork-release-publish.yml"
 WORKFLOW_REF = f"{REPOSITORY}/{WORKFLOW_PATH}@refs/heads/main"
 WORKFLOWS_DIR = ".github/workflows"
-# The workflow token cannot create or update a release, tag, or ref whose commit changes a workflow file.
-WORKFLOW_GUARDED = ("stage", "publish")
+# The workflow token cannot create or update a release, tag, or ref whose commit changes a workflow file. `stage`
+# refuses a difference in the prologue; `publish` refuses it just before its one write, so a readback of an
+# earlier publication is never blocked by a later workflow change on main.
+WORKFLOW_GUARDED = ("stage",)
 # A promotion commit may not carry this directory: that is the one way the token restriction could reach promote.
 CATALOG_FORBIDDEN_DIR = WORKFLOWS_DIR
 DEFAULT_API = "https://api.github.com"
@@ -242,8 +244,9 @@ def workflows_tree(top, commit):
 def check_workflows(candidate, revision, operation):
     """Compare the candidate's workflow files with the dispatched revision's.
 
-    `stage` and `publish` refuse a difference: they create the release and tag at the candidate. `promote` pushes
-    only a catalog-tree commit, so it records the comparison as an observation (and guards the catalog tree).
+    `stage` refuses a difference here: every stage run may create or upload. `publish` records it here and refuses
+    only before its write (`require_workflows_match`). `promote` pushes only a catalog-tree commit, so it records
+    the comparison as an observation (and guards the catalog tree).
     """
     top = repository_top()
     base = os.environ.get("GITHUB_SHA") or revision
@@ -254,12 +257,21 @@ def check_workflows(candidate, revision, operation):
         require(present, f"{what} {commit} is not in this checkout",
                 "Fetch the repository's branches (the workflow checks out full history), then run again.")
     trees = {"candidate": workflows_tree(top, candidate), "dispatched": workflows_tree(top, base)}
-    matches = trees["candidate"] == trees["dispatched"]
-    if not matches and operation in WORKFLOW_GUARDED:
-        refuse(f"the candidate {candidate} carries other {WORKFLOWS_DIR} files than the dispatched revision {base}",
-               "Publish a candidate whose workflow files match main: the workflow token cannot update a release "
-               "whose target changes a workflow file.")
-    return {"dispatched_revision": base, "workflows_tree": trees["candidate"], "workflows_match": matches}
+    workflows = {"dispatched_revision": base, "workflows_tree": trees["candidate"],
+                 "workflows_match": trees["candidate"] == trees["dispatched"]}
+    if operation in WORKFLOW_GUARDED:
+        require_workflows_match(workflows, candidate)
+    return workflows
+
+
+def require_workflows_match(workflows, candidate):
+    """Refuse a write at a candidate whose workflow files differ from the dispatched revision's."""
+    if not workflows["workflows_match"]:
+        refuse(f"the candidate {candidate} carries other {WORKFLOWS_DIR} files than the dispatched revision "
+               f"{workflows['dispatched_revision']}",
+               "Write only while main's workflow files match the candidate's: the workflow token cannot create or "
+               "update a release whose target changes a workflow file. Hold workflow changes to main, or restore "
+               "main's workflow files to the candidate's, then dispatch again.")
 
 
 def loopback(url):
@@ -957,6 +969,7 @@ def publish(ctx, record, gh, args):
         _, before = receipted_release(gh, manifest, release_id, draft=True)
         require([describe_asset(before[name]) for name in sorted(before)] == receipted,
                 f"draft {release_id} no longer holds the receipted assets", "Stage again and requalify the draft.")
+        require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
         entry = record.write("publish", release_id=release_id)
         try:
             gh.update_release(release_id, {"draft": False, "make_latest": "false"})
@@ -996,8 +1009,8 @@ def publish(ctx, record, gh, args):
         raise Stop(failed, f"GitHub selects release {release_id} as latest while public-download checks are open",
                    "Clear latest selection for this release by marking another release latest, then dispatch "
                    "publish again: it verifies the published release without writing and records the publication "
-                   "receipt. If no other release exists, escalate for a recorded maintainer decision; promotion is "
-                   "withheld until then.")
+                   "receipt, whatever workflow changes main has taken meanwhile. If no other release exists, "
+                   "escalate for a recorded maintainer decision; promotion is withheld until then.")
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
 
 
@@ -1065,6 +1078,14 @@ def promotion_commit(work, env, catalog_commit, preimage, full_version):
 def parents(work, env, commit):
     return run(["git", "-C", str(work), "rev-list", "--parents", "-n", "1", commit], "reading parents",
                env=env).split()[1:]
+
+
+def readback_action(operation, tail="before any further write"):
+    """The recovery read for an unresolved run: `observe` covers the release, tag, and assets, not the stable ref."""
+    if operation == "promote":
+        return (f"Read {STABLE_REF} back, {tail}: dispatch promote again with the same preimage (a ref already at "
+                "the derived promotion commit is verified without a write), or read it with `git ls-remote`.")
+    return f"Read the release, tag, and assets back with `observe`, {tail}."
 
 
 def remote_git(command, env, what):
@@ -1205,8 +1226,8 @@ def promote(ctx, record, gh, args):
         parent_list = parents(readback_repo, env, fetched)
     except Stop as stop:
         # A failed read is not a contradiction: the outcome stays unknown until a readback resolves it.
-        raise Stop("unknown", f"{STABLE_REF} could not be read back: {stop}",
-                   "Read the destination back with `observe` before any further write.", stop.detail) from None
+        raise Stop("unknown", f"{STABLE_REF} could not be read back: {stop}", readback_action("promote"),
+                   stop.detail) from None
     if (fetched, tree, parent_list) != (target, catalog["tree"], [expected_pre] if expected_pre else []):
         raise Stop("fail", f"{STABLE_REF} reads back as {fetched} with tree {tree} and parents {parent_list}",
                    "Reconcile the stable ref.")
@@ -1371,20 +1392,20 @@ def main(argv=None):
                 status, next_action, message, detail = stop.status, stop.next_action, str(stop), stop.detail
             except UnknownOutcome as error:
                 status, message = "unknown", str(error)
-                next_action = "Read the destination back with `observe` before any further write."
+                next_action = readback_action(args.command)
             except ApiError as error:
                 # A failed read: before any write, a refusal; after one, the run's outcome is unresolved.
                 status, message, detail = ("unknown" if record.wrote else "refused"), str(error), error.detail
-                next_action = "Read the destination back with `observe`, then reconcile."
+                next_action = readback_action(args.command, "then reconcile")
             except (KeyboardInterrupt, Interrupted):
                 status = "unknown" if record.wrote else "refused"
                 message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
-                next_action = "Read the destination back with `observe` before any further write."
+                next_action = readback_action(args.command)
             except Exception as error:  # the receipt boundary: every other failure still ends in a receipt
                 status = "unknown" if record.wrote else "refused"
                 message = f"the run stopped on an unexpected {type(error).__name__}"
                 detail = str(error)
-                next_action = "Read the destination back with `observe` before any further write."
+                next_action = readback_action(args.command)
     finally:
         signal.signal(signal.SIGTERM, previous)
     if message:
