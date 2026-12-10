@@ -8,7 +8,6 @@ fixture allocation receipt. Nothing here reaches GitHub, allocates a version,
 or writes a real release, tag, asset, or ref.
 """
 
-import base64
 import contextlib
 import hashlib
 import http.server
@@ -18,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -66,9 +66,11 @@ class Stub:
         self.next_id = 100
         self.latest_id = None
         self.latest_override = None
-        self.faults = {}  # operation -> "drop-before" | "drop-after" | "starter" | int status | "corrupt"
+        # operation -> "drop-before" | "drop-after" | "starter" | "garbage" | int status | (status, body) | "corrupt"
+        self.faults = {}
         self.before = {}  # operation -> callable(stub), run once before the operation applies
         self.calls = []
+        self.requests = []
         self.violations = []
         self.last_update = None
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
@@ -126,7 +128,12 @@ class Stub:
             raise Drop()
         if isinstance(fault, int):
             return fault, {"message": "injected failure"}
+        if isinstance(fault, tuple):
+            return fault
         result = effect(fault)
+        if fault == "garbage":
+            # The write applies, but its response body is not JSON.
+            return result[0], b"<html>not json</html>", "bytes"
         if fault in ("drop-after", "starter"):
             raise Drop() if fault == "drop-after" else _Status(502)
         return result
@@ -169,6 +176,7 @@ class Stub:
                 parts = urllib.parse.urlsplit(self.path)
                 path, query = urllib.parse.unquote(parts.path), urllib.parse.parse_qs(parts.query)
                 payload = self.body() if method in ("POST", "PATCH") else b""
+                stub.requests.append(f"{method} {path}")
                 public = path.startswith(("/blob/", f"/{OWNER_REPO}/releases/download/"))
                 if not self.authorized(public):
                     return
@@ -215,6 +223,8 @@ class Stub:
                     if release_id not in stub.releases:
                         return 404, {"message": "Not Found"}, "json"
                     if method == "GET":
+                        if stub.faults.pop("get-release", None):
+                            return 503, {"message": "injected read failure"}, "json"
                         return 200, stub.release_json(release_id), "json"
                     request = json.loads(payload)
 
@@ -363,24 +373,26 @@ class PublisherCase(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix="cul-fork-publish-case-")
         self.addCleanup(scratch.cleanup)
         self.tmp = Path(scratch.name)
-        self.env = unittest.mock.patch.dict(os.environ, {"GITHUB_TOKEN": TOKEN})
+        clean = {key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")}
+        self.env = unittest.mock.patch.dict(os.environ, {**clean, "GITHUB_TOKEN": TOKEN}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.receipts = {}
+        self.receipt_count = 0
 
     def tearDown(self):
         self.assertEqual(self.stub.violations, [])
 
-    def receipt(self, kind, status="pass", digest=None, route=None, **identities):
+    def receipt(self, kind, status="pass", digest=None, route=None, directory=None, **identities):
+        self.receipt_count += 1
         record = {"schema": "computer-use-linux/release-receipt/v1", "kind": kind, "status": status,
                   "manifest_sha256": self.fixture.digest if digest is None else digest,
-                  "procedure_revision": "fixture", "invocation": {"fixture": True}, "observed_at": "2026-12-10T00:00:00Z",
+                  "procedure_revision": "fixture", "invocation": {"fixture": self.receipt_count},
+                  "observed_at": "2026-12-10T00:00:00Z",
                   "evidence": [], "prerequisite_receipts": [], "identities": dict(identities),
                   "observations": {"fixture": True}, "limitations": ["fixture"], "next_action": "none"}
         if route:
             record["identities"]["route"] = route
-        path = self.tmp / f"{kind}-{route or 'unit'}-{len(self.receipts)}.json"
-        self.receipts[path] = record
+        path = (directory or self.tmp) / f"{kind}-{route or 'unit'}-{self.receipt_count}.json"
         path.write_text(json.dumps(record))
         return path
 
@@ -395,7 +407,7 @@ class PublisherCase(unittest.TestCase):
                 "--download-base", self.stub.base, "--unit", unit or self.fixture.unit,
                 "--manifest-sha256", self.fixture.digest]
 
-    def operation(self, name, *extra, receipts=(), expect=0, unit=None):
+    def operation(self, name, *extra, receipts=(), expect=0, unit=None, output=None):
         out = self.tmp / f"{name}-receipt-{len(list(self.tmp.iterdir()))}.json"
         args = [name, *self.common(unit), *extra, "--receipt-out", out]
         for path in receipts:
@@ -405,6 +417,9 @@ class PublisherCase(unittest.TestCase):
         receipt = json.loads(out.read_text())
         self.assertEqual(receipt["schema"], "computer-use-linux/release-receipt/v1")
         self.assertEqual(set(receipt), set(self.publisher.RECEIPT_KEYS))
+        self.assertEqual(list(self.publisher.public_findings(receipt)), [], "an emitted receipt is not public-safe")
+        if output is not None:
+            output.update(stdout=stdout, stderr=stderr, text=out.read_text())
         return receipt, stderr
 
     def stage(self, expect=0, **kwargs):
@@ -413,6 +428,11 @@ class PublisherCase(unittest.TestCase):
     def publish_receipts(self, draft):
         return [draft, self.receipt("native"), self.receipt("route", route="account_zip"),
                 self.receipt("route", route="catalog")]
+
+    def save(self, receipt, name):
+        path = self.tmp / name
+        path.write_text(json.dumps(receipt))
+        return path
 
     def staged_release(self):
         (release_id,) = [r for r in self.stub.releases if self.stub.releases[r]["tag_name"] == TAG]
@@ -545,7 +565,7 @@ class StageTest(PublisherCase):
         self.stub.faults["create"] = "drop-after"
         receipt, _ = self.stage()
         self.assertEqual(self.stub.count("create"), 1)
-        self.assertEqual(self.effects(receipt)[:2], [("create-draft", "unknown"), ("create-draft-readback", "applied")])
+        self.assertEqual(self.effects(receipt)[:2], [("create-draft", "unknown"), ("create-draft-readback", "visible")])
         self.stage()
         self.assertEqual(self.stub.count("create"), 1)
 
@@ -555,6 +575,12 @@ class StageTest(PublisherCase):
         self.assertEqual(receipt["status"], "unknown")
         self.assertEqual(self.stub.count("create"), 1)
         self.assertEqual(self.stub.releases, {})
+
+    def test_an_unreadable_create_response_is_read_back_not_refused(self):
+        self.stub.faults["create"] = "garbage"
+        receipt, _ = self.stage()
+        self.assertEqual(self.stub.count("create"), 1)
+        self.assertEqual(self.effects(receipt)[:2], [("create-draft", "unknown"), ("create-draft-readback", "visible")])
 
     def test_an_unknown_upload_is_read_back_not_repeated(self):
         name = sorted(self.fixture.assets())[2]
@@ -618,7 +644,7 @@ class StageTest(PublisherCase):
             with self.subTest(pattern):
                 self.assertEqual(status, 2, stderr)
                 self.assertRegex(stderr, pattern)
-        self.assertEqual(self.stub.calls, [])
+        self.assertEqual(self.stub.requests, [])
 
     def test_a_receipt_missing_a_field_refuses(self):
         path = self.receipt("construction")
@@ -629,6 +655,39 @@ class StageTest(PublisherCase):
         self.assertEqual(status, 2)
         self.assertRegex(stderr, "must hold exactly")
 
+    def test_a_receipt_that_is_not_public_safe_refuses(self):
+        cases = [
+            ("a host path", {"observations": {"log": "/home/someone/build.log"}}, "a filesystem path"),
+            ("an account address", {"identities": {"account": "someone@example.com"}}, "an email address"),
+            ("another URL", {"evidence": ["https://example.com/private"]}, "a URL outside this repository"),
+            ("a token", {"observations": {"token": "ghp_" + "a" * 36}}, "a credential"),
+            ("a multi-line body", {"observations": {"body": "line one\nline two"}}, "a control"),
+        ]
+        for label, override, pattern in cases:
+            with self.subTest(label):
+                path = self.receipt("construction")
+                record = json.loads(path.read_text())
+                for key, value in override.items():
+                    record[key] = value
+                path.write_text(json.dumps(record))
+                status, _, stderr = self.run_cli("stage", *self.common(), "--receipt", path)
+                self.assertEqual(status, 2, stderr)
+                self.assertRegex(stderr, f"not public-safe: {pattern}")
+        self.assertEqual(self.stub.requests, [])
+
+    def test_receipts_named_by_digest_come_only_from_the_supplied_directories(self):
+        artifact = self.tmp / "unit-artifact"
+        (artifact / "nested").mkdir(parents=True)
+        construction = self.receipt("construction", directory=artifact / "nested")
+        self.receipt("native", directory=artifact)  # present, but not named: ignored
+        digest = sha256(construction.read_bytes())
+        receipt, _ = self.operation("stage", "--receipt-dir", artifact, "--receipt-sha256", digest)
+        self.assertEqual(receipt["prerequisite_receipts"][0]["sha256"], digest)
+        status, _, stderr = self.run_cli("stage", *self.common(), "--receipt-dir", artifact,
+                                         "--receipt-sha256", "f" * 64)
+        self.assertEqual(status, 2)
+        self.assertRegex(stderr, "no supplied receipt has the digest")
+
     def test_an_altered_unit_refuses(self):
         unit = self.tmp / "unit"
         shutil.copytree(self.fixture.unit, unit)
@@ -636,7 +695,7 @@ class StageTest(PublisherCase):
         (unit / name).write_bytes(b"altered")
         _, stderr = self.stage(expect=2, unit=unit)
         self.assertRegex(stderr, "builder refuses the unit")
-        self.assertEqual(self.stub.calls, [])
+        self.assertEqual(self.stub.requests, [])
 
     def test_a_synthetic_unit_is_ineligible(self):
         repo, candidates = builder_tests.make_source_repo(self.tmp, [builder_tests.SYNTHETIC])
@@ -677,9 +736,96 @@ class StageTest(PublisherCase):
         original = self.fixture.publisher_path.read_bytes()
         self.addCleanup(self.fixture.publisher_path.write_bytes, original)
         self.fixture.publisher_path.write_bytes(original + b"\n# edit\n")
-        receipt, stderr = self.stage(expect=2)
+        _, stderr = self.stage(expect=2)
         self.assertRegex(stderr, "differs from revision")
-        self.assertEqual(self.stub.calls, [])
+        status, _, stderr = self.run_cli("check", "--operation", "stage", *self.common()[6:],
+                                         "--receipt", self.receipt("construction"))
+        self.assertEqual(status, 2)
+        self.assertRegex(stderr, "differs from revision")
+        self.assertEqual(self.stub.requests, [])
+
+    def test_writes_run_only_in_the_dispatched_workflow(self):
+        args = ["--api-url", "https://api.github.invalid", "--unit", self.fixture.unit,
+                "--manifest-sha256", self.fixture.digest, "--receipt", self.receipt("construction")]
+        status, _, stderr = self.run_cli("stage", *args)
+        self.assertEqual(status, 2)
+        self.assertRegex(stderr, "runs only in .github/workflows/fork-release-publish.yml dispatched from main")
+        with unittest.mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true",
+                                                   "GITHUB_WORKFLOW_REF": f"{OWNER_REPO}/.github/workflows/"
+                                                                          "other.yml@refs/heads/main"}):
+            status, _, stderr = self.run_cli("stage", *args)
+        self.assertEqual(status, 2)
+        self.assertRegex(stderr, "refused")
+
+
+class WorkflowFilesTest(PublisherCase):
+    """A candidate whose workflow files differ from the dispatched revision refuses before any request."""
+
+    def test_differing_workflow_files_refuse_every_operation_and_check(self):
+        draft = self.receipt("draft", release_id=101, assets=[{"id": 1}])
+        publication = self.receipt("publication", release_id=101)
+        receipts = {"stage": [self.receipt("construction")], "publish": self.publish_receipts(draft),
+                    "promote": [publication, self.receipt("public-download"),
+                                self.receipt("route", route="account_zip"), self.receipt("route", route="catalog")]}
+        repo = self.fixture.repo
+        (repo / ".github/workflows/extra.yml").write_text("name: extra\non: workflow_dispatch\n")
+        builder_tests.commit_all(repo, "fixture: change a workflow after the candidate")
+        self.addCleanup(builder_tests.sh, "git", "-C", repo, "checkout", "--quiet", "--detach", "HEAD~1",
+                        env=builder_tests.git_env())
+        for operation, paths in receipts.items():
+            extra = ["--stable-preimage", "absent", "--git-remote", self.tmp / "remote.git"] \
+                if operation == "promote" else []
+            with self.subTest(operation):
+                receipt, stderr = self.operation(operation, *extra, receipts=paths, expect=2)
+                self.assertRegex(stderr, "carries other .github/workflows files than the dispatched revision")
+                self.assertEqual(self.effects(receipt), [])
+            with self.subTest(f"check {operation}"):
+                status, _, stderr = self.run_cli("check", "--operation", operation, *self.common()[6:],
+                                                 *sum((["--receipt", path] for path in paths), []))
+                self.assertEqual(status, 2)
+                self.assertRegex(stderr, "carries other .github/workflows files")
+        self.assertEqual(self.stub.requests, [])
+
+
+class PublicLogTest(PublisherCase):
+    """In Actions, the log and the receipt hold no provider body, command stderr, or host path."""
+
+    MARKER = "PRIVATE-MARKER"
+
+    def actions(self):
+        return unittest.mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true",
+                                                     "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF})
+
+    def assert_public(self, output):
+        for where in ("stdout", "stderr", "text"):
+            self.assertNotIn(self.MARKER, output[where], where)
+            self.assertNotIn(str(self.tmp), output[where], where)
+
+    def test_a_rejected_write_keeps_the_provider_body_out_of_the_log(self):
+        self.stub.faults["create"] = (422, {"message": f"{self.MARKER} at {self.tmp}/secret"})
+        output = {}
+        with self.actions():
+            receipt, _ = self.stage(expect=2, output=output)
+        self.assertEqual(receipt["status"], "refused")
+        self.assert_public(output)
+        self.assertEqual(json.loads(output["stdout"])["status"], "refused")
+
+    def test_a_failed_push_keeps_git_stderr_out_of_the_log(self):
+        promote = PromoteTest("test_promotion_creates_an_absent_ref_at_the_catalog_commit")
+        promote.__dict__.update({key: value for key, value in self.__dict__.items()})
+        PromoteTest.prepare(promote)
+
+        def failing(command, env):
+            if "push" in command:
+                return subprocess.CompletedProcess(command, 1, b"", f"{self.MARKER} {self.tmp}".encode())
+            return original(command, env)
+        original = self.publisher.GIT
+        self.publisher.GIT = failing
+        output = {}
+        with self.actions():
+            receipt, _ = promote.promote(expect=3, output=output)
+        self.assertEqual(receipt["status"], "fail")
+        self.assert_public(output)
 
 
 # --------------------------------------------------------------------------
@@ -691,11 +837,18 @@ class PublishTest(PublisherCase):
         super().setUp()
         receipt, _ = self.stage()
         self.release_id = receipt["identities"]["release_id"]
-        self.draft = self.tmp / "draft.json"
-        self.draft.write_text(json.dumps(receipt))
+        self.draft = self.save(receipt, "draft.json")
 
     def publish(self, expect=0, receipts=None):
         return self.operation("publish", receipts=receipts or self.publish_receipts(self.draft), expect=expect)
+
+    def promote_accepts(self, publication):
+        """The publication receipt is the one promotion takes: `check` validates it."""
+        paths = [self.save(publication, "publication.json"), self.receipt("public-download"),
+                 self.receipt("route", route="account_zip"), self.receipt("route", route="catalog")]
+        status, _, stderr = self.run_cli("check", "--operation", "promote", *self.common()[6:],
+                                         *sum((["--receipt", path] for path in paths), []))
+        self.assertEqual(status, 0, stderr)
 
     def test_publish_keeps_the_assets_and_leaves_latest_selection_off(self):
         before = list(self.stub.releases[self.release_id]["assets"])
@@ -710,6 +863,7 @@ class PublishTest(PublisherCase):
         self.assertEqual(receipt["identities"]["tag_object_type"], "commit")
         self.assertIsNone(receipt["observations"]["latest_release_id"])
         self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.promote_accepts(receipt)
 
     def test_publish_requires_every_passing_receipt(self):
         cases = [
@@ -749,23 +903,80 @@ class PublishTest(PublisherCase):
         self.assertRegex(stderr, "differs from the manifest")
         self.assertNotIn("publish", self.stub.calls)
 
-    def test_latest_selection_observed_on_fails(self):
+    def test_latest_selection_fails_and_a_rerun_resumes_without_writing(self):
         self.stub.latest_override = self.release_id
         receipt, stderr = self.publish(expect=3)
         self.assertEqual(receipt["status"], "fail")
         self.assertRegex(stderr, "selects release .* as latest")
+        self.assertRegex(receipt["next_action"], "dispatch publish again")
+        _, stderr = self.publish(expect=2)  # still selected: the verify-only rerun refuses, writing nothing
+        self.assertRegex(stderr, "selects release")
+        self.stub.latest_override = None
+        receipt, _ = self.publish()
+        self.assertEqual(self.stub.count("publish"), 1)
+        self.assertEqual(self.effects(receipt), [("publish", "already-published")])
+        self.promote_accepts(receipt)
 
-    def test_an_unknown_publication_is_read_back_not_repeated(self):
+    def test_an_unknown_publication_is_read_back_and_a_rerun_resumes(self):
         self.stub.faults["publish"] = "drop-after"
         receipt, _ = self.publish()
         self.assertEqual(self.stub.count("publish"), 1)
         self.assertEqual(self.effects(receipt), [("publish", "unknown")])
-        self.stub.releases[self.release_id]["draft"] = True
-        self.stub.tags.clear()
+        receipt, _ = self.publish()
+        self.assertEqual(self.stub.count("publish"), 1)
+        self.assertEqual(self.effects(receipt), [("publish", "already-published")])
+
+    def test_an_unknown_publication_that_still_reads_as_a_draft_stops_unknown(self):
         self.stub.faults["publish"] = "drop-before"
         receipt, _ = self.publish(expect=4)
-        self.assertEqual(self.stub.count("publish"), 2)  # one per run
+        self.assertEqual(self.stub.count("publish"), 1)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
+        self.assertEqual(receipt["status"], "unknown")
+
+    def test_an_unknown_publication_whose_readback_fails_stays_unknown(self):
+        self.stub.faults["publish"] = "drop-after"
+        self.stub.faults["get-release"] = True
+        receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "reading it back failed")
+
+    def test_an_unreadable_publication_response_is_read_back(self):
+        self.stub.faults["publish"] = "garbage"
+        receipt, _ = self.publish()
+        self.assertEqual(self.stub.count("publish"), 1)
+        self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+
+    def test_a_published_release_that_differs_from_the_draft_receipt_refuses(self):
+        self.publish()
+        name = sorted(self.fixture.assets())[0]
+        (asset_id,) = [a for a in self.stub.releases[self.release_id]["assets"] if self.stub.assets[a]["name"] == name]
+        self.stub.assets[asset_id]["data"] = b"swapped"
+        self.stub.assets[asset_id]["digest"] = None
+        _, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, "differs from the manifest")
+        self.assertEqual(self.stub.count("publish"), 1)
+
+    def test_an_interrupted_publication_leaves_an_unknown_receipt(self):
+        original = self.publisher.GitHub.update_release
+
+        def interrupt(instance, *args, **kwargs):
+            result = original(instance, *args, **kwargs)
+            raise KeyboardInterrupt()
+
+        def terminate(instance, *args, **kwargs):
+            result = original(instance, *args, **kwargs)
+            os.kill(os.getpid(), signal.SIGTERM)
+            return result
+
+        for label, patched in (("interrupt", interrupt), ("SIGTERM", terminate)):
+            with self.subTest(label):
+                self.stub.releases[self.release_id]["draft"] = True
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", patched):
+                    receipt, _ = self.publish(expect=4)
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertEqual(self.effects(receipt), [("publish", "sent")])
+                self.assertRegex(receipt["observations"]["result"], "interrupted after a write was sent")
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
 
 
 # --------------------------------------------------------------------------
@@ -775,88 +986,143 @@ class PublishTest(PublisherCase):
 class PromoteTest(PublisherCase):
     def setUp(self):
         super().setUp()
+        self.prepare()
+
+    def prepare(self):
         receipt, _ = self.stage()
         self.release_id = receipt["identities"]["release_id"]
-        draft = self.tmp / "draft.json"
-        draft.write_text(json.dumps(receipt))
+        draft = self.save(receipt, "draft.json")
         publication, _ = self.operation("publish", receipts=self.publish_receipts(draft))
-        self.publication = self.tmp / "publication.json"
-        self.publication.write_text(json.dumps(publication))
+        self.publication = self.save(publication, "publication.json")
         self.remote = self.tmp / "remote.git"
         subprocess.run(["git", "init", "--quiet", "--bare", str(self.remote)], check=True)
         self.git_env = builder_tests.git_env()
+        self.pushes = []
+        original = self.publisher.GIT
+
+        def counting(command, env):
+            if "push" in command:
+                self.pushes.append(command)
+            return original(command, env)
+        self.publisher.GIT = counting
 
     def promote_receipts(self, public_status="pass"):
         return [self.publication, self.receipt("public-download", status=public_status),
                 self.receipt("route", route="account_zip"), self.receipt("route", route="catalog")]
 
-    def promote(self, preimage="absent", expect=0, receipts=None):
+    def promote(self, preimage="absent", expect=0, receipts=None, output=None):
         return self.operation("promote", "--stable-preimage", preimage, "--git-remote", self.remote,
-                              receipts=receipts or self.promote_receipts(), expect=expect)
+                              receipts=receipts or self.promote_receipts(), expect=expect, output=output)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.remote), *args], stdout=subprocess.PIPE,
+                              check=True).stdout.decode().strip()
 
     def stable(self):
         result = subprocess.run(["git", "-C", str(self.remote), "rev-parse", "--verify", "--quiet",
                                  "refs/heads/latest-stable"], stdout=subprocess.PIPE)
         return result.stdout.decode().strip() or None
 
-    def seed_stable(self):
+    def seed_stable(self, message="previous catalog", force=False):
         """Point latest-stable at an unrelated commit and return it."""
-        work = self.tmp / "seed"
+        work = self.tmp / f"seed-{len(list(self.tmp.iterdir()))}"
         subprocess.run(["git", "init", "--quiet", str(work)], check=True)
-        subprocess.run(["git", "-C", str(work), "commit", "--quiet", "--allow-empty", "-m", "previous catalog"],
+        subprocess.run(["git", "-C", str(work), "commit", "--quiet", "--allow-empty", "-m", message],
                        check=True, env=self.git_env)
-        subprocess.run(["git", "-C", str(work), "push", "--quiet", str(self.remote), "HEAD:refs/heads/latest-stable"],
-                       check=True, env=self.git_env)
+        subprocess.run(["git", "-C", str(work), "push", "--quiet", *(["--force"] if force else []), str(self.remote),
+                        "HEAD:refs/heads/latest-stable"], check=True, env=self.git_env)
         return self.stable()
 
     def test_promotion_creates_an_absent_ref_at_the_catalog_commit(self):
         receipt, _ = self.promote()
         catalog = self.fixture.manifest["catalog"]
         self.assertEqual(self.stable(), catalog["commit"])
-        tree = subprocess.run(["git", "-C", str(self.remote), "rev-parse", "refs/heads/latest-stable^{tree}"],
-                              stdout=subprocess.PIPE).stdout.decode().strip()
-        self.assertEqual(tree, catalog["tree"])
+        self.assertEqual(self.git("rev-parse", "refs/heads/latest-stable^{tree}"), catalog["tree"])
         self.assertEqual(receipt["kind"], "promotion")
+        self.assertEqual(receipt["identities"]["promotion_commit"], catalog["commit"])
         self.assertIsNone(receipt["observations"]["observed_preimage"])
-        self.assertEqual(receipt["observations"]["catalog_readback"]["commit"], catalog["commit"])
+        self.assertEqual(receipt["observations"]["stable_readback"]["parents"], [])
         self.assertEqual(set(receipt["observations"]["anonymous_downloads"].values()), {200})
+        self.assertEqual(len(self.pushes), 1)
+        receipt, _ = self.promote()  # a rerun finds the ref promoted and writes nothing
+        self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
+        self.assertEqual(len(self.pushes), 1)
 
-    def test_promotion_moves_only_from_the_authorized_preimage(self):
+    def test_promotion_fast_forwards_from_the_authorized_preimage(self):
         previous = self.seed_stable()
         receipt, _ = self.promote(preimage=previous)
-        self.assertEqual(self.stable(), self.fixture.manifest["catalog"]["commit"])
-        self.assertEqual(receipt["observations"]["observed_preimage"], previous)
-        receipt, _ = self.promote(preimage=previous, expect=2)  # a second run sees the ref already moved
-        self.assertRegex(receipt["observations"]["result"], "not the authorized preimage")
+        promoted = self.stable()
+        catalog = self.fixture.manifest["catalog"]
+        self.assertEqual(promoted, receipt["identities"]["promotion_commit"])
+        self.assertEqual(self.git("rev-parse", f"{promoted}^{{tree}}"), catalog["tree"])
+        self.assertEqual(self.git("rev-list", "--parents", "-n", "1", promoted).split()[1:], [previous])
+        self.assertIn(f"Catalog-Commit: {catalog['commit']}", self.git("show", "-s", "--format=%B", promoted))
+        for command in self.pushes:
+            self.assertFalse(any(word.startswith("--force") or word == "-f" for word in command), command)
+            self.assertFalse(command[-1].startswith("+"), command)
+        # A rerun with the same authority writes nothing and keeps the authorized preimage.
+        receipt, _ = self.promote(preimage=previous)
+        self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
+        self.assertEqual(receipt["identities"]["authorized_preimage"], previous)
+        self.assertEqual(len(self.pushes), 1)
+        # The promotion commit is derived, not chosen: the same preimage derives the same commit.
+        self.git("update-ref", "refs/heads/latest-stable", previous)
+        receipt, _ = self.promote(preimage=previous)
+        self.assertEqual(self.stable(), promoted)
 
     def test_a_stale_preimage_refuses_without_writing(self):
         previous = self.seed_stable()
         _, stderr = self.promote(preimage="absent", expect=2)
         self.assertRegex(stderr, "stale or a competing writer")
         self.assertEqual(self.stable(), previous)
-        _, stderr = self.promote(preimage="c" * 40, expect=2)
+        self.promote(preimage="c" * 40, expect=2)
         self.assertEqual(self.stable(), previous)
+        self.assertEqual(self.pushes, [])
 
-    def test_a_competing_writer_between_observation_and_push_is_not_overwritten(self):
+    def test_a_competing_writer_between_observation_and_push_is_rejected_not_overwritten(self):
         previous = self.seed_stable()
         competitor = {}
-        original = self.publisher.GIT
+        counting = self.publisher.GIT
 
         def interleave(command, env):
-            if "push" in command:
-                work = self.tmp / "competitor"
-                subprocess.run(["git", "init", "--quiet", str(work)], check=True)
-                subprocess.run(["git", "-C", str(work), "commit", "--quiet", "--allow-empty", "-m", "competitor"],
-                               check=True, env=self.git_env)
-                subprocess.run(["git", "-C", str(work), "push", "--quiet", "--force", str(self.remote),
-                                "HEAD:refs/heads/latest-stable"], check=True, env=self.git_env)
-                competitor["commit"] = self.stable()
-            return original(command, env)
+            if "push" in command and not competitor:
+                competitor["commit"] = self.seed_stable("competitor", force=True)
+            return counting(command, env)
         self.publisher.GIT = interleave
         receipt, stderr = self.promote(preimage=previous, expect=3)
         self.assertEqual(receipt["status"], "fail")
         self.assertRegex(stderr, "competing writer")
         self.assertEqual(self.stable(), competitor["commit"])
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_a_push_that_applies_but_reports_failure_passes_on_readback(self):
+        previous = self.seed_stable()
+        counting = self.publisher.GIT
+
+        def applied_then_failed(command, env):
+            result = counting(command, env)
+            if "push" in command:
+                return subprocess.CompletedProcess(command, 1, b"", b"error: injected after the update")
+            return result
+        self.publisher.GIT = applied_then_failed
+        receipt, _ = self.promote(preimage=previous)
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_a_failed_readback_after_the_push_is_unknown(self):
+        previous = self.seed_stable()
+        counting = self.publisher.GIT
+
+        def blind_after_push(command, env):
+            if "ls-remote" in command and self.pushes:
+                return subprocess.CompletedProcess(command, 128, b"", b"fatal: injected")
+            return counting(command, env)
+        self.publisher.GIT = blind_after_push
+        receipt, _ = self.promote(preimage=previous, expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("push", "unknown")])
+        self.assertEqual(len(self.pushes), 1)
 
     def test_a_failed_public_download_withholds_promotion(self):
         name = sorted(self.fixture.assets())[0]
@@ -928,24 +1194,6 @@ class ObserveTest(PublisherCase):
         self.assertRegex(self.observe("--publication-state", expect=2), "ambiguous")
 
 
-class SplitReceiptsTest(unittest.TestCase):
-    def test_receipts_are_written_byte_for_byte(self):
-        publisher = load_module(ROOT / ".agents/fork-release/publish.py", "split_publisher")
-        with tempfile.TemporaryDirectory() as directory:
-            raw = [b'{"a": 1}\n', b"{\n  \"b\": 2\n}"]
-            env = {"RECEIPTS": json.dumps([base64.b64encode(item).decode() for item in raw]),
-                   "RECEIPT_DIR": str(Path(directory) / "receipts")}
-            with unittest.mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(publisher.main(["split-receipts"]), 0)
-            written = sorted((Path(directory) / "receipts").iterdir())
-            self.assertEqual([path.read_bytes() for path in written], raw)
-            for bad in ("{}", "[]", '["not base64!"]', "not json"):
-                with unittest.mock.patch.dict(os.environ, {**env, "RECEIPTS": bad,
-                                                           "RECEIPT_DIR": str(Path(directory) / bad[:2])}), \
-                        contextlib.redirect_stderr(io.StringIO()):
-                    self.assertEqual(publisher.main(["split-receipts"]), 2, bad)
-
-
 # --------------------------------------------------------------------------
 # Workflow source
 
@@ -973,45 +1221,65 @@ def job_permissions(block):
 
 
 class WorkflowTest(unittest.TestCase):
-    EFFECT_JOBS = {"fork-release-stage.yml": {"stage"}, "fork-release-promote.yml": {"publish", "promote"}}
+    WORKFLOW = "fork-release-publish.yml"
+    EFFECT_JOBS = {"effect"}
+    # Every input is public-safe: a step name, run and artifact identifiers of this repository, digests, a commit ID.
+    INPUTS = {"step", "unit_run_id", "unit_artifact", "manifest_sha256", "receipt_sha256", "receipt_runs",
+              "stable_preimage"}
 
-    def test_publisher_workflows_confine_write_access(self):
+    def text(self):
+        return (WORKFLOWS / self.WORKFLOW).read_text()
+
+    def test_the_publisher_workflow_confines_write_access(self):
+        text = self.text()
         guard = "github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'"
-        for name, effect_jobs in self.EFFECT_JOBS.items():
-            with self.subTest(name):
-                text = (WORKFLOWS / name).read_text()
-                on = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
-                self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", on), ["workflow_dispatch"])
-                self.assertRegex(text, r"(?m)^permissions: \{\}$")
-                self.assertRegex(text, r"(?m)^concurrency:\n  group: fork-release-publication\n"
-                                       r"  cancel-in-progress: false$")
-                self.assertNotIn("secrets.", text)
-                self.assertNotIn("pull_request", text)
-                blocks = jobs(text)
-                writers = set()
-                for job, block in blocks.items():
-                    permissions = job_permissions(block)
-                    self.assertIsNotNone(permissions, f"{job} must declare its permissions")
-                    self.assertLessEqual(set(permissions), {"contents", "actions"}, job)
-                    self.assertEqual(permissions.get("actions"), "read", job)
-                    if permissions.get("contents") == "write":
-                        writers.add(job)
-                    else:
-                        self.assertEqual(permissions.get("contents"), "read", job)
-                    self.assertIn(guard, " ".join(block.split()), f"{job} lacks the repository and main guard")
-                    if job in effect_jobs:
-                        self.assertRegex(block, r"\n    needs: validate\n", job)
-                self.assertEqual(writers, effect_jobs)
-                for line in text.splitlines():
-                    if "uses:" in line:
-                        self.assertRegex(line, r"uses: [\w./-]+@[0-9a-f]{40}( |$)")
-                self.assertEqual(text.count("actions/checkout@"), text.count("persist-credentials: false"))
-                # Inputs reach scripts only through the environment, never spliced into a run block.
-                for match in re.finditer(r"\$\{\{ *inputs\.([a-z_]+) *\}\}", text):
-                    line = text[text.rfind("\n", 0, match.start()) + 1:text.find("\n", match.end())]
-                    self.assertRegex(line, r"^ +(?:[A-Z_]+|name|run-id):\s", line)
-                self.assertNotIn("GITHUB_TOKEN: ${{ github.token }}",
-                                 "\n".join(block for job, block in blocks.items() if job not in effect_jobs))
+        on = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", on), ["workflow_dispatch"])
+        self.assertRegex(text, r"(?m)^permissions: \{\}$")
+        self.assertRegex(text, r"(?m)^concurrency:\n  group: fork-release-publication\n  cancel-in-progress: false$")
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("pull_request", text)
+        blocks = jobs(text)
+        self.assertEqual(set(blocks), {"validate"} | self.EFFECT_JOBS)
+        writers = set()
+        for job, block in blocks.items():
+            permissions = job_permissions(block)
+            self.assertIsNotNone(permissions, f"{job} must declare its permissions")
+            self.assertEqual(set(permissions), {"contents", "actions"}, job)
+            self.assertEqual(permissions["actions"], "read", job)
+            if permissions["contents"] == "write":
+                writers.add(job)
+            else:
+                self.assertEqual(permissions["contents"], "read", job)
+            self.assertIn(guard, " ".join(block.split()), f"{job} lacks the repository and main guard")
+            self.assertIn("bash .agents/fork-release/run-in-actions.sh", block, job)
+            if job in self.EFFECT_JOBS:
+                self.assertRegex(block, r"\n    needs: validate\n", job)
+                self.assertIn("run-in-actions.sh run", block)
+            else:
+                self.assertIn("run-in-actions.sh check", block)
+                self.assertNotIn("GITHUB_TOKEN:", block, "only the effect job holds the write token for the publisher")
+        self.assertEqual(writers, self.EFFECT_JOBS)
+        for line in text.splitlines():
+            if "uses:" in line:
+                self.assertRegex(line, r"uses: [\w./-]+@[0-9a-f]{40}( |$)")
+        self.assertEqual(text.count("actions/checkout@"), text.count("persist-credentials: false"))
+
+    def test_inputs_are_public_safe_and_reach_scripts_only_through_the_environment(self):
+        text = self.text()
+        inputs = text.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(set(re.findall(r"(?m)^      ([a-z0-9_]+):$", inputs)), self.INPUTS)
+        self.assertNotRegex(inputs.lower(), r"base64|receipts:|token|account|path")
+        for match in re.finditer(r"\$\{\{ *inputs\.([a-z0-9_]+) *\}\}", text):
+            self.assertIn(match.group(1), self.INPUTS)
+            line = text[text.rfind("\n", 0, match.start()) + 1:text.find("\n", match.end())]
+            self.assertRegex(line, r"^ +[A-Z0-9_]+:\s", line)
+        script = (ROOT / ".agents/fork-release/run-in-actions.sh").read_text()
+        for name in ("STEP", "UNIT_RUN_ID", "UNIT_ARTIFACT", "MANIFEST_SHA256", "RECEIPT_SHA256", "RECEIPT_RUNS",
+                     "STABLE_PREIMAGE"):
+            self.assertRegex(script, rf"\${{?{name}\b", f"the script must check {name}")
+        self.assertNotIn("set -x", script)
+        self.assertNotIn("eval", script)
 
     def test_upstream_crate_and_npm_publishers_stay_guarded(self):
         blocks = jobs((WORKFLOWS / "ci.yml").read_text())
@@ -1022,6 +1290,8 @@ class WorkflowTest(unittest.TestCase):
             self.assertRegex(blocks[job], r"\n    needs: \[publish-release\]\n")
         self.assertIn("python3 scripts/fork_release_publish_test.py",
                       (WORKFLOWS / "fork-release.yml").read_text())
+        self.assertEqual(sorted(path.name for path in WORKFLOWS.glob("fork-release*.yml")),
+                         ["fork-release-publish.yml", "fork-release.yml"])
 
 
 class DocumentationTest(unittest.TestCase):
@@ -1032,10 +1302,15 @@ class DocumentationTest(unittest.TestCase):
         self.assertGreaterEqual(len({command.split()[0] for command in commands}), 5, commands)
         for command in commands:
             words = re.sub(r"<[^>]+>", "x", command.replace("\\\n", " ")).split()
-            words = [("0" * 64 if previous == "--manifest-sha256" else word)
+            words = [("0" * 64 if previous in ("--manifest-sha256", "--receipt-sha256") else word)
                      for previous, word in zip([""] + words, words)]
             with self.subTest(command), contextlib.redirect_stderr(io.StringIO()):
                 publisher.build_parser().parse_args(words)
+        dispatch = re.findall(r"gh workflow run fork-release-publish\.yml((?:[^\n\\]|\\\n)+)", text)
+        self.assertTrue(dispatch)
+        for command in dispatch:
+            fields = set(re.findall(r"-f ([a-z0-9_]+)=", command))
+            self.assertLessEqual(fields, WorkflowTest.INPUTS, command)
 
 
 if __name__ == "__main__":

@@ -4,20 +4,23 @@
 `stage` creates or reconciles one draft release for a constructed, reviewed
 release unit and uploads only its missing assets. `publish` publishes that
 existing draft unchanged, with GitHub latest selection off. `promote` moves
-`refs/heads/latest-stable` from its authorized preimage to the unit's catalog
-commit. `observe` reads the release destination back without writing.
+`refs/heads/latest-stable` by a fast-forward from its authorized preimage to a
+commit that holds the unit's catalog tree. `check` validates a unit and an
+operation's receipts without a token or a write; `observe` reads the release
+destination back without writing.
 
-Each operation validates the unit with the builder in this directory and
-checks the repository, source, version, tag, assets, release state, and
-destination before its first write, reads every write back, and never repeats
-a write whose outcome is unknown. docs/agents/release-unit.md (Publisher)
-defines the interface; docs/agents/release-preparation.md, the procedure.
+The write operations run only in the dispatched fork-release-publish.yml
+workflow. Each validates the unit with the builder in this directory and
+checks the repository, source, workflow files, version, tag, assets, release
+state, destination, and receipts before its first write, reads every write
+back, and never repeats a write whose outcome is unknown.
+docs/agents/release-unit.md (Publisher) defines the interface;
+docs/agents/release-preparation.md, the procedure.
 """
 
 import argparse
 import base64
 import datetime
-import hashlib
 import http.client
 import importlib.util
 import ipaddress
@@ -25,12 +28,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import typing
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,44 +43,61 @@ from pathlib import Path
 
 PUBLISHER_DIR = Path(__file__).resolve().parent
 PUBLISHER_FILES = ("build.py", "publish.py")
-REPOSITORY = "nisavid/computer-use-linux"
-RECEIPT_SCHEMA = "computer-use-linux/release-receipt/v1"
-PUBLICATION_STATE_SCHEMA = "computer-use-linux/publication-state/v1"
+
+
+def load_builder():
+    spec = importlib.util.spec_from_file_location("fork_release_build", PUBLISHER_DIR / "build.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# The builder owns the release unit's shared names and record shapes; the publisher binds them.
+BUILDER = load_builder()
+REPOSITORY = BUILDER.REPOSITORY
+RECEIPT_SCHEMA = BUILDER.RECEIPT_SCHEMA
+PUBLICATION_STATE_SCHEMA = BUILDER.PUBLICATION_STATE_SCHEMA
+PUBLICATION_IDENTITIES = BUILDER.PUBLICATION_IDENTITIES
+STABLE_REF = BUILDER.STABLE_REF
+HEX40, HEX64 = BUILDER.HEX40, BUILDER.HEX64
+sha256_bytes = BUILDER.sha256_bytes
+tag_for = BUILDER.tag_for
+
 RECEIPT_KEYS = ("schema", "kind", "status", "manifest_sha256", "procedure_revision", "invocation", "observed_at",
                 "evidence", "prerequisite_receipts", "identities", "observations", "limitations", "next_action")
 STATUSES = ("pass", "fail", "refused", "unknown")
-ROUTES = ("account_zip", "catalog")
-STABLE_REF = "refs/heads/latest-stable"
 MANIFEST_NAME = "release-manifest.json"
-HEX40 = re.compile(r"[0-9a-f]{40}")
-HEX64 = re.compile(r"[0-9a-f]{64}")
+WORKFLOW_PATH = ".github/workflows/fork-release-publish.yml"
+WORKFLOW_REF = f"{REPOSITORY}/{WORKFLOW_PATH}@refs/heads/main"
+WORKFLOWS_DIR = ".github/workflows"
 DEFAULT_API = "https://api.github.com"
 DEFAULT_UPLOADS = "https://uploads.github.com"
 DEFAULT_DOWNLOADS = "https://github.com"
 USER_AGENT = "computer-use-linux-fork-release-publisher"
 CONTENT_TYPES = {"runtime": "application/octet-stream", "account_zip": "application/zip", "catalog": "application/zip"}
-# Receipts that each operation requires, passing and bound to the reviewed manifest digest.
-REQUIRED_RECEIPTS = {
-    "stage": (("construction", None),),
-    "publish": (("draft", None), ("native", None), ("route", "account_zip"), ("route", "catalog")),
-    "promote": (("publication", None), ("public-download", None), ("route", "account_zip"), ("route", "catalog")),
-}
 EXIT = {"pass": 0, "refused": 2, "fail": 3, "unknown": 4}
 READBACK_ATTEMPTS = 5
 READBACK_DELAY = 2.0
+MAX_RECEIPT_BYTES = 256 * 1024
 
 
 class Stop(Exception):
-    """End the operation with a receipt status; nothing further may be written in this run."""
+    """End the operation with a receipt status; nothing further may be written in this run.
 
-    def __init__(self, status, message, next_action):
+    `message` is built only from fixed text and public-safe values. `detail` holds outside text (a provider
+    response body, a command's stderr) for a local operator's terminal only; no receipt or Actions log holds it.
+    """
+
+    def __init__(self, status, message, next_action, detail=None):
         super().__init__(message)
         self.status = status
         self.next_action = next_action
+        self.detail = detail
 
 
-def refuse(message, next_action="Correct the input or the destination state, then run the operation again."):
-    raise Stop("refused", message, next_action)
+def refuse(message, next_action="Correct the input or the destination state, then run the operation again.",
+           detail=None) -> typing.NoReturn:
+    raise Stop("refused", message, next_action, detail)
 
 
 def require(condition, message, next_action=None):
@@ -88,62 +110,165 @@ class UnknownOutcome(Exception):
 
 
 class ApiError(Exception):
-    def __init__(self, method, url, status, body):
-        super().__init__(f"{method} {url} returned HTTP {status}: {body[:300]!r}")
+    """A read failed, or the provider rejected a write; the body stays out of the message."""
+
+    def __init__(self, method, label, status, body=b"", unit="HTTP"):
+        super().__init__(f"{method} {label} returned {unit} {status}")
         self.status = status
+        self.detail = body[:300].decode("utf-8", "replace") if isinstance(body, bytes) else str(body)[:300]
 
 
-def sha256_bytes(data):
-    return hashlib.sha256(data).hexdigest()
+class Interrupted(BaseException):
+    """The run received SIGTERM (an Actions cancellation or timeout)."""
+
+
+def raise_interrupted(signum, frame):
+    raise Interrupted()
 
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def load_builder():
-    spec = importlib.util.spec_from_file_location("fork_release_build", PUBLISHER_DIR / "build.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def strict_json(data, what):
-    def pairs(items):
-        seen = {}
-        for key, value in items:
-            require(key not in seen, f"{what} repeats JSON key {key!r}")
-            seen[key] = value
-        return seen
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=pairs)
-    except (ValueError, RecursionError) as error:
-        refuse(f"{what} is not valid UTF-8 JSON: {error}")
+        return BUILDER.load_json_bytes(data, what)
+    except BUILDER.Refusal:
+        refuse(f"{what} is not valid UTF-8 JSON without repeated keys")
 
 
 # --------------------------------------------------------------------------
-# Identity of the procedure that runs
+# Public-safe records
+#
+# The repository is public, and so are its workflow logs and artifacts. A receipt that a workflow reads or writes
+# may hold only versions, digests, release, tag, and ref names, public URLs of this repository, identifiers,
+# statuses, and fixed text. These checks hold every string to printable ASCII and refuse filesystem paths, other
+# URLs, email addresses, and credential shapes.
+
+PUBLIC_URL = re.compile(r"https://(?:github\.com|api\.github\.com/repos|uploads\.github\.com/repos)/"
+                        + re.escape(REPOSITORY) + r"(?:[/?#][\x21-\x7e]*)?")
+UNSAFE_TEXT = (
+    ("a filesystem path", re.compile(r"(?:^|[\s'\"(\[{=,;:])~?/[A-Za-z0-9._-]")),
+    ("a URL outside this repository", re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")),
+    ("an email address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
+    ("a credential", re.compile(r"gh[pousr]_[A-Za-z0-9]{8,}|github_pat_|bearer\s|x-access-token|authorization:|"
+                                r"-----begin", re.IGNORECASE)),
+)
 
 
-def run(command, *, env=None, check=True):
+def unsafe_reason(text, limit=1000):
+    """Return why a string is not public-safe, or None."""
+    if len(text) > limit:
+        return f"a string longer than {limit} characters"
+    if any(not (" " <= character <= "~") or character == "\\" for character in text):
+        return "a control, non-ASCII, or backslash character"
+    stripped = PUBLIC_URL.sub("", text)
+    for reason, pattern in UNSAFE_TEXT:
+        if pattern.search(stripped):
+            return reason
+    return None
+
+
+def public_findings(value, where="$"):
+    """Yield (location, reason) for every value of a JSON record that is not public-safe."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            reason = unsafe_reason(key, 100) if isinstance(key, str) else "a non-string key"
+            if reason:
+                yield f"{where} key", reason
+            yield from public_findings(item, f"{where}.{key}" if not reason else f"{where}.<key>")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from public_findings(item, f"{where}[{index}]")
+    elif isinstance(value, str):
+        reason = unsafe_reason(value)
+        if reason:
+            yield where, reason
+    elif value is not None and not isinstance(value, (bool, int, float)):
+        yield where, "a value that is not JSON"
+
+
+def redact(value):
+    """Replace every string that is not public-safe; the publisher's own receipts pass through this."""
+    if isinstance(value, dict):
+        return {(key if not unsafe_reason(key, 100) else f"withheld-{index}"): redact(item)
+                for index, (key, item) in enumerate(value.items())}
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    if isinstance(value, str) and unsafe_reason(value):
+        return "withheld: not public-safe"
+    return value
+
+
+# --------------------------------------------------------------------------
+# The procedure that runs
+
+
+def run(command, what, *, env=None):
     result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if check and result.returncode != 0:
-        refuse(f"command failed ({result.returncode}): {' '.join(map(str, command))}: "
-               + result.stderr.decode("utf-8", "replace").strip())
-    return result
+    if result.returncode != 0:
+        refuse(f"{what} failed (exit {result.returncode})", detail=result.stderr.decode("utf-8", "replace").strip())
+    return result.stdout.decode("utf-8", "replace").strip()
+
+
+def repository_top():
+    return run(["git", "-C", str(PUBLISHER_DIR), "rev-parse", "--show-toplevel"], "locating the checkout")
 
 
 def publisher_identity():
     """Return the clean revision the publisher and builder are committed at."""
-    git = ["git", "-C", str(PUBLISHER_DIR)]
-    top = run([*git, "rev-parse", "--show-toplevel"]).stdout.decode().strip()
-    revision = run([*git, "rev-parse", "--verify", "HEAD^{commit}"]).stdout.decode().strip()
+    top = repository_top()
+    revision = run(["git", "-C", top, "rev-parse", "--verify", "HEAD^{commit}"], "reading the checkout revision")
     for name in PUBLISHER_FILES:
-        path = (PUBLISHER_DIR / name).relative_to(top)
-        committed = run(["git", "-C", top, "cat-file", "blob", f"{revision}:{path}"]).stdout
+        path = (PUBLISHER_DIR / name).relative_to(top).as_posix()
+        committed = subprocess.run(["git", "-C", top, "cat-file", "blob", f"{revision}:{path}"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
         require((PUBLISHER_DIR / name).read_bytes() == committed,
                 f"publisher file {path} differs from revision {revision}; run only committed, reviewed source")
     return revision
+
+
+def workflows_tree(top, commit):
+    result = subprocess.run(["git", "-C", top, "rev-parse", "--verify", "--quiet", f"{commit}:{WORKFLOWS_DIR}"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return result.stdout.decode().strip() or None
+
+
+def check_workflows(candidate, revision):
+    """Refuse a candidate whose workflow files differ from the dispatched main revision's."""
+    top = repository_top()
+    base = os.environ.get("GITHUB_SHA") or revision
+    require(HEX40.fullmatch(base or "") is not None, "GITHUB_SHA is not a full commit ID")
+    for commit, what in ((candidate, "the candidate"), (base, "the dispatched revision")):
+        present = subprocess.run(["git", "-C", top, "cat-file", "-e", f"{commit}^{{commit}}"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0
+        require(present, f"{what} {commit} is not in this checkout",
+                "Fetch the repository's branches (the workflow checks out full history), then run again.")
+    trees = {"candidate": workflows_tree(top, candidate), "dispatched": workflows_tree(top, base)}
+    require(trees["candidate"] == trees["dispatched"],
+            f"the candidate {candidate} carries other {WORKFLOWS_DIR} files than the dispatched revision {base}",
+            "Publish a candidate whose workflow files match main: the workflow token cannot update a release whose "
+            "target changes a workflow file.")
+    return {"dispatched_revision": base, "workflows_tree": trees["candidate"]}
+
+
+def loopback(url):
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def check_context(args):
+    """Write operations run only in the dispatched workflow on main; a loopback test stub is exempt."""
+    if all(loopback(url) for url in (args.api_url, args.uploads_url, args.download_base)):
+        return
+    require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_WORKFLOW_REF") == WORKFLOW_REF,
+            f"{args.command} runs only in {WORKFLOW_PATH} dispatched from main",
+            "Dispatch the workflow; run `check` and `observe` locally instead.")
 
 
 # --------------------------------------------------------------------------
@@ -152,48 +277,53 @@ def publisher_identity():
 
 def extract_unit(archive, destination):
     """Extract a flat tar of regular files; refuse links, directories, and unsafe names."""
+    safe = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
     try:
         with tarfile.open(archive, "r:") as tar:
             members = tar.getmembers()
             names = [member.name for member in members]
-            require(len(names) == len(set(names)), "unit archive repeats an entry")
+            require(len(names) == len(set(names)), "the unit archive repeats an entry")
             for member in members:
-                require(member.isfile() and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", member.name) is not None,
-                        f"unit archive entry {member.name!r} is not a plain top-level file")
+                require(member.isfile() and safe.fullmatch(member.name) is not None,
+                        f"unit archive entry {member.name!r} is not a plain top-level file"
+                        if safe.fullmatch(member.name) else "a unit archive entry is not a plain top-level file")
             for member in members:
                 source = tar.extractfile(member)
+                assert source is not None
                 target = Path(destination) / member.name
                 with open(target, "xb") as handle:
                     shutil.copyfileobj(source, handle)
                 os.chmod(target, 0o755 if member.mode & 0o100 else 0o644)
     except (OSError, tarfile.TarError) as error:
-        refuse(f"cannot read the unit archive: {error}")
+        refuse(f"cannot read the unit archive ({type(error).__name__})", detail=str(error))
 
 
-def load_unit(builder, unit_dir, reviewed_sha256, repository):
+def load_unit(unit_dir, reviewed_sha256, repository):
     """Validate the unit against its reviewed digest and the builder; return (manifest, digest)."""
     require(isinstance(reviewed_sha256, str) and HEX64.fullmatch(reviewed_sha256) is not None,
             "the reviewed manifest digest must be 64 lowercase hex characters")
-    require(repository == REPOSITORY, f"this publisher serves only {REPOSITORY}, not {repository!r}")
-    path = Path(unit_dir) / MANIFEST_NAME
+    require(repository == REPOSITORY, f"this publisher serves only {REPOSITORY}")
     try:
-        data = path.read_bytes()
+        data = (Path(unit_dir) / MANIFEST_NAME).read_bytes()
     except OSError as error:
-        refuse(f"cannot read the release manifest: {error}")
+        refuse(f"cannot read the release manifest ({type(error).__name__})", detail=str(error))
     digest = sha256_bytes(data)
     require(digest == reviewed_sha256,
             f"release manifest digest {digest} differs from the reviewed digest {reviewed_sha256}")
     try:
-        manifest = builder.load_json_bytes(data, "release manifest")
-        builder.validate_manifest(manifest)
-        builder.verify_outputs(manifest, unit_dir)
-    except builder.Refusal as error:
-        refuse(f"the builder refuses the unit: {error}")
+        manifest = BUILDER.load_json_bytes(data, "release manifest")
+        BUILDER.validate_manifest(manifest)
+        BUILDER.verify_outputs(manifest, unit_dir)
+    except BUILDER.Refusal as error:
+        first = str(error).splitlines()[0] if str(error) else ""
+        message = first if first and not unsafe_reason(first) and not first.startswith("command failed") else \
+            "a verification step failed"
+        refuse(f"the builder refuses the unit: {message}", detail=str(error))
     require(manifest["allocation"]["synthetic"] is False, "a synthetic unit is ineligible for publishing")
     for where, value in (("manifest", manifest["repository"]), ("publication", manifest["publication"]["repository"]),
                          ("runtime asset", manifest["runtime"]["asset"]["repository"]),
                          ("catalog", manifest["catalog"]["repository"])):
-        require(value == repository, f"{where} repository {value!r} differs from {repository}")
+        require(value == repository, f"{where} repository differs from {repository}")
     return manifest, digest
 
 
@@ -202,39 +332,74 @@ def expected_assets(manifest):
 
 
 def tag_name(manifest):
-    return "v" + manifest["allocation"]["full_version"]
+    return tag_for(manifest["allocation"]["full_version"])
 
 
 # --------------------------------------------------------------------------
 # Prerequisite receipts
 
 
-def load_receipts(paths, operation, digest):
-    """Load receipts, require the operation's set, and return (by requirement, evidence list)."""
-    found, evidence = {}, []
-    for path in paths:
+def receipt_inputs(args):
+    """Return the bytes of every receipt this run takes, each exactly once.
+
+    `--receipt` names a file. `--receipt-sha256` names a receipt by digest; the publisher finds the file with that
+    digest under the `--receipt-dir` directories (the unit artifact and earlier runs' receipt artifacts) and
+    ignores every other file there.
+    """
+    found = []
+    for path in args.receipt:
         try:
-            data = Path(path).read_bytes()
+            found.append(Path(path).read_bytes())
         except OSError as error:
-            refuse(f"cannot read receipt {path}: {error}")
-        receipt = strict_json(data, f"receipt {path}")
+            refuse(f"cannot read a receipt file ({type(error).__name__})", detail=str(error))
+    if args.receipt_sha256:
+        require(args.receipt_dir, "--receipt-sha256 needs at least one --receipt-dir to read the receipts from")
+        pool = {}
+        for directory in args.receipt_dir:
+            for path in sorted(Path(directory).rglob("*.json")):
+                if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_RECEIPT_BYTES:
+                    continue
+                data = path.read_bytes()
+                pool.setdefault(sha256_bytes(data), data)
+        for digest in args.receipt_sha256:
+            require(HEX64.fullmatch(digest) is not None, "each receipt digest must be 64 lowercase hex characters")
+            require(digest in pool, f"no supplied receipt has the digest {digest}",
+                    "Name the run whose artifact holds the receipt, or correct the digest.")
+            found.append(pool[digest])
+    digests = [sha256_bytes(data) for data in found]
+    require(len(digests) == len(set(digests)), "a receipt is supplied twice")
+    return found
+
+
+def load_receipts(blobs, operation, digest):
+    """Load receipts, require the operation's set, and return (by requirement, evidence list)."""
+    required = OPERATIONS[operation].receipts
+    found, evidence = {}, []
+    for data in blobs:
+        label = f"receipt {sha256_bytes(data)[:12]}"
+        require(len(data) <= MAX_RECEIPT_BYTES, f"{label} is larger than {MAX_RECEIPT_BYTES} bytes")
+        receipt = strict_json(data, label)
         require(isinstance(receipt, dict) and set(receipt) == set(RECEIPT_KEYS),
-                f"receipt {path} must hold exactly {list(RECEIPT_KEYS)}")
-        require(receipt["schema"] == RECEIPT_SCHEMA, f"receipt {path} has another schema")
-        require(receipt["status"] in STATUSES, f"receipt {path} has an unknown status {receipt['status']!r}")
+                f"{label} must hold exactly {list(RECEIPT_KEYS)}")
+        for where, reason in public_findings(receipt):
+            refuse(f"{label} is not public-safe: {reason} at {where}",
+                   "A receipt that a workflow reads is public: keep account data, host paths, and other private "
+                   "content in a restricted record that the receipt names by digest.")
+        require(receipt["schema"] == RECEIPT_SCHEMA, f"{label} has another schema")
+        require(receipt["status"] in STATUSES, f"{label} has an unknown status")
         for key in ("kind", "procedure_revision", "observed_at", "next_action"):
-            require(isinstance(receipt[key], str), f"receipt {path} {key} must be a string")
+            require(isinstance(receipt[key], str), f"{label} {key} must be a string")
         for key in ("invocation", "identities", "observations"):
-            require(isinstance(receipt[key], dict), f"receipt {path} {key} must be an object")
+            require(isinstance(receipt[key], dict), f"{label} {key} must be an object")
         for key in ("evidence", "prerequisite_receipts", "limitations"):
-            require(isinstance(receipt[key], list), f"receipt {path} {key} must be a list")
+            require(isinstance(receipt[key], list), f"{label} {key} must be a list")
         route = receipt["identities"].get("route") if receipt["kind"] == "route" else None
         key = (receipt["kind"], route)
-        require(key not in found, f"more than one {receipt['kind']} receipt{' for ' + route if route else ''}")
+        require(key not in found, f"more than one {receipt['kind']} receipt{' for ' + str(route) if route else ''}")
         found[key] = receipt
         evidence.append({"kind": receipt["kind"], "route": route, "status": receipt["status"],
                          "sha256": sha256_bytes(data)})
-    for kind, route in REQUIRED_RECEIPTS[operation]:
+    for kind, route in required:
         what = f"{kind} receipt{' for route ' + route if route else ''}"
         receipt = found.get((kind, route))
         require(receipt is not None, f"{operation} requires a passing {what}",
@@ -244,7 +409,7 @@ def load_receipts(paths, operation, digest):
         require(receipt["status"] == "pass", f"the {what} status is {receipt['status']!r}, not 'pass'",
                 f"Resolve the {what} first: a failed or unknown result (an account partial write included) "
                 "withholds this operation until a passing receipt replaces it.")
-    extra = set(found) - set(REQUIRED_RECEIPTS[operation])
+    extra = set(found) - set(required)
     require(not extra, f"{operation} takes no {sorted(kind for kind, _ in extra)} receipt")
     return found, evidence
 
@@ -255,14 +420,8 @@ def load_receipts(paths, operation, digest):
 
 def check_url(url, what):
     parts = urllib.parse.urlsplit(url)
-    host = parts.hostname or ""
-    loopback = host == "localhost"
-    try:
-        loopback = loopback or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        pass
-    require(parts.scheme == "https" or (parts.scheme == "http" and loopback),
-            f"{what} must use HTTPS (plain HTTP only for a loopback test stub): {url}")
+    require(parts.scheme == "https" or (parts.scheme == "http" and loopback(url)),
+            f"{what} must use HTTPS (plain HTTP only for a loopback test stub)")
     return parts
 
 
@@ -276,17 +435,23 @@ class GitHub:
 
     def __init__(self, repository, token, api=DEFAULT_API, uploads=DEFAULT_UPLOADS, downloads=DEFAULT_DOWNLOADS,
                  timeout=120):
-        for url, what in ((api, "API URL"), (uploads, "uploads URL"), (downloads, "download base")):
+        for url, what in ((api, "the API URL"), (uploads, "the uploads URL"), (downloads, "the download base")):
             check_url(url, what)
         self.repository, self.token, self.timeout = repository, token, timeout
         self.api, self.uploads, self.downloads = api.rstrip("/"), uploads.rstrip("/"), downloads.rstrip("/")
         self.opener = urllib.request.build_opener(NoRedirect)
 
+    def label(self, url):
+        """Name a request by its path within this repository: public-safe, and the same for any host."""
+        path = urllib.parse.urlsplit(url).path
+        index = path.find(f"/{self.repository}/")
+        return path[index + len(self.repository) + 2:] if index >= 0 else "a redirected location"
+
     def _send(self, method, url, body=None, headers=None, auth=True):
         """Return (status, headers, body); follow GET redirects, dropping authorization off the original host."""
         origin = urllib.parse.urlsplit(url).netloc
         for _ in range(6):
-            check_url(url, "request URL")
+            check_url(url, "a request URL")
             request = urllib.request.Request(url, data=body, method=method)
             request.add_header("User-Agent", USER_AGENT)
             request.add_header("X-GitHub-Api-Version", "2022-11-28")
@@ -304,18 +469,31 @@ class GitHub:
                     url = urllib.parse.urljoin(url, error.headers["Location"])
                     continue
                 return error.code, error.headers, payload
-        raise ApiError(method, url, 310, b"too many redirects")
+        raise ApiError(method, self.label(url), 310, b"too many redirects")
 
     def _call(self, method, url, body=None, headers=None, auth=True, write=False):
         try:
             status, response_headers, payload = self._send(method, url, body, headers, auth)
         except (OSError, http.client.HTTPException, socket.timeout) as error:
             if write:
-                raise UnknownOutcome(f"{method} {url}: {type(error).__name__}: {error}") from None
-            raise ApiError(method, url, 0, str(error).encode()) from None
+                raise UnknownOutcome(f"{method} {self.label(url)}: {type(error).__name__}") from None
+            raise ApiError(method, self.label(url), 0, str(error).encode()) from None
         if write and (status >= 500 or status in (408, 429)):
-            raise UnknownOutcome(f"{method} {url} returned HTTP {status}")
+            raise UnknownOutcome(f"{method} {self.label(url)} returned HTTP {status}")
         return status, response_headers, payload
+
+    def _write(self, method, url, body, headers, expected):
+        status, _, payload = self._call(method, url, body, headers, write=True)
+        if status != expected:
+            raise ApiError(method, self.label(url), status, payload)
+        try:
+            result = strict_json(payload, f"the {method} response")
+        except Stop:
+            result = None
+        if not isinstance(result, dict):
+            # The write was accepted but its answer cannot be read: treat it as unknown and read it back.
+            raise UnknownOutcome(f"{method} {self.label(url)} returned an unreadable HTTP {status} body")
+        return result
 
     def _repo(self, path):
         return f"{self.api}/repos/{self.repository}{path}"
@@ -326,14 +504,14 @@ class GitHub:
         if status == 404 and absent_ok:
             return None
         if status != 200:
-            raise ApiError("GET", url, status, payload)
-        return strict_json(payload, f"GET {url}")
+            raise ApiError("GET", self.label(url), status, payload)
+        return strict_json(payload, f"GET {self.label(url)}")
 
     def paged(self, path):
         items, page = [], 1
         while True:
             batch = self.get_json(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
-            require(isinstance(batch, list), f"GET {path} did not return a list")
+            require(isinstance(batch, list), f"GET {path.lstrip('/')} did not return a list")
             items.extend(batch)
             if len(batch) < 100:
                 return items
@@ -360,7 +538,7 @@ class GitHub:
         ref = self.get_json(f"/git/ref/tags/{urllib.parse.quote(tag, safe='')}", absent_ok=True)
         if ref is None:
             return None
-        require(isinstance(ref, dict) and ref.get("ref") == f"refs/tags/{tag}", f"tag ref lookup returned {ref!r}")
+        require(isinstance(ref, dict) and ref.get("ref") == f"refs/tags/{tag}", f"the lookup of tag {tag} failed")
         obj = ref.get("object") or {}
         result = {"tag_object": obj.get("sha"), "tag_object_type": obj.get("type")}
         kind, sha = obj.get("type"), obj.get("sha")
@@ -375,38 +553,24 @@ class GitHub:
         return result
 
     def create_release(self, payload):
-        url = self._repo("/releases")
-        status, _, body = self._call("POST", url, json.dumps(payload).encode(),
-                                     {"Accept": "application/vnd.github+json", "Content-Type": "application/json"},
-                                     write=True)
-        if status != 201:
-            raise ApiError("POST", url, status, body)
-        return strict_json(body, "created release")
+        return self._write("POST", self._repo("/releases"), json.dumps(payload).encode(),
+                           {"Accept": "application/vnd.github+json", "Content-Type": "application/json"}, 201)
 
     def update_release(self, release_id, payload):
-        url = self._repo(f"/releases/{release_id}")
-        status, _, body = self._call("PATCH", url, json.dumps(payload).encode(),
-                                     {"Accept": "application/vnd.github+json", "Content-Type": "application/json"},
-                                     write=True)
-        if status != 200:
-            raise ApiError("PATCH", url, status, body)
-        return strict_json(body, "updated release")
+        return self._write("PATCH", self._repo(f"/releases/{release_id}"), json.dumps(payload).encode(),
+                           {"Accept": "application/vnd.github+json", "Content-Type": "application/json"}, 200)
 
     def upload_asset(self, release_id, name, data, content_type):
         url = (f"{self.uploads}/repos/{self.repository}/releases/{release_id}/assets"
                f"?name={urllib.parse.quote(name, safe='')}")
-        status, _, body = self._call("POST", url, data,
-                                     {"Accept": "application/vnd.github+json", "Content-Type": content_type},
-                                     write=True)
-        if status != 201:
-            raise ApiError("POST", url, status, body)
-        return strict_json(body, "uploaded asset")
+        return self._write("POST", url, data, {"Accept": "application/vnd.github+json", "Content-Type": content_type},
+                           201)
 
     def asset_bytes(self, asset_id):
         url = self._repo(f"/releases/assets/{asset_id}")
         status, _, payload = self._call("GET", url, headers={"Accept": "application/octet-stream"})
         if status != 200:
-            raise ApiError("GET", url, status, payload)
+            raise ApiError("GET", self.label(url), status, payload)
         return payload
 
     def public_bytes(self, tag, name):
@@ -425,6 +589,15 @@ def readback(read, settled):
         time.sleep(READBACK_DELAY)
         value = read()
     return value
+
+
+def resolve(read, settled, message, next_action):
+    """Read back an unknown write; a failed read leaves the outcome unknown, never fail or refused."""
+    try:
+        return readback(read, settled)
+    except (ApiError, Stop) as error:
+        raise Stop("unknown", f"{message}, and reading it back failed: {error}", next_action,
+                   getattr(error, "detail", None)) from None
 
 
 # --------------------------------------------------------------------------
@@ -450,10 +623,10 @@ def check_tag(gh, manifest, observations):
     return observed
 
 
-def check_release(release, manifest, draft, digest_note=None):
+def check_release(release, manifest, draft):
     tag = tag_name(manifest)
     candidate = manifest["candidate_commit"]
-    require(release.get("tag_name") == tag, f"release {release.get('id')} names tag {release.get('tag_name')!r}")
+    require(release.get("tag_name") == tag, f"release {release.get('id')} names another tag")
     require(release.get("prerelease") is False, f"release {release.get('id')} is a prerelease")
     if draft:
         require(release.get("draft") is True, f"release {release.get('id')} for {tag} is already published",
@@ -484,11 +657,11 @@ def verify_asset(gh, asset, expected):
     return None
 
 
-def classify_assets(gh, assets, manifest):
+def verify_release_assets(gh, release_id, manifest):
     """Return ({name: verified asset}, missing names); refuse anything unapproved, incomplete, or different."""
     expected = expected_assets(manifest)
     present = {}
-    for asset in assets:
+    for asset in gh.release_assets(release_id):
         name = asset.get("name")
         require(name not in present, f"the release holds asset {name!r} twice")
         require(name in expected, f"the release holds unapproved asset {name!r} ({describe_asset(asset)})",
@@ -502,18 +675,28 @@ def classify_assets(gh, assets, manifest):
     return present, sorted(set(expected) - set(present))
 
 
-def verify_release_assets(gh, release_id, manifest):
-    assets = gh.release_assets(release_id)
-    present, missing = classify_assets(gh, assets, manifest)
-    return present, missing
+def receipted_release(gh, manifest, release_id, draft):
+    """Require that exactly the receipted release names the tag, in the given state, with every approved asset."""
+    tag = tag_name(manifest)
+    releases = gh.releases_for_tag(tag)
+    ids = [release.get("id") for release in releases]
+    require(ids == [release_id], f"the releases naming {tag} are {ids}, not exactly the receipted {release_id}",
+            "Reconcile the releases for this tag before continuing.")
+    release = releases[0]
+    check_release(release, manifest, draft=draft)
+    present, missing = verify_release_assets(gh, release_id, manifest)
+    require(not missing, f"release {release_id} lacks {missing}", "Stage the missing assets first.")
+    return release, present
 
 
 # --------------------------------------------------------------------------
 # Receipts
 
 
-class Run:
+class Record:
     """Collects the receipt for one operation."""
+
+    WROTE = ("sent", "applied", "unknown", "visible")
 
     def __init__(self, operation, kind, args):
         self.operation, self.kind = operation, kind
@@ -533,10 +716,20 @@ class Run:
         }
 
     def effect(self, action, **details):
-        self.observations["effects"].append({"action": action, **details})
+        entry = {"action": action, **details}
+        self.observations["effects"].append(entry)
+        return entry
+
+    def write(self, action, **details):
+        """Record a write before sending it, so an interrupted run still names it."""
+        return self.effect(action, outcome="sent", **details)
+
+    @property
+    def wrote(self):
+        return any(entry.get("outcome") in self.WROTE for entry in self.observations["effects"])
 
     def receipt(self, status, next_action):
-        return {
+        return redact({
             "schema": RECEIPT_SCHEMA,
             "kind": self.kind,
             "status": status,
@@ -550,7 +743,17 @@ class Run:
             "observations": self.observations,
             "limitations": self.limitations,
             "next_action": next_action,
-        }
+        })
+
+
+class Context(typing.NamedTuple):
+    unit: Path
+    manifest: dict
+    digest: str
+    receipts: dict
+    evidence: list
+    revision: str
+    workflows: dict
 
 
 def unit_directory(args, scratch):
@@ -562,25 +765,35 @@ def unit_directory(args, scratch):
     return Path(args.unit)
 
 
+def prepare(args, operation, scratch):
+    """The validation every operation and `check` share, before any request or write."""
+    revision = publisher_identity()
+    unit = unit_directory(args, scratch)
+    manifest, digest = load_unit(unit, args.manifest_sha256, args.repository)
+    workflows = check_workflows(manifest["candidate_commit"], revision)
+    receipts, evidence = load_receipts(receipt_inputs(args), operation, digest)
+    return Context(unit, manifest, digest, receipts, evidence, revision, workflows)
+
+
 def github_for(args):
     token = os.environ.get("GITHUB_TOKEN", "")
     require(token, "GITHUB_TOKEN must hold a token that can read draft releases")
     return GitHub(args.repository, token, args.api_url, args.uploads_url, args.download_base)
 
 
+def common_identities(ctx, args):
+    manifest = ctx.manifest
+    return {"repository": args.repository, "tag_ref": f"refs/tags/{tag_name(manifest)}",
+            "source_commit": manifest["candidate_commit"], "full_version": manifest["allocation"]["full_version"]}
+
+
 # --------------------------------------------------------------------------
 # stage
 
 
-def stage(args, record, builder, scratch):
-    gh = github_for(args)
-    unit = unit_directory(args, scratch)
-    manifest, digest = load_unit(builder, unit, args.manifest_sha256, args.repository)
-    receipts, record.prerequisites = load_receipts(args.receipt, "stage", digest)
-    record.evidence.append({"name": MANIFEST_NAME, "sha256": digest})
+def stage(ctx, record, gh, args):
+    manifest, digest, unit = ctx.manifest, ctx.digest, ctx.unit
     tag, candidate = tag_name(manifest), manifest["candidate_commit"]
-    record.identities.update({"repository": args.repository, "tag_ref": f"refs/tags/{tag}", "source_commit": candidate,
-                              "full_version": manifest["allocation"]["full_version"]})
     record.limitations += [
         "A draft receipt covers the draft's provider state and authenticated retrieval only; native, route, "
         "and public-download evidence remain separate.",
@@ -608,18 +821,26 @@ def stage(args, record, builder, scratch):
         payload = {"tag_name": tag, "target_commitish": candidate, "name": tag, "draft": True, "prerelease": False,
                    "body": (f"computer-use-linux {manifest['allocation']['full_version']} (KDE Wayland x86_64).\n\n"
                             f"Release-unit manifest SHA-256: `{digest}`\nSource commit: `{candidate}`\n")}
+        entry = record.write("create-draft")
         try:
             created = gh.create_release(payload)
-            record.effect("create-draft", release_id=created.get("id"), outcome="applied")
+            entry.update(outcome="applied", release_id=created.get("id"))
         except UnknownOutcome as error:
-            record.effect("create-draft", outcome="unknown", error=str(error))
-            found = readback(lambda: gh.releases_for_tag(tag), lambda value: len(value) > 0)
+            entry.update(outcome="unknown", error=str(error))
+            found = resolve(lambda: gh.releases_for_tag(tag), lambda value: len(value) > 0,
+                            f"draft creation for {tag} has an unknown outcome",
+                            "Read the releases for this tag back before any further write.")
             if not found:
-                raise Stop("unknown", f"draft creation for {tag} has an unknown outcome, and no release is visible: "
-                           f"{error}", "Read the releases for this tag back again before any further write; "
-                           "stage again only once no release for the tag is visible.") from None
+                raise Stop("unknown", f"draft creation for {tag} has an unknown outcome, and no release is visible",
+                           "Read the releases for this tag back again before any further write; stage again only "
+                           "once no release for the tag is visible.") from None
             created = found[0]
-            record.effect("create-draft-readback", release_id=created.get("id"), outcome="applied")
+            record.effect("create-draft-readback", release_id=created.get("id"), outcome="visible")
+        except ApiError as error:
+            entry.update(outcome="rejected", error=str(error))
+            raise Stop("refused", f"the provider rejected draft creation: {error}",
+                       "Read the releases back with `observe` and reconcile before staging again.",
+                       error.detail) from None
         settled = readback(lambda: gh.releases_for_tag(tag), lambda value: len(value) >= 1)
         ids = [item.get("id") for item in settled]
         if ids != [created.get("id")]:
@@ -645,21 +866,24 @@ def stage(args, record, builder, scratch):
             record.effect("upload", name=name, outcome="present-before-write")
             continue
         data = (unit / name).read_bytes()
+        entry = record.write("upload", name=name)
         try:
             gh.upload_asset(release_id, name, data, CONTENT_TYPES[expected[name]["role"]])
-            record.effect("upload", name=name, outcome="applied")
+            entry["outcome"] = "applied"
         except UnknownOutcome as error:
-            record.effect("upload", name=name, outcome="unknown", error=str(error))
-            assets = readback(lambda: gh.release_assets(release_id),
-                              lambda value: any(asset.get("name") == name for asset in value))
+            entry.update(outcome="unknown", error=str(error))
+            assets = resolve(lambda: gh.release_assets(release_id),
+                             lambda value: any(asset.get("name") == name for asset in value),
+                             f"the upload of {name} has an unknown outcome",
+                             "Read the draft's assets back before any further write.")
             if not any(asset.get("name") == name for asset in assets):
-                raise Stop("unknown", f"the upload of {name} has an unknown outcome and the asset is not visible: "
-                           f"{error}", "Read the draft's assets back again; stage again only once the asset's "
-                           "absence is confirmed.") from None
+                raise Stop("unknown", f"the upload of {name} has an unknown outcome and the asset is not visible",
+                           "Read the draft's assets back again; stage again only once the asset's absence is "
+                           "confirmed.") from None
             record.effect("upload-readback", name=name, outcome="visible")
         except ApiError as error:
             # A rejected upload (for example a name a competing writer took) wrote nothing; the readback decides.
-            record.effect("upload", name=name, outcome="rejected", error=str(error))
+            entry.update(outcome="rejected", error=str(error))
 
     release = gh.release(release_id)
     require(release is not None, f"draft {release_id} disappeared during staging")
@@ -674,8 +898,8 @@ def stage(args, record, builder, scratch):
                    "Reconcile the competing releases.")
     record.identities["tag"] = check_tag(gh, manifest, record.observations)
     record.identities["assets"] = [describe_asset(present[name]) for name in sorted(present)]
-    record.observations.update({"release_state": "draft", "authenticated_retrieval": "every asset's bytes match the "
-                                "manifest", "construction_receipt": receipts[("construction", None)]["status"]})
+    record.observations.update({"release_state": "draft",
+                                "authenticated_retrieval": "every asset's bytes match the manifest"})
     return "pass", "Qualify the draft assets (native and both routes) before publish."
 
 
@@ -683,70 +907,67 @@ def stage(args, record, builder, scratch):
 # publish
 
 
-def published_release(gh, manifest, release_id, draft):
-    tag = tag_name(manifest)
-    releases = gh.releases_for_tag(tag)
-    ids = [release.get("id") for release in releases]
-    require(ids == [release_id], f"the releases naming {tag} are {ids}, not exactly the receipted {release_id}",
-            "Reconcile the releases for this tag before continuing.")
-    release = releases[0]
-    check_release(release, manifest, draft=draft)
-    present, missing = verify_release_assets(gh, release_id, manifest)
-    require(not missing, f"release {release_id} lacks {missing}", "Stage the missing assets first.")
-    return release, present
-
-
-def publish(args, record, builder, scratch):
-    gh = github_for(args)
-    unit = unit_directory(args, scratch)
-    manifest, digest = load_unit(builder, unit, args.manifest_sha256, args.repository)
-    receipts, record.prerequisites = load_receipts(args.receipt, "publish", digest)
-    record.evidence.append({"name": MANIFEST_NAME, "sha256": digest})
+def publish(ctx, record, gh, args):
+    manifest = ctx.manifest
     tag, candidate = tag_name(manifest), manifest["candidate_commit"]
-    release_id = receipts[("draft", None)]["identities"].get("release_id")
+    draft = ctx.receipts[("draft", None)]["identities"]
+    release_id, receipted = draft.get("release_id"), draft.get("assets")
     require(type(release_id) is int and release_id > 0, "the draft receipt binds no release_id")
-    record.identities.update({"repository": args.repository, "tag_ref": f"refs/tags/{tag}", "source_commit": candidate,
-                              "release_id": release_id})
+    require(isinstance(receipted, list) and receipted, "the draft receipt binds no assets")
+    record.identities["release_id"] = release_id
     record.limitations += [
         "Latest selection is observed through the provider's latest-release endpoint.",
         "Publication does not prove anonymous public download; a public-download receipt must follow.",
     ]
     check_tag(gh, manifest, record.observations)
-    _, before = published_release(gh, manifest, release_id, draft=True)
-    asset_ids = {name: asset["id"] for name, asset in before.items()}
-    try:
-        gh.update_release(release_id, {"draft": False, "make_latest": "false"})
-        record.effect("publish", release_id=release_id, outcome="applied")
-    except UnknownOutcome as error:
-        record.effect("publish", release_id=release_id, outcome="unknown", error=str(error))
-        observed = readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is False)
-        if not observed or observed.get("draft") is not False:
-            raise Stop("unknown", f"publishing release {release_id} has an unknown outcome and it still reads as a "
-                       f"draft: {error}", "Read the release back again; publish again only once it is confirmed "
-                       "to be an unchanged draft.") from None
-    except ApiError as error:
-        raise Stop("refused", f"the provider rejected publication: {error}",
-                   "Read the release back and reconcile before publishing again.") from None
+    releases = gh.releases_for_tag(tag)
+    already = len(releases) == 1 and releases[0].get("id") == release_id and releases[0].get("draft") is False
+    if already:
+        # An earlier run published this release; verify it, write nothing.
+        record.effect("publish", release_id=release_id, outcome="already-published")
+    else:
+        _, before = receipted_release(gh, manifest, release_id, draft=True)
+        require([describe_asset(before[name]) for name in sorted(before)] == receipted,
+                f"draft {release_id} no longer holds the receipted assets", "Stage again and requalify the draft.")
+        entry = record.write("publish", release_id=release_id)
+        try:
+            gh.update_release(release_id, {"draft": False, "make_latest": "false"})
+            entry["outcome"] = "applied"
+        except UnknownOutcome as error:
+            entry.update(outcome="unknown", error=str(error))
+            observed = resolve(lambda: gh.release(release_id), lambda value: value and value.get("draft") is False,
+                               f"publishing release {release_id} has an unknown outcome",
+                               "Read the release back before any further write.")
+            if not observed or observed.get("draft") is not False:
+                raise Stop("unknown", f"publishing release {release_id} has an unknown outcome and it still reads "
+                           "as a draft", "Read the release back again; publish again only once it is confirmed to "
+                           "be an unchanged draft.") from None
+        except ApiError as error:
+            entry.update(outcome="rejected", error=str(error))
+            raise Stop("refused", f"the provider rejected publication: {error}",
+                       "Read the release back and reconcile before publishing again.", error.detail) from None
+    # After a write, a state that contradicts it is a failure; on a verify-only rerun, a refusal.
+    failed = "refused" if already else "fail"
     readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is False)
     try:
-        release, after = published_release(gh, manifest, release_id, draft=False)
+        _, after = receipted_release(gh, manifest, release_id, draft=False)
     except Stop as stop:
-        raise Stop("fail", f"after publication: {stop}", stop.next_action) from None
-    if {name: asset["id"] for name, asset in after.items()} != asset_ids:
-        raise Stop("fail", "the published release's assets are not the staged assets",
+        raise Stop(failed, f"after publication: {stop}", stop.next_action) from None
+    if [describe_asset(after[name]) for name in sorted(after)] != receipted:
+        raise Stop(failed, "the published release's assets are not the receipted draft's assets",
                    "Reconcile the exposed assets; publication must keep the draft's assets unchanged.")
     observed_tag = readback(lambda: gh.tag(tag), lambda value: value is not None)
     if observed_tag is None or observed_tag["commit"] != candidate:
-        raise Stop("fail", f"after publication, tag {tag} reads as {observed_tag}, not the candidate {candidate}",
+        raise Stop(failed, f"after publication, tag {tag} reads as {observed_tag}, not the candidate {candidate}",
                    "Reconcile the tag; promotion is withheld.")
     latest = gh.latest_release_id()
-    record.observations.update({"release_state": "published", "latest_release_id": latest,
-                                "assets_unchanged": True, "draft_receipt_release_id": release_id})
+    record.observations.update({"release_state": "published", "latest_release_id": latest, "assets_unchanged": True})
     record.identities.update({"tag_object": observed_tag["tag_object"], "tag_object_type": observed_tag["tag_object_type"],
-                              "assets": [describe_asset(after[name]) for name in sorted(after)]})
+                              "assets": receipted})
     if latest == release_id:
-        raise Stop("fail", f"GitHub selects release {release_id} as latest while public-download checks are open",
-                   "Clear latest selection for this release by hand, then record the public-download receipt.")
+        raise Stop(failed, f"GitHub selects release {release_id} as latest while public-download checks are open",
+                   "Clear latest selection for this release (mark another release latest), then dispatch publish "
+                   "again: it verifies the published release without writing and records the publication receipt.")
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
 
 
@@ -754,10 +975,8 @@ def publish(args, record, builder, scratch):
 # promote
 
 
-def isolated_git_env(home, token=None):
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0",
-           "LC_ALL": "C", "TZ": "UTC"}
+def git_env(home, token=None):
+    env = {**BUILDER.isolated_git_env(home), "GIT_TERMINAL_PROMPT": "0"}
     if token:
         credential = base64.b64encode(f"x-access-token:{token}".encode()).decode()
         env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
@@ -766,7 +985,7 @@ def isolated_git_env(home, token=None):
 
 
 def git_command(command, env):
-    """Run one Git command; a test may replace this indirection to interleave a competing writer."""
+    """Run one remote Git command; a test may replace this indirection to interleave a competing writer."""
     return subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
@@ -776,7 +995,7 @@ GIT = git_command
 def remote_ref(remote, env):
     result = GIT(["git", "ls-remote", "--refs", remote, STABLE_REF], env)
     if result.returncode != 0:
-        raise ApiError("ls-remote", remote, result.returncode, result.stderr)
+        raise ApiError("git ls-remote", STABLE_REF, result.returncode, result.stderr, unit="exit")
     lines = [line.split("\t") for line in result.stdout.decode().splitlines() if line]
     matches = [sha for sha, ref in lines if ref == STABLE_REF]
     require(len(matches) <= 1, f"{STABLE_REF} is listed more than once")
@@ -785,28 +1004,61 @@ def remote_ref(remote, env):
 
 def check_remote(remote, repository):
     if remote.startswith("https://"):
-        require(remote == f"https://github.com/{repository}.git", f"the Git remote must be the repository: {remote}")
+        require(remote == f"https://github.com/{repository}.git", "the Git remote must be the repository")
     else:
-        require(Path(remote).is_absolute(), f"a non-HTTPS Git remote must be an absolute local path: {remote}")
+        require(Path(remote).is_absolute(), "a non-HTTPS Git remote must be an absolute local path (a test remote)")
 
 
-def promote(args, record, builder, scratch):
-    gh = github_for(args)
-    unit = unit_directory(args, scratch)
-    manifest, digest = load_unit(builder, unit, args.manifest_sha256, args.repository)
-    receipts, record.prerequisites = load_receipts(args.receipt, "promote", digest)
-    record.evidence.append({"name": MANIFEST_NAME, "sha256": digest})
+def promotion_commit(work, env, catalog_commit, preimage, full_version):
+    """Return the deterministic commit that holds the catalog tree on top of the preimage.
+
+    The identity, dates, and message are fixed by the catalog commit and the preimage, so every run derives the same
+    commit. With no preimage, the catalog commit itself is promoted.
+    """
+    if preimage is None:
+        return catalog_commit
+    git = ["git", "-C", str(work)]
+    tree = run([*git, "rev-parse", f"{catalog_commit}^{{tree}}"], "reading the catalog tree", env=env)
+    stamp = run([*git, "show", "-s", "--format=%ct", catalog_commit], "reading the catalog date", env=env) + " +0000"
+    identity = {"GIT_AUTHOR_NAME": BUILDER.CATALOG_IDENTITY, "GIT_AUTHOR_EMAIL": BUILDER.CATALOG_EMAIL,
+                "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_NAME": BUILDER.CATALOG_IDENTITY,
+                "GIT_COMMITTER_EMAIL": BUILDER.CATALOG_EMAIL, "GIT_COMMITTER_DATE": stamp}
+    message = (f"Promote computer-use-linux {full_version} to latest-stable\n\n"
+               f"Catalog-Commit: {catalog_commit}\nPreimage: {preimage}\n")
+    result = subprocess.run([*git, "commit-tree", tree, "-p", preimage], env={**env, **identity},
+                            input=message.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        refuse("deriving the promotion commit failed", detail=result.stderr.decode("utf-8", "replace"))
+    return result.stdout.decode().strip()
+
+
+def parents(work, env, commit):
+    return run(["git", "-C", str(work), "rev-list", "--parents", "-n", "1", commit], "reading parents",
+               env=env).split()[1:]
+
+
+def fetch_stable(work, env, remote, expected):
+    """Fetch the stable ref's current commit (with its history) and require that it is `expected`."""
+    run(["git", "-C", str(work), "fetch", "--quiet", "--no-tags", remote, f"+{STABLE_REF}:refs/remotes/stable"],
+        f"fetching {STABLE_REF}", env=env)
+    fetched = run(["git", "-C", str(work), "rev-parse", "refs/remotes/stable"], "reading the fetched ref", env=env)
+    require(fetched == expected, f"{STABLE_REF} moved while it was read: a competing writer",
+            "Observe the ref again and obtain authority for its current preimage.")
+
+
+def promote(ctx, record, gh, args):
+    manifest, unit, scratch = ctx.manifest, ctx.unit, Path(args.scratch)
     remote = args.git_remote or f"https://github.com/{args.repository}.git"
     check_remote(remote, args.repository)
     preimage = args.stable_preimage
     require(preimage == "absent" or HEX40.fullmatch(preimage or "") is not None,
             "--stable-preimage must be a full commit ID or 'absent'")
     expected_pre = None if preimage == "absent" else preimage
-    tag, candidate = tag_name(manifest), manifest["candidate_commit"]
+    tag, full_version = tag_name(manifest), manifest["allocation"]["full_version"]
     catalog = manifest["catalog"]
-    release_id = receipts[("publication", None)]["identities"].get("release_id")
+    release_id = ctx.receipts[("publication", None)]["identities"].get("release_id")
     require(type(release_id) is int and release_id > 0, "the publication receipt binds no release_id")
-    record.identities.update({"repository": args.repository, "ref": STABLE_REF, "authorized_preimage": expected_pre,
+    record.identities.update({"ref": STABLE_REF, "authorized_preimage": expected_pre,
                               "catalog_commit": catalog["commit"], "catalog_tree": catalog["tree"],
                               "release_id": release_id})
     record.limitations += [
@@ -816,18 +1068,16 @@ def promote(args, record, builder, scratch):
 
     check_tag(gh, manifest, record.observations)
     require(record.observations["tag"] is not None, f"tag {tag} does not exist; publish first")
-    _, present = published_release(gh, manifest, release_id, draft=False)
+    _, present = receipted_release(gh, manifest, release_id, draft=False)
     record.observations["published_assets"] = [describe_asset(present[name]) for name in sorted(present)]
     expected = expected_assets(manifest)
     public = {}
     for name in sorted(expected):
         try:
             status, data = gh.public_bytes(tag, name)
-        except ApiError as error:
+        except ApiError:
             status, data = None, b""
-            public[name] = f"error: {error}"
-        else:
-            public[name] = status
+        public[name] = status
         require(status == 200 and sha256_bytes(data) == expected[name]["sha256"],
                 f"anonymous download of {name} failed or differs (status {status})",
                 "Promotion is withheld until ordinary public download works; record a failed public-download "
@@ -835,88 +1085,136 @@ def promote(args, record, builder, scratch):
     record.observations["anonymous_downloads"] = public
     record.observations["latest_release_id"] = gh.latest_release_id()
 
-    work = Path(scratch) / "catalog.git"
-    env = isolated_git_env(scratch, gh.token if remote.startswith("https://") else None)
-    run(["git", "init", "--quiet", "--bare", str(work)], env=env)
-    bundle = unit / f"computer-use-linux-{manifest['allocation']['full_version']}-catalog.bundle"
-    run(["git", "-C", str(work), "fetch", "--quiet", str(bundle), "refs/heads/catalog:refs/heads/catalog"], env=env)
-    commit = run(["git", "-C", str(work), "rev-parse", "refs/heads/catalog"], env=env).stdout.decode().strip()
+    work = scratch / "catalog.git"
+    env = git_env(scratch, gh.token if remote.startswith("https://") else None)
+    run(["git", "init", "--quiet", "--bare", str(work)], "creating a scratch repository", env=env)
+    bundle = unit / BUILDER.catalog_bundle_name(full_version)
+    run(["git", "-C", str(work), "fetch", "--quiet", str(bundle), "refs/heads/catalog:refs/heads/catalog"],
+        "reading the catalog bundle", env=env)
+    commit = run(["git", "-C", str(work), "rev-parse", "refs/heads/catalog"], "reading the catalog commit", env=env)
     require(commit == catalog["commit"], f"the catalog bundle holds {commit}, not {catalog['commit']}")
 
     try:
-        observed_pre = remote_ref(remote, env)
+        observed = remote_ref(remote, env)
     except ApiError as error:
-        refuse(f"cannot read {STABLE_REF}: {error}")
-    record.observations["observed_preimage"] = observed_pre
-    require(observed_pre == expected_pre,
-            f"{STABLE_REF} is {observed_pre or 'absent'}, not the authorized preimage {expected_pre or 'absent'}: "
-            "the ref is stale or a competing writer moved it", "Obtain authority for the observed preimage, "
-            "then promote again.")
-    lease = f"--force-with-lease={STABLE_REF}:{expected_pre or ''}"
-    result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", lease, remote,
-                  f"{commit}:{STABLE_REF}"], env)
-    pushed = result.returncode == 0
-    record.effect("push", ref=STABLE_REF, commit=commit, lease=expected_pre,
-                  outcome="applied" if pushed else "rejected-or-unknown",
-                  diagnostics=result.stderr.decode("utf-8", "replace").strip()[-500:])
-    try:
-        final = remote_ref(remote, env)
-    except ApiError as error:
-        raise Stop("unknown", f"cannot read {STABLE_REF} back after the push: {error}",
-                   f"Read {STABLE_REF} back before any further write.") from None
-    record.observations["final_ref"] = final
-    if final != commit:
-        if final == expected_pre and not pushed:
-            raise Stop("fail", f"the push to {STABLE_REF} was not applied; the ref still holds the preimage",
-                       "Read the diagnostics; promote again once the cause is resolved.")
-        raise Stop("fail", f"{STABLE_REF} reads {final or 'absent'} after the push, not {commit}: a competing writer",
-                   "Reconcile the stable ref; promotion is withheld.")
-    readback_repo = Path(scratch) / "readback.git"
-    run(["git", "init", "--quiet", "--bare", str(readback_repo)], env=env)
-    run(["git", "-C", str(readback_repo), "fetch", "--quiet", remote, f"{STABLE_REF}:refs/heads/readback"], env=env)
-    tree = run(["git", "-C", str(readback_repo), "rev-parse", "refs/heads/readback^{tree}"], env=env).stdout.decode()
-    fetched = run(["git", "-C", str(readback_repo), "rev-parse", "refs/heads/readback"], env=env).stdout.decode()
-    if (fetched.strip(), tree.strip()) != (commit, catalog["tree"]):
-        raise Stop("fail", f"{STABLE_REF} content reads back as {fetched.strip()} / {tree.strip()}",
+        refuse(f"cannot read {STABLE_REF}: {error}", detail=error.detail)
+    record.observations["observed_preimage"] = observed
+    stale = (f"{STABLE_REF} is {observed or 'absent'}, not the authorized preimage {expected_pre or 'absent'}: "
+             "the ref is stale or a competing writer moved it")
+    if observed is not None:
+        fetch_stable(work, env, remote, observed)
+    target = None
+    if observed == expected_pre:
+        target = promotion_commit(work, env, commit, expected_pre, full_version)
+    elif observed is not None:
+        # A rerun after an earlier promotion: the ref may already be the commit this preimage derives.
+        if expected_pre is None:
+            already = observed == commit
+        else:
+            already = parents(work, env, observed) == [expected_pre]
+            already = already and observed == promotion_commit(work, env, commit, expected_pre, full_version)
+        require(already, stale, "Obtain authority for the observed preimage, then promote again.")
+        target = observed
+    else:
+        refuse(stale, "Obtain authority for the observed preimage, then promote again.")
+    record.identities["promotion_commit"] = target
+
+    if observed == target:
+        record.effect("push", ref=STABLE_REF, commit=target, outcome="already-promoted")
+    else:
+        # A plain refspec: the server takes only a fast-forward from the observed preimage (or the creation of an
+        # absent ref), so a writer that moved the ref after the observation makes the push fail.
+        entry = record.write("push", ref=STABLE_REF, commit=target, preimage=expected_pre)
+        result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", remote,
+                      f"{target}:{STABLE_REF}"], env)
+        entry["exit"] = result.returncode
+        try:
+            final = remote_ref(remote, env)
+        except ApiError as error:
+            entry["outcome"] = "unknown"
+            raise Stop("unknown", f"cannot read {STABLE_REF} back after the push: {error}",
+                       f"Read {STABLE_REF} back before any further write.", error.detail) from None
+        record.observations["final_ref"] = final
+        if final != target:
+            if final == expected_pre and result.returncode != 0:
+                entry["outcome"] = "rejected"
+                raise Stop("fail", f"the push to {STABLE_REF} was not applied; the ref still holds the preimage",
+                           "Promote again once the cause is resolved.",
+                           result.stderr.decode("utf-8", "replace"))
+            entry["outcome"] = "rejected"
+            raise Stop("fail", f"{STABLE_REF} reads {final or 'absent'} after the push, not {target}: a competing "
+                       "writer", "Reconcile the stable ref; promotion is withheld.")
+        entry["outcome"] = "applied"
+
+    readback_repo = scratch / "readback.git"
+    run(["git", "init", "--quiet", "--bare", str(readback_repo)], "creating a scratch repository", env=env)
+    run(["git", "-C", str(readback_repo), "fetch", "--quiet", "--no-tags", remote, f"{STABLE_REF}:refs/heads/readback"],
+        f"reading {STABLE_REF} back", env=env)
+    fetched = run(["git", "-C", str(readback_repo), "rev-parse", "refs/heads/readback"], "reading back", env=env)
+    tree = run(["git", "-C", str(readback_repo), "rev-parse", "refs/heads/readback^{tree}"], "reading back", env=env)
+    parent_list = parents(readback_repo, env, fetched)
+    if (fetched, tree, parent_list) != (target, catalog["tree"], [expected_pre] if expected_pre else []):
+        raise Stop("fail", f"{STABLE_REF} reads back as {fetched} with tree {tree} and parents {parent_list}",
                    "Reconcile the stable ref.")
-    record.observations["catalog_readback"] = {"commit": commit, "tree": catalog["tree"]}
+    record.observations["stable_readback"] = {"commit": target, "tree": tree, "parents": parent_list}
     return "pass", "Record the promotion receipt; the release unit is the stable catalog."
 
 
 # --------------------------------------------------------------------------
-# observe
+# observe and check
 
 
-def observe(args, record, builder, scratch):
-    gh = github_for(args)
+def observe(args):
+    """Read the version's release destination; writes nothing."""
+    publisher_identity()
     require(args.repository == REPOSITORY, f"this publisher serves only {REPOSITORY}")
+    gh = github_for(args)
     try:
-        version = builder.parse_version(args.full_version)
-    except builder.Refusal as error:
-        refuse(str(error))
-    tag = "v" + version.group(0)
+        version = BUILDER.parse_version(args.full_version)
+    except BUILDER.Refusal:
+        refuse("--full-version is not a valid full version")
+    tag = tag_for(version.group(0))
     releases = gh.releases_for_tag(tag)
     observed_tag = gh.tag(tag)
-    state = {
-        "repository": args.repository,
-        "tag_ref": f"refs/tags/{tag}",
-        "tag": observed_tag,
+    if args.publication_state:
+        require(len(releases) <= 1, f"{len(releases)} releases name {tag}; the publication state is ambiguous")
+        observed = {"tag_object": observed_tag and observed_tag["tag_object"],
+                    "tag_object_type": observed_tag and observed_tag["tag_object_type"],
+                    "release_id": releases[0]["id"] if releases else None}
+        return {"schema": PUBLICATION_STATE_SCHEMA, "status": "pass", "repository": args.repository,
+                "tag_ref": f"refs/tags/{tag}", **{key: observed[key] for key in PUBLICATION_IDENTITIES}}
+    return {
+        "observed_at": now(), "repository": args.repository, "tag_ref": f"refs/tags/{tag}", "tag": observed_tag,
         "releases": [{"id": release.get("id"), "draft": release.get("draft"), "prerelease": release.get("prerelease"),
                       "target_commitish": release.get("target_commitish"),
                       "assets": [describe_asset(asset) for asset in gh.release_assets(release.get("id"))]}
                      for release in releases],
         "latest_release_id": gh.latest_release_id(),
     }
-    if args.publication_state:
-        require(len(releases) <= 1, f"{len(releases)} releases name {tag}; the publication state is ambiguous")
-        output = {"schema": PUBLICATION_STATE_SCHEMA, "status": "pass", "repository": args.repository,
-                  "tag_ref": f"refs/tags/{tag}",
-                  "tag_object": observed_tag and observed_tag["tag_object"],
-                  "tag_object_type": observed_tag and observed_tag["tag_object_type"],
-                  "release_id": releases[0]["id"] if releases else None}
-    else:
-        output = {"observed_at": now(), **state}
-    return output
+
+
+def check(args, scratch):
+    """Validate a unit and an operation's receipts: no token, no request, no write."""
+    ctx = prepare(args, args.operation, scratch)
+    return {"status": "valid", "operation": args.operation, "manifest_sha256": ctx.digest,
+            "full_version": ctx.manifest["allocation"]["full_version"], "procedure_revision": ctx.revision,
+            **ctx.workflows, "receipts": ctx.evidence}
+
+
+class Operation(typing.NamedTuple):
+    kind: str
+    receipts: tuple
+    run: typing.Callable
+
+
+# Each write operation: the receipt it emits, the passing receipts it requires, and its effect.
+OPERATIONS = {
+    "stage": Operation("draft", (("construction", None),), stage),
+    "publish": Operation("publication", (("draft", None), ("native", None), ("route", "account_zip"),
+                                         ("route", "catalog")), publish),
+    "promote": Operation("promotion", (("publication", None), ("public-download", None), ("route", "account_zip"),
+                                       ("route", "catalog")), promote),
+}
 
 
 # --------------------------------------------------------------------------
@@ -933,58 +1231,26 @@ def add_common(parser, unit=True):
         source.add_argument("--unit", help="constructed unit directory")
         source.add_argument("--unit-archive", help="tar of the unit directory's files")
         parser.add_argument("--manifest-sha256", required=True, help="manifest digest recorded at review")
-        parser.add_argument("--receipt", action="append", default=[], help="prerequisite receipt (repeatable)")
+        parser.add_argument("--receipt", action="append", default=[], help="prerequisite receipt file (repeatable)")
+        parser.add_argument("--receipt-sha256", action="append", default=[],
+                            help="prerequisite receipt by digest, read from a --receipt-dir (repeatable)")
+        parser.add_argument("--receipt-dir", action="append", default=[],
+                            help="directory holding receipts named by --receipt-sha256 (repeatable)")
         parser.add_argument("--receipt-out", help="write this run's receipt here")
-
-
-OPERATIONS = {"stage": ("draft", stage), "publish": ("publication", publish), "promote": ("promotion", promote)}
-
-
-def check(args, builder, scratch):
-    """Validate a unit and an operation's receipts offline: no token, no network, no write."""
-    unit = unit_directory(args, scratch)
-    manifest, digest = load_unit(builder, unit, args.manifest_sha256, args.repository)
-    _, evidence = load_receipts(args.receipt, args.operation, digest)
-    return {"status": "valid", "operation": args.operation, "manifest_sha256": digest,
-            "full_version": manifest["allocation"]["full_version"], "receipts": evidence}
-
-
-def split_receipts():
-    """Write the receipts of a workflow input, a JSON array of base64-encoded receipt files, byte for byte."""
-    try:
-        encoded = json.loads(os.environ["RECEIPTS"])
-        directory = Path(os.environ["RECEIPT_DIR"])
-    except (KeyError, ValueError) as error:
-        refuse(f"RECEIPTS must be a JSON array and RECEIPT_DIR a directory: {error}")
-    require(isinstance(encoded, list) and 0 < len(encoded) <= 8 and all(isinstance(item, str) for item in encoded),
-            "RECEIPTS must be a JSON array of one to eight base64 strings")
-    directory.mkdir(parents=True, exist_ok=True)
-    written = []
-    for index, item in enumerate(encoded):
-        try:
-            data = base64.b64decode(item, validate=True)
-        except ValueError as error:
-            refuse(f"receipt {index} is not base64: {error}")
-        path = directory / f"receipt-{index:02d}.json"
-        with open(path, "xb") as handle:
-            handle.write(data)
-        written.append({"path": str(path), "sha256": sha256_bytes(data)})
-    return {"status": "written", "receipts": written}
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for name in OPERATIONS:
-        sub = commands.add_parser(name)
+        sub = commands.add_parser(name, help=f"run in {WORKFLOW_PATH} only")
         add_common(sub)
         if name == "promote":
             sub.add_argument("--stable-preimage", required=True, help="authorized preimage commit, or 'absent'")
             sub.add_argument("--git-remote", help="defaults to the repository on github.com")
-    sub = commands.add_parser("check", help="validate a unit and an operation's receipts offline; writes nothing")
+    sub = commands.add_parser("check", help="validate a unit and an operation's receipts; no token, no write")
     add_common(sub)
     sub.add_argument("--operation", required=True, choices=sorted(OPERATIONS))
-    commands.add_parser("split-receipts", help="write the base64 receipts in $RECEIPTS into $RECEIPT_DIR")
     sub = commands.add_parser("observe", help="read the release destination back; writes nothing")
     add_common(sub, unit=False)
     sub.add_argument("--full-version", required=True)
@@ -993,57 +1259,88 @@ def build_parser():
     return parser
 
 
+def in_actions():
+    return os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def report_refusal(error):
+    """A refusal of `check` or `observe`: the message is public-safe; outside text only reaches a local terminal."""
+    print(f"fork-release publish: refused: {error}", file=sys.stderr)
+    detail = getattr(error, "detail", None)
+    if detail and not in_actions():
+        print(detail, file=sys.stderr)
+
+
+def public_summary(receipt, text):
+    """What an Actions log shows of a receipt: statuses, digests, identifiers, and effects."""
+    effects = [{key: entry[key] for key in ("action", "outcome", "name", "release_id", "ref", "commit") if key in entry}
+               for entry in receipt["observations"].get("effects", [])]
+    return {"status": receipt["status"], "kind": receipt["kind"], "manifest_sha256": receipt["manifest_sha256"],
+            "receipt_sha256": sha256_bytes(text.encode()), "procedure_revision": receipt["procedure_revision"],
+            "identities": receipt["identities"], "effects": effects, "next_action": receipt["next_action"]}
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    if args.command == "split-receipts":
-        try:
-            output = split_receipts()
-        except (Stop, OSError) as error:
-            print(f"fork-release publish: refused: {error}", file=sys.stderr)
-            return EXIT["refused"]
-        print(json.dumps(output, indent=2, sort_keys=True))
-        return 0
-    builder = load_builder()
     if args.command in ("observe", "check"):
         with tempfile.TemporaryDirectory(prefix="cul-publish-") as scratch:
             try:
-                if args.command == "observe":
-                    output = observe(args, None, builder, scratch)
-                else:
-                    output = check(args, builder, scratch)
+                output = observe(args) if args.command == "observe" else check(args, scratch)
             except (Stop, ApiError) as error:
-                print(f"fork-release publish: refused: {error}", file=sys.stderr)
+                report_refusal(error)
                 return EXIT["refused"]
         print(json.dumps(output, indent=2, sort_keys=True))
         return 0
 
-    kind, operation = OPERATIONS[args.command]
-    record = Run(args.command, kind, args)
-    with tempfile.TemporaryDirectory(prefix="cul-publish-") as scratch:
-        try:
-            record.revision = publisher_identity()
-            status, next_action = operation(args, record, builder, scratch)
-            message = None
-        except Stop as stop:
-            status, next_action, message = stop.status, stop.next_action, str(stop)
-        except UnknownOutcome as error:
-            status, message = "unknown", str(error)
-            next_action = "Read the destination back with `observe` before any further write."
-        except ApiError as error:
-            status, message = "refused", str(error)
-            next_action = "Read the destination back with `observe`, then reconcile."
+    operation = OPERATIONS[args.command]
+    record = Record(args.command, operation.kind, args)
+    message = detail = None
+    previous = signal.signal(signal.SIGTERM, raise_interrupted)
+    try:
+        with tempfile.TemporaryDirectory(prefix="cul-publish-") as scratch:
+            args.scratch = scratch
+            try:
+                check_context(args)
+                gh = github_for(args)
+                ctx = prepare(args, args.command, scratch)
+                record.revision, record.evidence, record.prerequisites = ctx.revision, [
+                    {"name": MANIFEST_NAME, "sha256": ctx.digest}], ctx.evidence
+                record.identities.update(common_identities(ctx, args))
+                record.observations["workflows"] = ctx.workflows
+                status, next_action = operation.run(ctx, record, gh, args)
+            except Stop as stop:
+                status, next_action, message, detail = stop.status, stop.next_action, str(stop), stop.detail
+            except UnknownOutcome as error:
+                status, message = "unknown", str(error)
+                next_action = "Read the destination back with `observe` before any further write."
+            except ApiError as error:
+                # A failed read: before any write, a refusal; after one, the run's outcome is unresolved.
+                status, message, detail = ("unknown" if record.wrote else "refused"), str(error), error.detail
+                next_action = "Read the destination back with `observe`, then reconcile."
+            except (KeyboardInterrupt, Interrupted):
+                status = "unknown" if record.wrote else "refused"
+                message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
+                next_action = "Read the destination back with `observe` before any further write."
+    finally:
+        signal.signal(signal.SIGTERM, previous)
     if message:
         record.observations["result"] = message
         # A refusal after this run's first write is a failed operation, not a clean refusal.
-        if status == "refused" and record.observations["effects"]:
+        if status == "refused" and record.wrote:
             status = "fail"
     receipt = record.receipt(status, next_action)
     text = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if args.receipt_out:
         Path(args.receipt_out).write_text(text, encoding="utf-8")
-    print(text, end="")
-    if message:
-        print(f"fork-release publish: {status}: {message}", file=sys.stderr)
+    if in_actions():
+        print(json.dumps(public_summary(receipt, text), indent=2, sort_keys=True))
+        print(f"fork-release publish: {status}", file=sys.stderr)
+    else:
+        print(text, end="")
+        if message:
+            print(f"fork-release publish: {status}: {message}", file=sys.stderr)
+        if detail:
+            print(detail, file=sys.stderr)
     return EXIT[status]
 
 
