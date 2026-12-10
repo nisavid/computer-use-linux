@@ -995,6 +995,30 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
+    def annotate(self, sha):
+        """Point the version's tag at an annotated tag object `sha` that peels to the candidate."""
+        self.stub.tags[TAG] = {"sha": sha, "type": "tag"}
+        self.stub.annotated[sha] = {"sha": self.fixture.candidate, "type": "commit"}
+
+    def test_a_tag_replaced_after_staging_refuses_publication(self):
+        self.annotate("a" * 40)
+        staged, _ = self.stage()  # a rerun of the complete stage records the existing tag, writing nothing
+        self.assertEqual(staged["identities"]["tag"]["tag_object"], "a" * 40)
+        draft = self.save(staged, "draft-tagged.json")
+        self.annotate("b" * 40)  # another tag object at the same candidate
+        receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(draft))
+        self.assertRegex(stderr, "not the tag object a{40} \\(tag\\) that the draft receipt records")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
+    def test_the_tag_staging_recorded_is_the_tag_publication_records(self):
+        self.annotate("a" * 40)
+        staged, _ = self.stage()
+        receipt, _ = self.publish(receipts=self.publish_receipts(self.save(staged, "draft-tagged.json")))
+        self.assertEqual((receipt["identities"]["tag_object"], receipt["identities"]["tag_object_type"]),
+                         ("a" * 40, "tag"))
+
     def test_an_unknown_publication_is_read_back_and_a_rerun_resumes(self):
         self.stub.faults["publish"] = "drop-after"
         receipt, _ = self.publish()
@@ -1295,6 +1319,17 @@ class PromoteTest(PublisherCase):
         with unittest.mock.patch.object(self.publisher, "CATALOG_FORBIDDEN_DIR", entry):
             receipt, stderr = self.promote(expect=2)
         self.assertRegex(stderr, f"the catalog tree holds {re.escape(entry)}")
+        self.assertEqual(self.pushes, [])
+        self.assertIsNone(self.stable())
+
+    def test_a_tag_replaced_after_publication_refuses_promotion(self):
+        published = json.loads(self.publication.read_text())["identities"]
+        self.assertEqual((published["tag_object"], published["tag_object_type"]), (self.fixture.candidate, "commit"))
+        self.stub.tags[TAG] = {"sha": "c" * 40, "type": "tag"}  # an annotated tag at the same candidate
+        self.stub.annotated["c" * 40] = {"sha": self.fixture.candidate, "type": "commit"}
+        receipt, stderr = self.promote(expect=2)
+        self.assertRegex(stderr, "that the publication receipt records")
+        self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.pushes, [])
         self.assertIsNone(self.stable())
 

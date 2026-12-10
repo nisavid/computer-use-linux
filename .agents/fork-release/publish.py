@@ -665,6 +665,23 @@ def check_tag(gh, manifest, observations):
     return observed
 
 
+def require_recorded_tag(tag, observed, recorded, source):
+    """Refuse a tag whose object or type differs from what an earlier step's receipt recorded.
+
+    `recorded` is None when that step saw no tag; publication then creates it, and its receipt records it.
+    """
+    if recorded is None:
+        return
+    want = (recorded.get("tag_object"), recorded.get("tag_object_type")) if isinstance(recorded, dict) else None
+    if want is None or not isinstance(want[0], str) or want[1] not in ("tag", "commit"):
+        refuse(f"the {source} receipt records no valid tag identity")
+    got = (observed["tag_object"], observed["tag_object_type"]) if observed else None
+    if got != want:
+        refuse(f"tag {tag} reads as {f'{got[0]} ({got[1]})' if got else None}, not the tag object {want[0]} "
+               f"({want[1]}) that the {source} receipt records: the tag was replaced",
+               "Reconcile the tag with the receipts; the publisher never moves or replaces a tag.")
+
+
 def check_release(release, manifest, draft):
     tag = tag_name(manifest)
     candidate = manifest["candidate_commit"]
@@ -961,7 +978,7 @@ def publish(ctx, record, gh, args):
         "Latest selection is observed through the provider's latest-release endpoint.",
         "Publication does not prove anonymous public download; a public-download receipt must follow.",
     ]
-    check_tag(gh, manifest, record.observations)
+    require_recorded_tag(tag, check_tag(gh, manifest, record.observations), draft.get("tag"), "draft")
     releases = gh.releases_for_tag(tag)
     already = len(releases) == 1 and releases[0].get("id") == release_id and releases[0].get("draft") is False
     if already:
@@ -1127,8 +1144,11 @@ def promote(ctx, record, gh, args):
         "the public-download and route receipts.",
     ]
 
-    check_tag(gh, manifest, record.observations)
-    require(record.observations["tag"] is not None, f"tag {tag} does not exist; publish first")
+    observed_tag = check_tag(gh, manifest, record.observations)
+    require(observed_tag is not None, f"tag {tag} does not exist; publish first")
+    published = ctx.receipts[("publication", None)]["identities"]
+    require_recorded_tag(tag, observed_tag, {key: published.get(key) for key in ("tag_object", "tag_object_type")},
+                         "publication")
     _, present = receipted_release(gh, manifest, release_id, draft=False)
     record.observations["published_assets"] = [describe_asset(present[name]) for name in sorted(present)]
     expected = expected_assets(manifest)
