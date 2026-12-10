@@ -47,6 +47,7 @@ PUBLISHER_FILES = ("build.py", "publish.py")
 
 def load_builder():
     spec = importlib.util.spec_from_file_location("fork_release_build", PUBLISHER_DIR / "build.py")
+    assert spec is not None and spec.loader is not None, "build.py must sit beside the publisher"
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -70,6 +71,10 @@ MANIFEST_NAME = "release-manifest.json"
 WORKFLOW_PATH = ".github/workflows/fork-release-publish.yml"
 WORKFLOW_REF = f"{REPOSITORY}/{WORKFLOW_PATH}@refs/heads/main"
 WORKFLOWS_DIR = ".github/workflows"
+# The workflow token cannot create or update a release, tag, or ref whose commit changes a workflow file.
+WORKFLOW_GUARDED = ("stage", "publish")
+# A promotion commit may not carry this directory: that is the one way the token restriction could reach promote.
+CATALOG_FORBIDDEN_DIR = WORKFLOWS_DIR
 DEFAULT_API = "https://api.github.com"
 DEFAULT_UPLOADS = "https://uploads.github.com"
 DEFAULT_DOWNLOADS = "https://github.com"
@@ -188,7 +193,7 @@ def public_findings(value, where="$"):
         yield where, "a value that is not JSON"
 
 
-def redact(value):
+def redact(value) -> typing.Any:
     """Replace every string that is not public-safe; the publisher's own receipts pass through this."""
     if isinstance(value, dict):
         return {(key if not unsafe_reason(key, 100) else f"withheld-{index}"): redact(item)
@@ -234,8 +239,12 @@ def workflows_tree(top, commit):
     return result.stdout.decode().strip() or None
 
 
-def check_workflows(candidate, revision):
-    """Refuse a candidate whose workflow files differ from the dispatched main revision's."""
+def check_workflows(candidate, revision, operation):
+    """Compare the candidate's workflow files with the dispatched revision's.
+
+    `stage` and `publish` refuse a difference: they create the release and tag at the candidate. `promote` pushes
+    only a catalog-tree commit, so it records the comparison as an observation (and guards the catalog tree).
+    """
     top = repository_top()
     base = os.environ.get("GITHUB_SHA") or revision
     require(HEX40.fullmatch(base or "") is not None, "GITHUB_SHA is not a full commit ID")
@@ -245,11 +254,12 @@ def check_workflows(candidate, revision):
         require(present, f"{what} {commit} is not in this checkout",
                 "Fetch the repository's branches (the workflow checks out full history), then run again.")
     trees = {"candidate": workflows_tree(top, candidate), "dispatched": workflows_tree(top, base)}
-    require(trees["candidate"] == trees["dispatched"],
-            f"the candidate {candidate} carries other {WORKFLOWS_DIR} files than the dispatched revision {base}",
-            "Publish a candidate whose workflow files match main: the workflow token cannot update a release whose "
-            "target changes a workflow file.")
-    return {"dispatched_revision": base, "workflows_tree": trees["candidate"]}
+    matches = trees["candidate"] == trees["dispatched"]
+    if not matches and operation in WORKFLOW_GUARDED:
+        refuse(f"the candidate {candidate} carries other {WORKFLOWS_DIR} files than the dispatched revision {base}",
+               "Publish a candidate whose workflow files match main: the workflow token cannot update a release "
+               "whose target changes a workflow file.")
+    return {"dispatched_revision": base, "workflows_tree": trees["candidate"], "workflows_match": matches}
 
 
 def loopback(url):
@@ -263,8 +273,13 @@ def loopback(url):
 
 
 def check_context(args):
-    """Write operations run only in the dispatched workflow on main; a loopback test stub is exempt."""
-    if all(loopback(url) for url in (args.api_url, args.uploads_url, args.download_base)):
+    """Write operations run only in the dispatched workflow on main; a loopback test stub is exempt.
+
+    For `promote` the exemption also needs an absolute local --git-remote: the default remote is the repository.
+    """
+    local_git = args.command != "promote" or (bool(args.git_remote) and Path(args.git_remote).is_absolute()
+                                              and "://" not in args.git_remote)
+    if local_git and all(loopback(url) for url in (args.api_url, args.uploads_url, args.download_base)):
         return
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_WORKFLOW_REF") == WORKFLOW_REF,
             f"{args.command} runs only in {WORKFLOW_PATH} dispatched from main",
@@ -402,8 +417,9 @@ def load_receipts(blobs, operation, digest):
     for kind, route in required:
         what = f"{kind} receipt{' for route ' + route if route else ''}"
         receipt = found.get((kind, route))
-        require(receipt is not None, f"{operation} requires a passing {what}",
-                f"Supply the passing {what} for this manifest; {operation} waits for it.")
+        if receipt is None:
+            refuse(f"{operation} requires a passing {what}",
+                   f"Supply the passing {what} for this manifest; {operation} waits for it.")
         require(receipt["manifest_sha256"] == digest, f"the {what} binds another manifest",
                 "Supply receipts observed for this release unit; evidence for another unit does not carry over.")
         require(receipt["status"] == "pass", f"the {what} status is {receipt['status']!r}, not 'pass'",
@@ -498,6 +514,13 @@ class GitHub:
     def _repo(self, path):
         return f"{self.api}/repos/{self.repository}{path}"
 
+    def _json(self, method, url, status, payload):
+        """Decode a read's body; an unreadable body is a failed read (ApiError), never a refusal of the input."""
+        try:
+            return BUILDER.load_json_bytes(payload, "a response")
+        except BUILDER.Refusal:
+            raise ApiError(method, self.label(url), status, b"an unreadable response body") from None
+
     def get_json(self, path, absent_ok=False):
         url = self._repo(path)
         status, _, payload = self._call("GET", url, headers={"Accept": "application/vnd.github+json"})
@@ -505,13 +528,14 @@ class GitHub:
             return None
         if status != 200:
             raise ApiError("GET", self.label(url), status, payload)
-        return strict_json(payload, f"GET {self.label(url)}")
+        return self._json("GET", url, status, payload)
 
     def paged(self, path):
         items, page = [], 1
         while True:
             batch = self.get_json(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
-            require(isinstance(batch, list), f"GET {path.lstrip('/')} did not return a list")
+            if not isinstance(batch, list) or not all(isinstance(item, dict) for item in batch):
+                raise ApiError("GET", path.lstrip("/"), 200, b"a body that is not a list of objects")
             items.extend(batch)
             if len(batch) < 100:
                 return items
@@ -538,15 +562,19 @@ class GitHub:
         ref = self.get_json(f"/git/ref/tags/{urllib.parse.quote(tag, safe='')}", absent_ok=True)
         if ref is None:
             return None
-        require(isinstance(ref, dict) and ref.get("ref") == f"refs/tags/{tag}", f"the lookup of tag {tag} failed")
-        obj = ref.get("object") or {}
+        if not isinstance(ref, dict) or ref.get("ref") != f"refs/tags/{tag}" or not isinstance(ref.get("object"), dict):
+            raise ApiError("GET", f"git/ref/tags/{tag}", 200, b"a wrongly shaped tag ref")
+        obj = ref["object"]
         result = {"tag_object": obj.get("sha"), "tag_object_type": obj.get("type")}
         kind, sha = obj.get("type"), obj.get("sha")
         for _ in range(8):
             if kind != "tag":
                 break
             peeled = self.get_json(f"/git/tags/{sha}")
-            kind, sha = peeled["object"]["type"], peeled["object"]["sha"]
+            target = peeled.get("object") if isinstance(peeled, dict) else None
+            if not isinstance(target, dict):
+                raise ApiError("GET", f"git/tags/{sha}", 200, b"a wrongly shaped tag object")
+            kind, sha = target.get("type"), target.get("sha")
         require(kind == "commit" and isinstance(sha, str) and HEX40.fullmatch(sha),
                 f"tag {tag} does not peel to a commit")
         result["commit"] = sha
@@ -701,8 +729,8 @@ class Record:
     def __init__(self, operation, kind, args):
         self.operation, self.kind = operation, kind
         self.digest = getattr(args, "manifest_sha256", None)
-        self.revision = None
-        self.observations = {"effects": []}
+        self.revision: str | None = None
+        self.observations: dict[str, typing.Any] = {"effects": []}
         self.identities = {}
         self.evidence = []
         self.prerequisites = []
@@ -728,7 +756,7 @@ class Record:
     def wrote(self):
         return any(entry.get("outcome") in self.WROTE for entry in self.observations["effects"])
 
-    def receipt(self, status, next_action):
+    def receipt(self, status, next_action) -> dict[str, typing.Any]:
         return redact({
             "schema": RECEIPT_SCHEMA,
             "kind": self.kind,
@@ -770,7 +798,7 @@ def prepare(args, operation, scratch):
     revision = publisher_identity()
     unit = unit_directory(args, scratch)
     manifest, digest = load_unit(unit, args.manifest_sha256, args.repository)
-    workflows = check_workflows(manifest["candidate_commit"], revision)
+    workflows = check_workflows(manifest["candidate_commit"], revision, operation)
     receipts, evidence = load_receipts(receipt_inputs(args), operation, digest)
     return Context(unit, manifest, digest, receipts, evidence, revision, workflows)
 
@@ -966,8 +994,10 @@ def publish(ctx, record, gh, args):
                               "assets": receipted})
     if latest == release_id:
         raise Stop(failed, f"GitHub selects release {release_id} as latest while public-download checks are open",
-                   "Clear latest selection for this release (mark another release latest), then dispatch publish "
-                   "again: it verifies the published release without writing and records the publication receipt.")
+                   "Clear latest selection for this release by marking another release latest, then dispatch "
+                   "publish again: it verifies the published release without writing and records the publication "
+                   "receipt. If no other release exists, escalate for a recorded maintainer decision; promotion is "
+                   "withheld until then.")
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
 
 
@@ -1037,10 +1067,18 @@ def parents(work, env, commit):
                env=env).split()[1:]
 
 
+def remote_git(command, env, what):
+    """Run a remote Git command through the GIT indirection; refuse on failure with stderr kept as local detail."""
+    result = GIT(command, env)
+    if result.returncode != 0:
+        refuse(f"{what} failed (exit {result.returncode})", detail=result.stderr.decode("utf-8", "replace").strip())
+    return result
+
+
 def fetch_stable(work, env, remote, expected):
     """Fetch the stable ref's current commit (with its history) and require that it is `expected`."""
-    run(["git", "-C", str(work), "fetch", "--quiet", "--no-tags", remote, f"+{STABLE_REF}:refs/remotes/stable"],
-        f"fetching {STABLE_REF}", env=env)
+    remote_git(["git", "-C", str(work), "fetch", "--quiet", "--no-tags", remote,
+                f"+{STABLE_REF}:refs/remotes/stable"], env, f"fetching {STABLE_REF}")
     fetched = run(["git", "-C", str(work), "rev-parse", "refs/remotes/stable"], "reading the fetched ref", env=env)
     require(fetched == expected, f"{STABLE_REF} moved while it was read: a competing writer",
             "Observe the ref again and obtain authority for its current preimage.")
@@ -1093,6 +1131,11 @@ def promote(ctx, record, gh, args):
         "reading the catalog bundle", env=env)
     commit = run(["git", "-C", str(work), "rev-parse", "refs/heads/catalog"], "reading the catalog commit", env=env)
     require(commit == catalog["commit"], f"the catalog bundle holds {commit}, not {catalog['commit']}")
+    forbidden = subprocess.run(["git", "-C", str(work), "rev-parse", "--verify", "--quiet",
+                                f"{commit}:{CATALOG_FORBIDDEN_DIR}"], env=env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE).returncode == 0
+    require(not forbidden, f"the catalog tree holds {CATALOG_FORBIDDEN_DIR}: the workflow token cannot push it",
+            "Rebuild the unit with a catalog tree that carries no workflow files.")
 
     try:
         observed = remote_ref(remote, env)
@@ -1122,10 +1165,11 @@ def promote(ctx, record, gh, args):
     if observed == target:
         record.effect("push", ref=STABLE_REF, commit=target, outcome="already-promoted")
     else:
-        # A plain refspec: the server takes only a fast-forward from the observed preimage (or the creation of an
-        # absent ref), so a writer that moved the ref after the observation makes the push fail.
+        # A fast-forward from the observed preimage, leased on that preimage (or, for an absent ref, on its absence):
+        # the remote refuses the update if the ref moved, was rewound, was deleted, or appeared since the observation.
+        lease = f"--force-with-lease={STABLE_REF}:{observed or ''}"
         entry = record.write("push", ref=STABLE_REF, commit=target, preimage=expected_pre)
-        result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", remote,
+        result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", lease, remote,
                       f"{target}:{STABLE_REF}"], env)
         entry["exit"] = result.returncode
         try:
@@ -1136,23 +1180,33 @@ def promote(ctx, record, gh, args):
                        f"Read {STABLE_REF} back before any further write.", error.detail) from None
         record.observations["final_ref"] = final
         if final != target:
-            if final == expected_pre and result.returncode != 0:
-                entry["outcome"] = "rejected"
+            entry["outcome"] = "rejected"
+            if result.returncode == 0:
+                raise Stop("fail", f"{STABLE_REF} reads {final or 'absent'} after the push, not {target}: a "
+                           "competing writer", "Reconcile the stable ref; promotion is withheld.")
+            if final == expected_pre:
                 raise Stop("fail", f"the push to {STABLE_REF} was not applied; the ref still holds the preimage",
                            "Promote again once the cause is resolved.",
                            result.stderr.decode("utf-8", "replace"))
-            entry["outcome"] = "rejected"
-            raise Stop("fail", f"{STABLE_REF} reads {final or 'absent'} after the push, not {target}: a competing "
-                       "writer", "Reconcile the stable ref; promotion is withheld.")
+            raise Stop("fail", f"ref moved: the remote refused the leased push, and {STABLE_REF} reads "
+                       f"{final or 'absent'}, not the observed preimage {observed or 'absent'}",
+                       "Observe the ref and obtain authority for its current preimage; the push is not retried.",
+                       result.stderr.decode("utf-8", "replace"))
         entry["outcome"] = "applied"
 
     readback_repo = scratch / "readback.git"
-    run(["git", "init", "--quiet", "--bare", str(readback_repo)], "creating a scratch repository", env=env)
-    run(["git", "-C", str(readback_repo), "fetch", "--quiet", "--no-tags", remote, f"{STABLE_REF}:refs/heads/readback"],
-        f"reading {STABLE_REF} back", env=env)
-    fetched = run(["git", "-C", str(readback_repo), "rev-parse", "refs/heads/readback"], "reading back", env=env)
-    tree = run(["git", "-C", str(readback_repo), "rev-parse", "refs/heads/readback^{tree}"], "reading back", env=env)
-    parent_list = parents(readback_repo, env, fetched)
+    try:
+        run(["git", "init", "--quiet", "--bare", str(readback_repo)], "creating a scratch repository", env=env)
+        remote_git(["git", "-C", str(readback_repo), "fetch", "--quiet", "--no-tags", remote,
+                    f"{STABLE_REF}:refs/heads/readback"], env, f"reading {STABLE_REF} back")
+        fetched = run(["git", "-C", str(readback_repo), "rev-parse", "refs/heads/readback"], "reading back", env=env)
+        tree = run(["git", "-C", str(readback_repo), "rev-parse", "refs/heads/readback^{tree}"], "reading back",
+                   env=env)
+        parent_list = parents(readback_repo, env, fetched)
+    except Stop as stop:
+        # A failed read is not a contradiction: the outcome stays unknown until a readback resolves it.
+        raise Stop("unknown", f"{STABLE_REF} could not be read back: {stop}",
+                   "Read the destination back with `observe` before any further write.", stop.detail) from None
     if (fetched, tree, parent_list) != (target, catalog["tree"], [expected_pre] if expected_pre else []):
         raise Stop("fail", f"{STABLE_REF} reads back as {fetched} with tree {tree} and parents {parent_list}",
                    "Reconcile the stable ref.")
@@ -1289,6 +1343,11 @@ def main(argv=None):
             except (Stop, ApiError) as error:
                 report_refusal(error)
                 return EXIT["refused"]
+            except Exception as error:  # no traceback: name the type; the text reaches only a local terminal
+                print(f"fork-release publish: refused: an unexpected {type(error).__name__}", file=sys.stderr)
+                if not in_actions():
+                    print(str(error), file=sys.stderr)
+                return EXIT["refused"]
         print(json.dumps(output, indent=2, sort_keys=True))
         return 0
 
@@ -1321,6 +1380,11 @@ def main(argv=None):
                 status = "unknown" if record.wrote else "refused"
                 message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
                 next_action = "Read the destination back with `observe` before any further write."
+            except Exception as error:  # the receipt boundary: every other failure still ends in a receipt
+                status = "unknown" if record.wrote else "refused"
+                message = f"the run stopped on an unexpected {type(error).__name__}"
+                detail = str(error)
+                next_action = "Read the destination back with `observe` before any further write."
     finally:
         signal.signal(signal.SIGTERM, previous)
     if message:
@@ -1334,7 +1398,8 @@ def main(argv=None):
         Path(args.receipt_out).write_text(text, encoding="utf-8")
     if in_actions():
         print(json.dumps(public_summary(receipt, text), indent=2, sort_keys=True))
-        print(f"fork-release publish: {status}", file=sys.stderr)
+        result = receipt["observations"].get("result")  # the redacted message: public-safe by construction
+        print(f"fork-release publish: {status}" + (f": {result}" if result else ""), file=sys.stderr)
     else:
         print(text, end="")
         if message:

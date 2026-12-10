@@ -102,7 +102,8 @@ jobs:
           RECEIPT_SHA256: ${{ inputs.receipt_sha256 }}
           RECEIPT_RUNS: ${{ inputs.receipt_runs }}
           STABLE_PREIMAGE: ${{ inputs.stable_preimage }}
-        run: bash .agents/fork-release/run-in-actions.sh run
+        # exec: the publisher holds the step's PID, so a cancellation signal reaches it and it writes its receipt.
+        run: exec bash .agents/fork-release/run-in-actions.sh run
       - name: keep the step's receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

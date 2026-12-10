@@ -201,6 +201,8 @@ class Stub:
                 page = int(query.get("page", ["1"])[0])
                 match = re.fullmatch(rf"{repo}/releases", path)
                 if match and method == "GET":
+                    if stub.faults.get("list-releases") == "garbage":
+                        return 200, b"<html>not json</html>", "bytes"
                     items = [stub.release_json(i) for i in sorted(stub.releases, reverse=True)]
                     return 200, items[(page - 1) * 100:page * 100], "json"
                 if match and method == "POST":
@@ -759,24 +761,15 @@ class StageTest(PublisherCase):
 
 
 class WorkflowFilesTest(PublisherCase):
-    """A candidate whose workflow files differ from the dispatched revision refuses before any request."""
+    """stage and publish refuse a candidate whose workflow files differ from the dispatched revision."""
 
-    def test_differing_workflow_files_refuse_every_operation_and_check(self):
+    def test_differing_workflow_files_refuse_stage_publish_and_their_checks(self):
         draft = self.receipt("draft", release_id=101, assets=[{"id": 1}])
-        publication = self.receipt("publication", release_id=101)
-        receipts = {"stage": [self.receipt("construction")], "publish": self.publish_receipts(draft),
-                    "promote": [publication, self.receipt("public-download"),
-                                self.receipt("route", route="account_zip"), self.receipt("route", route="catalog")]}
-        repo = self.fixture.repo
-        (repo / ".github/workflows/extra.yml").write_text("name: extra\non: workflow_dispatch\n")
-        builder_tests.commit_all(repo, "fixture: change a workflow after the candidate")
-        self.addCleanup(builder_tests.sh, "git", "-C", repo, "checkout", "--quiet", "--detach", "HEAD~1",
-                        env=builder_tests.git_env())
+        receipts = {"stage": [self.receipt("construction")], "publish": self.publish_receipts(draft)}
+        change_workflows(self, self.fixture.repo)
         for operation, paths in receipts.items():
-            extra = ["--stable-preimage", "absent", "--git-remote", self.tmp / "remote.git"] \
-                if operation == "promote" else []
             with self.subTest(operation):
-                receipt, stderr = self.operation(operation, *extra, receipts=paths, expect=2)
+                receipt, stderr = self.operation(operation, receipts=paths, expect=2)
                 self.assertRegex(stderr, "carries other .github/workflows files than the dispatched revision")
                 self.assertEqual(self.effects(receipt), [])
             with self.subTest(f"check {operation}"):
@@ -785,6 +778,14 @@ class WorkflowFilesTest(PublisherCase):
                 self.assertEqual(status, 2)
                 self.assertRegex(stderr, "carries other .github/workflows files")
         self.assertEqual(self.stub.requests, [])
+
+
+def change_workflows(case, repo):
+    """Commit a workflow change on top of the fixture's checkout, as a later commit to main would."""
+    (repo / ".github/workflows/extra.yml").write_text("name: extra\non: workflow_dispatch\n")
+    builder_tests.commit_all(repo, "fixture: change a workflow after the candidate")
+    case.addCleanup(builder_tests.sh, "git", "-C", repo, "checkout", "--quiet", "--detach", "HEAD~1",
+                    env=builder_tests.git_env())
 
 
 class PublicLogTest(PublisherCase):
@@ -909,6 +910,7 @@ class PublishTest(PublisherCase):
         self.assertEqual(receipt["status"], "fail")
         self.assertRegex(stderr, "selects release .* as latest")
         self.assertRegex(receipt["next_action"], "dispatch publish again")
+        self.assertRegex(receipt["next_action"], "If no other release exists, escalate for a recorded")
         _, stderr = self.publish(expect=2)  # still selected: the verify-only rerun refuses, writing nothing
         self.assertRegex(stderr, "selects release")
         self.stub.latest_override = None
@@ -939,6 +941,23 @@ class PublishTest(PublisherCase):
         receipt, stderr = self.publish(expect=4)
         self.assertEqual(receipt["status"], "unknown")
         self.assertRegex(stderr, "reading it back failed")
+
+    def test_an_unreadable_listing_after_publication_is_unknown(self):
+        self.stub.before["publish"] = lambda stub: stub.faults.__setitem__("list-releases", "garbage")
+        receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertRegex(stderr, "unreadable response body")
+
+    def test_an_unexpected_error_after_a_write_still_leaves_an_unknown_receipt(self):
+        def broken(instance):
+            raise KeyError("object")
+        with unittest.mock.patch.object(self.publisher.GitHub, "latest_release_id", broken):
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertRegex(receipt["observations"]["result"], "unexpected KeyError")
+        self.assertNotIn("Traceback", stderr)
 
     def test_an_unreadable_publication_response_is_read_back(self):
         self.stub.faults["publish"] = "garbage"
@@ -996,6 +1015,8 @@ class PromoteTest(PublisherCase):
         self.publication = self.save(publication, "publication.json")
         self.remote = self.tmp / "remote.git"
         subprocess.run(["git", "init", "--quiet", "--bare", str(self.remote)], check=True)
+        # As a branch rule would: the remote refuses any update that is not a fast-forward.
+        subprocess.run(["git", "-C", str(self.remote), "config", "receive.denyNonFastForwards", "true"], check=True)
         self.git_env = builder_tests.git_env()
         self.pushes = []
         original = self.publisher.GIT
@@ -1023,15 +1044,40 @@ class PromoteTest(PublisherCase):
                                  "refs/heads/latest-stable"], stdout=subprocess.PIPE)
         return result.stdout.decode().strip() or None
 
-    def seed_stable(self, message="previous catalog", force=False):
-        """Point latest-stable at an unrelated commit and return it."""
-        work = self.tmp / f"seed-{len(list(self.tmp.iterdir()))}"
-        subprocess.run(["git", "init", "--quiet", str(work)], check=True)
-        subprocess.run(["git", "-C", str(work), "commit", "--quiet", "--allow-empty", "-m", message],
-                       check=True, env=self.git_env)
-        subprocess.run(["git", "-C", str(work), "push", "--quiet", *(["--force"] if force else []), str(self.remote),
-                        "HEAD:refs/heads/latest-stable"], check=True, env=self.git_env)
-        return self.stable()
+    def make_commit(self, message, parent=None):
+        """Create an empty-tree commit inside the remote and return it."""
+        tree = subprocess.run(["git", "-C", str(self.remote), "mktree"], input=b"", stdout=subprocess.PIPE,
+                              check=True).stdout.decode().strip()
+        return subprocess.run(["git", "-C", str(self.remote), "commit-tree", tree, *(["-p", parent] if parent else []),
+                               "-m", message], stdout=subprocess.PIPE, check=True,
+                              env=self.git_env).stdout.decode().strip()
+
+    def set_stable(self, commit):
+        """Move or delete latest-stable inside the remote, as a writer outside the workflow would."""
+        command = ["update-ref", "refs/heads/latest-stable", commit] if commit else \
+            ["update-ref", "-d", "refs/heads/latest-stable"]
+        subprocess.run(["git", "-C", str(self.remote), *command], check=True)
+
+    def seed_stable(self, message="previous catalog", parent=None):
+        """Point latest-stable at a new commit and return it."""
+        commit = self.make_commit(message, parent)
+        self.set_stable(commit)
+        self.assertEqual(self.stable(), commit)
+        return commit
+
+    def in_window(self, change):
+        """Run `change` once, between promote's observation of the ref and its push."""
+        counting, done = self.publisher.GIT, []
+
+        def interleave(command, env):
+            if "push" in command and not done:
+                done.append(change())
+            return counting(command, env)
+        self.publisher.GIT = interleave
+        return done
+
+    def lease(self, command):
+        return [word for word in command if word.startswith(("--force", "+")) or word == "-f"]
 
     def test_promotion_creates_an_absent_ref_at_the_catalog_commit(self):
         receipt, _ = self.promote()
@@ -1057,9 +1103,9 @@ class PromoteTest(PublisherCase):
         self.assertEqual(self.git("rev-parse", f"{promoted}^{{tree}}"), catalog["tree"])
         self.assertEqual(self.git("rev-list", "--parents", "-n", "1", promoted).split()[1:], [previous])
         self.assertIn(f"Catalog-Commit: {catalog['commit']}", self.git("show", "-s", "--format=%B", promoted))
-        for command in self.pushes:
-            self.assertFalse(any(word.startswith("--force") or word == "-f" for word in command), command)
-            self.assertFalse(command[-1].startswith("+"), command)
+        (command,) = self.pushes
+        self.assertEqual(self.lease(command), [f"--force-with-lease=refs/heads/latest-stable:{previous}"])
+        self.assertEqual(command[-1], f"{promoted}:refs/heads/latest-stable")
         # A rerun with the same authority writes nothing and keeps the authorized preimage.
         receipt, _ = self.promote(preimage=previous)
         self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
@@ -1081,19 +1127,87 @@ class PromoteTest(PublisherCase):
 
     def test_a_competing_writer_between_observation_and_push_is_rejected_not_overwritten(self):
         previous = self.seed_stable()
-        competitor = {}
-        counting = self.publisher.GIT
-
-        def interleave(command, env):
-            if "push" in command and not competitor:
-                competitor["commit"] = self.seed_stable("competitor", force=True)
-            return counting(command, env)
-        self.publisher.GIT = interleave
+        moved = self.in_window(lambda: self.seed_stable("competitor"))
         receipt, stderr = self.promote(preimage=previous, expect=3)
         self.assertEqual(receipt["status"], "fail")
-        self.assertRegex(stderr, "competing writer")
-        self.assertEqual(self.stable(), competitor["commit"])
+        self.assertRegex(stderr, "ref moved")
+        self.assertEqual(self.stable(), moved[0])
         self.assertEqual(len(self.pushes), 1)
+
+    def test_the_lease_refuses_a_rewind_to_an_ancestor_of_the_preimage(self):
+        # Without the lease this push would be a fast-forward from the ancestor, and the remote would take it.
+        ancestor = self.make_commit("older catalog")
+        previous = self.seed_stable(parent=ancestor)
+        self.in_window(lambda: self.set_stable(ancestor))
+        receipt, stderr = self.promote(preimage=previous, expect=3)
+        self.assertRegex(stderr, "ref moved")
+        self.assertEqual(self.stable(), ancestor)
+        self.assertEqual(self.effects(receipt), [("push", "rejected")])
+        self.assertEqual(receipt["observations"]["final_ref"], ancestor)
+
+    def test_the_lease_refuses_a_deleted_ref(self):
+        previous = self.seed_stable()
+        self.in_window(lambda: self.set_stable(None))
+        _, stderr = self.promote(preimage=previous, expect=3)
+        self.assertRegex(stderr, "ref moved")
+        self.assertIsNone(self.stable())
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_the_create_lease_refuses_a_ref_that_appeared(self):
+        appeared = self.in_window(lambda: self.seed_stable("appeared"))
+        _, stderr = self.promote(preimage="absent", expect=3)
+        self.assertRegex(stderr, "ref moved")
+        self.assertEqual(self.stable(), appeared[0])
+        (command,) = self.pushes
+        self.assertEqual(self.lease(command), ["--force-with-lease=refs/heads/latest-stable:"])
+
+    def test_a_failed_readback_fetch_after_an_applied_push_is_unknown(self):
+        previous = self.seed_stable()
+        counting = self.publisher.GIT
+
+        def blind_readback(command, env):
+            if "fetch" in command and command[-1].endswith(":refs/heads/readback"):
+                return subprocess.CompletedProcess(command, 128, b"", b"fatal: injected")
+            return counting(command, env)
+        self.publisher.GIT = blind_readback
+        receipt, _ = self.promote(preimage=previous, expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+        self.assertEqual(self.stable(), receipt["identities"]["promotion_commit"])
+
+    def test_promotion_after_a_workflow_change_on_main_records_it_and_proceeds(self):
+        change_workflows(self, self.fixture.repo)
+        receipt, _ = self.promote()
+        self.assertEqual(receipt["status"], "pass")
+        self.assertIs(receipt["observations"]["workflows"]["workflows_match"], False)
+        status, stdout, stderr = self.run_cli("check", "--operation", "promote", *self.common()[6:],
+                                              *sum((["--receipt", p] for p in self.promote_receipts()), []))
+        self.assertEqual(status, 0, stderr)
+        self.assertIs(json.loads(stdout)["workflows_match"], False)
+
+    def test_a_catalog_tree_with_workflow_files_refuses(self):
+        probe = self.tmp / "probe.git"
+        subprocess.run(["git", "init", "--quiet", "--bare", str(probe)], check=True)
+        bundle = self.fixture.unit / f"computer-use-linux-{REAL}-catalog.bundle"
+        subprocess.run(["git", "-C", str(probe), "fetch", "--quiet", str(bundle), "refs/heads/catalog:refs/heads/c"],
+                       check=True)
+        entry = subprocess.run(["git", "-C", str(probe), "ls-tree", "--name-only", "refs/heads/c"],
+                               stdout=subprocess.PIPE, check=True).stdout.decode().split()[0]
+        # Stand in for a catalog that carries workflow files: guard a directory this catalog does carry.
+        with unittest.mock.patch.object(self.publisher, "CATALOG_FORBIDDEN_DIR", entry):
+            receipt, stderr = self.promote(expect=2)
+        self.assertRegex(stderr, f"the catalog tree holds {re.escape(entry)}")
+        self.assertEqual(self.pushes, [])
+        self.assertIsNone(self.stable())
+
+    def test_promote_against_stubs_needs_a_local_git_remote(self):
+        calls = list(self.stub.calls)
+        status, _, stderr = self.run_cli("promote", *self.common(), "--stable-preimage", "absent",
+                                         *sum((["--receipt", p] for p in self.promote_receipts()), []))
+        self.assertEqual(status, 2)
+        self.assertRegex(stderr, "runs only in .github/workflows/fork-release-publish.yml")
+        self.assertEqual(self.pushes, [])
+        self.assertEqual(self.stub.calls, calls)
 
     def test_a_push_that_applies_but_reports_failure_passes_on_readback(self):
         previous = self.seed_stable()
@@ -1146,11 +1260,14 @@ class PromoteTest(PublisherCase):
     def test_a_malformed_preimage_or_remote_refuses(self):
         _, stderr = self.promote(preimage="main", expect=2)
         self.assertRegex(stderr, "full commit ID or 'absent'")
-        status, _, stderr = self.run_cli("promote", *self.common(), "--stable-preimage", "absent",
-                                         "--git-remote", "https://github.com/agent-sh/computer-use-linux.git",
-                                         *sum((["--receipt", p] for p in self.promote_receipts()), []))
+        actions = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF}
+        with unittest.mock.patch.dict(os.environ, actions):  # past the context guard, to the remote's own check
+            status, _, stderr = self.run_cli("promote", *self.common(), "--stable-preimage", "absent",
+                                             "--git-remote", "https://github.com/agent-sh/computer-use-linux.git",
+                                             *sum((["--receipt", p] for p in self.promote_receipts()), []))
         self.assertEqual(status, 2)
         self.assertRegex(stderr, "must be the repository")
+        self.assertEqual(self.pushes, [])
 
 
 # --------------------------------------------------------------------------
@@ -1279,6 +1396,10 @@ class WorkflowTest(unittest.TestCase):
                      "STABLE_PREIMAGE"):
             self.assertRegex(script, rf"\${{?{name}\b", f"the script must check {name}")
         self.assertNotIn("set -x", script)
+        work = re.search(r'(?m)^work="\$RUNNER_TEMP/([^"]+)"$', script).group(1)
+        out = re.search(r'--receipt-out "\$work/([^"$]+)/\$STEP-receipt\.json"', script).group(1)
+        upload = re.search(r"(?m)^ +path: \$\{\{ runner\.temp \}\}/(\S+)$", text).group(1)
+        self.assertEqual(f"{work}/{out}/", upload, "the effect job must upload the directory the script writes to")
         self.assertNotIn("eval", script)
 
     def test_upstream_crate_and_npm_publishers_stay_guarded(self):
