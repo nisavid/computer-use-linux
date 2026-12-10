@@ -450,13 +450,18 @@ refuses unless the publisher is committed, the manifest hashes to the reviewed
 digest, the builder's `validate_manifest` and `verify_outputs` pass, the unit
 is not synthetic, and every repository it names is this one. It compares the
 candidate's `.github/workflows` tree with that of the dispatched revision
-(`GITHUB_SHA`, or the checkout's `HEAD` locally). `stage` and `publish` (and
-their `check`) refuse a difference, because the workflow token cannot create or
-update a release or tag whose commit changes a workflow file. `promote` never
-touches the release, the tag, or the candidate, so it records the comparison in
-its receipt instead; a workflow change on `main` after publication does not
-block promotion. The prologue also refuses unless each receipt has exactly the receipt fields with the right
-types and is public-safe (see below), and the operation's required receipts
+(`GITHUB_SHA`, or the checkout's `HEAD` locally), because the workflow token
+cannot create or update a release or tag whose commit changes a workflow file.
+`stage` (and its `check`) refuses a difference. `publish` refuses it only just
+before its one write; a rerun that reads back an earlier publication records the
+comparison and passes or fails on what it reads. `check --operation publish`
+sends no request, so it cannot tell a pending write from a readback; it records
+the comparison. `promote` never touches the release, the tag, or the candidate,
+so it records the comparison in its receipt instead. Recovery by readback is
+never blocked by a later workflow change on `main`; only a `publish` write that
+is still pending waits until `main`'s workflow files match the candidate's
+again. The prologue also refuses unless each receipt has exactly the receipt
+fields with the right types and is public-safe (see below), and the operation's required receipts
 are present, `pass`, and bound to the same manifest digest. A route receipt
 names its route in `identities.route` (`account_zip` or `catalog`). A route
 receipt whose status is `fail` or `unknown`, such as one recording an account
@@ -523,8 +528,9 @@ with status `unknown`. A failed or unreadable read after a write also ends
 unexpected error still ends with a receipt (`unknown` once a write has been
 sent, `refused` before) and a message that names only the error's type. SIGTERM (an Actions cancellation or timeout) and an
 interrupt also stop the run with a receipt: `unknown` once a write has been
-sent, `refused` before. SIGKILL leaves no receipt; `observe` is then the only
-record.
+sent, `refused` before. SIGKILL leaves no receipt; the destination itself is
+then the only record. `observe` reads the release, tag, and assets; it does not
+read `refs/heads/latest-stable`.
 
 Each run writes one receipt of kind `draft`, `publication`, or `promotion` to
 `--receipt-out`. `observations.effects` lists every write and its outcome
@@ -660,33 +666,42 @@ These limits hold until a live run observes otherwise:
   latest when no other release is latest is unobserved. `publish` then fails
   closed, after its one write. When another release exists, mark it latest,
   then dispatch `publish` again, which verifies the published release without
-  writing and records the publication receipt. When no other release exists,
+  writing and records the publication receipt. That rerun reads back and does
+  not wait on `main`'s workflow files, so workflow changes may land on `main`
+  meanwhile. When no other release exists,
   as for the fork's first release, the selection cannot be cleared that way:
   `publish` stays failed and promotion is withheld until a recorded maintainer
   decision. The publisher prescribes no remedy for that case.
-- The effect step runs the script with `exec`, so the publisher holds the
-  step's process and a cancellation or timeout signal reaches it. Whether the
-  runner signals that process or its group, and so whether a cancelled run
-  writes its `unknown` receipt, is unobserved.
+- The effect step runs the script with `exec`, and the script `exec`s the
+  publisher, so the publisher is the step's process and receives the runner's
+  cancellation or timeout signal. Whether the runner sends a signal the
+  publisher can catch, and waits long enough for it to write its `unknown`
+  receipt, is unobserved.
 - The run fields that select receipt artifacts (`path`, `head_branch`, and
   `status` of a workflow run), and the stub's fidelity to the release and asset
   endpoints, are checked against live GitHub on the first live run.
 
 ### Recover
 
-After a `fail` or `unknown` receipt, or an interrupted run, run `observe` and
-compare it with the manifest and the last receipt before any further write.
+After a `fail` or `unknown` receipt, or an interrupted run, read the
+destination back and compare it with the manifest and the last receipt before
+any further write. `observe` reads the release, tag, and assets. It does not
+read `refs/heads/latest-stable`: read that ref back by dispatching `promote`
+again with the same preimage (a ref already at the derived promotion commit is
+verified without a write), or with `git ls-remote`.
 `stage` resumes a partial upload by uploading only what is missing. A `starter`
 asset holds no bytes; after reading it back, remove it by hand, then stage
 again. An asset with different bytes stays exposed and needs reconciliation
-and a new identity, never a replacement. After an unknown `publish` result,
-dispatch `publish` again: a release that reads as published with the receipted
-assets is verified without a write. After an unknown push, dispatch `promote`
+and a new identity, never a replacement. After an unknown or failed `publish`
+result, dispatch `publish` again: a release that reads as published with the
+receipted assets is verified without a write, whatever workflow changes `main`
+has taken meanwhile. A release that still reads as a draft needs the write,
+which waits until `main`'s workflow files match the candidate's. After an unknown push, dispatch `promote`
 again with the same preimage: a ref that already is the derived promotion
-commit is verified without a write. After a "ref moved" result, observe the
-ref and obtain authority for its current preimage before promoting again. A
-workflow change on `main` after publication needs no recovery: `promote`
-records it and proceeds. A catalog tree that holds workflow files needs a new
+commit is verified without a write. After a "ref moved" result, read the ref
+and obtain authority for its current preimage before promoting again. A
+workflow change on `main` after publication needs no recovery: `publish`'s
+readback and `promote` record it and proceed. A catalog tree that holds workflow files needs a new
 unit.
 
 `python3 scripts/fork_release_publish_test.py` is the publisher's regression
