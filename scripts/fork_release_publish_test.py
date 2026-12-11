@@ -2844,6 +2844,29 @@ class PromoteTest(PublisherCase):
             return original(command, env)
         self.publisher.GIT = counting
 
+    def test_an_older_release_for_another_tag_is_left_alone(self):
+        # Every listing consumer filters the releases by tag: an older published release for another tag, with an
+        # asset of its own, is neither judged nor written by stage, publish, or promote.
+        self.reset()
+        older = self.stub.add_release(tag="v0.0.1", draft=False, target="0" * 40)
+        self.stub.add_asset(older, "computer-use-linux-0.0.1-catalog.zip", b"an older release's asset")
+        before = (dict(self.stub.releases[older]), {a: dict(self.stub.assets[a]) for a in self.stub.releases[older]
+                                                    ["assets"]})
+        original, written = self.publisher.GitHub._write, []
+
+        def writing(instance, method, url, *rest):
+            written.append(url)
+            return original(instance, method, url, *rest)
+        with unittest.mock.patch.object(self.publisher.GitHub, "_write", writing):
+            self.prepare()  # stage, then publish: each must pass
+            receipt, _ = self.promote()
+        self.assertEqual(receipt["status"], "pass")
+        self.assertNotEqual(self.release_id, older)
+        self.assertEqual((self.stub.releases[older], {a: self.stub.assets[a] for a in self.stub.releases[older]
+                                                      ["assets"]}), before)
+        self.assertTrue(written)
+        self.assertFalse([url for url in written if re.search(f"/releases/{older}(/|\\?|$)", url)])
+
     def test_a_published_release_missing_an_asset_names_reconciliation_not_staging(self):
         asset = self.stub.releases[self.release_id]["assets"].pop()
         del self.stub.assets[asset]
