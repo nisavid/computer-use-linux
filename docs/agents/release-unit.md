@@ -546,12 +546,15 @@ that published then sets the release back to draft at once and ends `fail`, so
 promotion stays withheld. The revert sends only `draft: true`, recorded as its
 own `revert-to-draft` effect and read back; it deletes nothing and sends no
 change to a tag or asset. The changed asset is public until the revert lands.
-If GitHub rejects the revert, its outcome stays unknown, the release reads as
-absent, or the run is interrupted while sending it or reading it back, the run
-ends `unknown`, and its next action says to make the release a draft by hand,
-then reconcile. Three exits make no revert, or lose its next action: an
-interruption between the update and the revert, and a failed read of the
-release or its assets after the update, each end `unknown` without a revert;
+Only a revert that GitHub acknowledged, then read back as a draft, ends
+`fail`. If GitHub rejects the revert, its outcome is unknown (even when a read
+then shows a draft, since the release was a draft before publication too and a
+stale read looks the same), the release reads as absent, or the run is
+interrupted while sending it or reading it back, the run ends `unknown`, and its
+next action says to make the release a draft by hand, then reconcile. Three
+exits make no revert, or lose its next action: an interruption between the
+update and the revert, and a failed read of the release or its assets before
+the revert, each end `unknown` without a revert;
 an interruption while the publisher removes its scratch files, even after a
 revert, ends `unknown`. All three name the usual readback next action. A
 verify-only rerun that then finds the assets differing writes nothing and
@@ -884,7 +887,7 @@ verifies the release without a write, and its receipt records the tag it
 reads. When the replacement must stand, the published release no longer
 matches its receipts: promotion stays withheld, and the release needs a
 recorded maintainer decision. A `publish` that returned the release to
-draft (`fail`, with `revert-to-draft` applied or read back) leaves a draft
+draft (`fail`, with `revert-to-draft` applied) leaves a draft
 whose assets differ from the draft receipt: reconcile them by hand. `publish`
 refuses that draft while its assets differ from the draft receipt. Once they
 are exactly the receipted assets again, and the draft receipt recorded the tag,

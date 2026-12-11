@@ -1731,16 +1731,38 @@ class PublishTest(PublisherCase):
         self.assertIn("Make the release a draft again by hand", receipt["next_action"])
         self.assertFalse(self.stub.releases[self.release_id]["draft"])
 
-    def test_an_applied_revert_whose_answer_is_lost_is_contained(self):
+    def test_an_applied_revert_whose_answer_is_lost_still_ends_unknown(self):
         self.stub.before["publish"] = lambda stub: self.swap_asset()
         self.stub.faults["unpublish"] = "drop-after"  # applied, but no answer
-        receipt, stderr = self.publish(expect=3)
-        self.assertEqual(receipt["status"], "fail")
-        self.assertRegex(stderr, "it is a draft again")
+        receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "returning it to draft has an unknown outcome")
+        self.assertNotRegex(stderr, "it is a draft again")
         self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "unknown"),
                                                  ("revert-to-draft-readback", "visible")])
+        self.assertEqual(receipt["next_action"], self.publisher.MAKE_DRAFT_BY_HAND)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
         self.assertEqual(self.stub.count("unpublish"), 1)
+
+    def test_a_stale_draft_read_does_not_settle_an_unknown_revert(self):
+        original = self.publisher.GitHub.release
+        stale = []
+
+        def first_read_stale(instance, release_id):
+            release = original(instance, release_id)
+            if "unpublish" in self.stub.calls and not stale:
+                stale.append(True)
+                return release | {"draft": True}  # the state before publication, served late
+            return release
+
+        self.stub.before["publish"] = lambda stub: self.swap_asset()
+        self.stub.faults["unpublish"] = "drop-before"  # not applied, and no answer
+        with unittest.mock.patch.object(self.publisher.GitHub, "release", first_read_stale):
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertNotRegex(stderr, "it is a draft again")
+        self.assertEqual(receipt["next_action"], self.publisher.MAKE_DRAFT_BY_HAND)
+        self.assertFalse(self.stub.releases[self.release_id]["draft"])
 
     def test_an_interrupted_revert_ends_unknown_and_names_the_manual_draft(self):
         self.stub.before["publish"] = lambda stub: self.swap_asset()

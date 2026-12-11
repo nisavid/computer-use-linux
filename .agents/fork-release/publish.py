@@ -1219,8 +1219,8 @@ def return_to_draft(gh, record, release_id, why, detail) -> typing.NoReturn:
     """Contain a published release whose assets differ from the draft receipt: set it back to draft, then stop.
 
     This is the one write the publisher makes to undo another. It sends only `draft: true`: it deletes nothing and
-    sends no change to a tag or asset. It ends `fail` once a readback shows the draft, and `unknown` otherwise, with
-    the next action to make the release a draft by hand.
+    sends no change to a tag or asset. It ends `fail` when GitHub acknowledged the revert and a readback shows the
+    draft, and `unknown` otherwise, with the next action to make the release a draft by hand.
     """
     entry = record.write("revert-to-draft", release_id=release_id)
     try:
@@ -1249,7 +1249,11 @@ def return_to_draft(gh, record, release_id, why, detail) -> typing.NoReturn:
         raise Stop("unknown", f"{why}; after returning it to draft, the release still reads as published",
                    MAKE_DRAFT_BY_HAND, detail)
     if entry["outcome"] == "unknown":
+        # The release was a draft before publication too, so a read that shows a draft may be a stale one: it is
+        # recorded, but only a revert GitHub acknowledged settles the run.
         record.effect("revert-to-draft-readback", release_id=release_id, outcome="visible")
+        raise Stop("unknown", f"{why}; returning it to draft has an unknown outcome, and a read that shows a draft "
+                   "cannot tell the revert from the release before publication", MAKE_DRAFT_BY_HAND, detail)
     raise Stop("fail", f"{why}; it is a draft again", "Reconcile the draft's assets with the draft receipt by hand "
                "(the publisher never deletes or replaces an asset); promotion is withheld. Then publish again on the "
                "same receipts, or stage again and requalify, as Publisher, Recover, in docs/agents/release-unit.md "
