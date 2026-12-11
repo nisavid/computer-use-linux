@@ -1684,6 +1684,39 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.stub.count("publish"), 1)  # never resent
                 self.assertEqual(receipt["status"], "pass")  # the readback verified the publication
 
+    def test_containment_does_not_wait_for_a_lagging_listing_or_tag(self):
+        # Assets change in the window before publication. The revert follows the asset and endpoint reads at once: the
+        # listing and tag reads, which poll until they show the write, come after it.
+        def swap(stub):
+            asset = stub.releases[self.release_id]["assets"][0]
+            stub.assets[asset].update({"data": b"swapped", "digest": None})
+        listing, update = self.publisher.GitHub.releases_for_tag, self.publisher.GitHub.update_release
+        for label, tag_lags in (("the listing lags", False), ("the listing and the tag lag", True)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                self.stub.before["publish"] = swap
+                events = []
+
+                def reverting(instance, released, payload):
+                    if payload.get("draft") is True:
+                        events.append("revert")
+                    return update(instance, released, payload)
+                patches = [
+                    unittest.mock.patch.object(self.publisher.GitHub, "update_release", reverting),
+                    unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", lambda instance, tag: [
+                        release | {"draft": True} for release in listing(instance, tag)]),
+                    unittest.mock.patch.object(self.publisher.time, "sleep", events.append)]
+                if tag_lags:
+                    patches.append(unittest.mock.patch.object(self.publisher.GitHub, "tag", lambda instance, tag: None))
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    receipt, _ = self.publish(expect=3)
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+                self.assertEqual(events[:events.index("revert")], [])  # no poll before the revert
+
     def test_publish_keeps_the_assets_and_leaves_latest_selection_off(self):
         before = list(self.stub.releases[self.release_id]["assets"])
         receipt, _ = self.publish()

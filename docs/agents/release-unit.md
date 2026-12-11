@@ -610,51 +610,50 @@ after every readback stops the run, named as such. When both reads lag together
 and show a draft as published, no read can tell; the public-download receipt
 and `promote`'s anonymous downloads still fail for a draft.
 
-An asset window remains, and the repository owner has accepted it on the
-basis of the threat model above. GitHub offers no conditional publication, so
-an asset added, replaced, or removed after the last read of the assets and
-before the update is published with the release. Anyone who can edit the
-repository's releases can do this: the owner, a collaborator with push access,
-or a token or app with contents write. The readback after the update detects
-it. It reads the assets by release ID before
-it checks the releases listing, so a listing that lags or shows another release
-does not hide them; it checks every asset's state, size, digest, and bytes
-against the manifest and compares the assets with the draft receipt. The run
-that published then sets the release back to draft at once and ends `fail`, so
-promotion stays withheld. The revert sends only `draft: true`, recorded as its
-own `revert-to-draft` effect and read back; it deletes nothing and sends no
-change to a tag or asset. The changed asset is public until the revert lands.
-Only a revert that GitHub acknowledged, then read back as a draft, ends
-`fail`. If GitHub rejects the revert, its outcome is unknown (even when a read
-then shows a draft, since the release was a draft before publication too and a
-stale read looks the same), the release reads as absent, or the run is
-interrupted while sending it or reading it back, the run ends `unknown`, and its
-next action says to make the release a draft by hand, then reconcile. Four
-exits make no revert, or lose its next action: an interruption between the
-update and the revert, and a failed read of the release or its assets before
-the revert, each end `unknown` without a revert;
-an interruption while the publisher removes its scratch files, even after a
-revert, ends `unknown`. All three name the usual readback next action. The
-fourth is an update whose answer was lost while the release's own endpoint
-still shows a draft after every readback: it ends `unknown` and sends no
-revert, since that read cannot tell a stale read from an update never applied.
-It still checks the assets against the draft receipt. When they match, its
-next action is to read the release back and publish again only once it is
-confirmed to be an unchanged draft. When they differ, its next action says
-that the release may be public with changed assets: read it back now, and make
-it a draft by hand if it is published, then reconcile its assets with the
-draft receipt. A
-verify-only rerun that then finds the assets differing writes nothing and
-refuses with the make-it-a-draft instruction. `promote` refuses a release that
-is a draft or whose assets are incomplete or differ from the manifest; for a
-published release its next action is to reconcile the assets by hand, never to
-stage. The revert relies on two things: GitHub's update-release endpoint
-accepting `draft: true` for a published release, which its API reference
-implies (`true` makes the release a draft) but does not state, and immutable
-releases staying off for this repository, since an immutable release's
-documented editable fields do not include its draft state. If GitHub refuses
-the revert, the run ends `unknown` and the operator restores the draft state
-by hand.
+An asset window remains, and the repository owner has accepted it on the basis
+of the threat model above. GitHub offers no conditional publication, so an
+asset added, replaced, or removed after the last read of the assets and before
+the update is published with the release. Anyone who can edit the repository's
+releases can do this: the owner, a collaborator with push access, or a token or
+app with contents write. The readback after the update detects it. It reads the
+assets by release ID, then the release's own endpoint, and decides on
+containment before it reads the releases listing or the tag, so neither a
+listing that lags or shows another release nor a lagging tag read delays or
+hides it; it checks every asset's state, size, digest, and bytes against the
+manifest and compares the assets with the draft receipt. The run that published
+then sets the release back to draft at once and ends `fail`, so promotion stays
+withheld. The revert sends only `draft: true`, recorded as its own
+`revert-to-draft` effect and read back; it deletes nothing and sends no change
+to a tag or asset. The changed asset is public until the revert lands. Only a
+revert that GitHub acknowledged, then read back as a draft, ends `fail`. If
+GitHub rejects the revert, its outcome is unknown (even when a read then shows
+a draft, since the release was a draft before publication too and a stale read
+looks the same), the release reads as absent, or the run is interrupted while
+sending it or reading it back, the run ends `unknown`, and its next action says
+to make the release a draft by hand, then reconcile. Four exits make no revert,
+or lose its next action: an interruption between the update and the revert, and
+a failed read of the release or its assets before the revert, each end
+`unknown` without a revert; an interruption while the publisher removes its
+scratch files, even after a revert, ends `unknown`. All three name the usual
+readback next action. The fourth is an update whose answer was lost while the
+release's own endpoint still shows a draft after every readback: it ends
+`unknown` and sends no revert, since that read cannot tell a stale read from an
+update never applied. It still checks the assets against the draft receipt.
+When they match, its next action is to read the release back and publish again
+only once it is confirmed to be an unchanged draft. When they differ, its next
+action says that the release may be public with changed assets: read it back
+now, and make it a draft by hand if it is published, then reconcile its assets
+with the draft receipt. A verify-only rerun that then finds the assets
+differing writes nothing and refuses with the make-it-a-draft instruction.
+`promote` refuses a release that is a draft or whose assets are incomplete or
+differ from the manifest; for a published release its next action is to
+reconcile the assets by hand, never to stage. The revert relies on two things:
+GitHub's update-release endpoint accepting `draft: true` for a published
+release, which its API reference implies (`true` makes the release a draft) but
+does not state, and immutable releases staying off for this repository, since
+an immutable release's documented editable fields do not include its draft
+state. If GitHub refuses the revert, the run ends `unknown` and the operator
+restores the draft state by hand.
 
 `promote` refuses unless the receipted release is published with exactly the
 manifest's assets and each asset downloads anonymously at its public URL with

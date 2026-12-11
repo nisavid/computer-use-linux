@@ -959,7 +959,7 @@ def anonymous_downloads(gh, manifest):
     return downloads
 
 
-def release_snapshot(gh, manifest, release_id, records_only=False, downloads=False, settle=False):
+def release_snapshot(gh, manifest, release_id, records_only=False, downloads=False, settle=False, contain=None):
     """Read the release's whole recorded state in one pass; decide nothing.
 
     The reads run in one fixed order: the assets (verified by their bytes) and, with `downloads`, each asset's
@@ -967,7 +967,8 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     its tag, so that a state change during the slow reads is seen; and the tag last, since nothing contains a tag
     changed after its read. `records_only` reads the two release records alone. After the publication write
     (`settle`), a read that can lag the write is read back until it shows it: the endpoint until it shows the release
-    published, the listing until it shows the endpoint's state, and the tag until it exists.
+    published, the listing until it shows the endpoint's state, and the tag until it exists. `contain`, when given, is
+    called with the pass so far (the assets and the endpoint) before the listing and tag reads, which can wait.
     """
     tag = tag_name(manifest)
     assets = public = current = UNREAD
@@ -980,6 +981,8 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
                                             lambda value: value is not None and value.get("draft") is False))
     else:
         endpoint = attempt(lambda: gh.release(release_id))
+    if contain is not None:
+        contain(Snapshot(assets, public, endpoint, UNREAD, UNREAD))
     if settle and not isinstance(endpoint, Failed):
         listing = attempt(lambda: readback(lambda: gh.releases_for_tag(tag), lambda listed: any(
             release.get("id") == release_id and release_state(release) == release_state(endpoint)
@@ -1391,10 +1394,13 @@ def publish(ctx, record, gh, args):
             entry.update(outcome="rejected", error=str(error))
             raise Stop("refused", f"the provider rejected publication: {error}",
                        "Read the release back and reconcile before publishing again.", error.detail) from None
-    final = release_snapshot(gh, manifest, release_id, settle=True)
+    def contain(partial):
+        contain_publication(gh, record, release_id, partial, snapshot_problems(
+            partial, manifest, release_id, "publish", draft=False, receipted=receipted), entry["outcome"])
+    final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain)
     problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
                                  tag=tag_recorded(tag, draft.get("tag"), "draft"))
-    classify_publication(gh, record, release_id, final, problems, entry["outcome"], answered)
+    classify_publication(release_id, final, problems, entry["outcome"], answered)
     latest = gh.latest_release_id()
     present, _ = final.assets
     # The tag observed at entry is replaced by the final pass's, which is the tag the receipt binds.
@@ -1412,18 +1418,15 @@ def publish(ctx, record, gh, args):
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
 
 
-def classify_publication(gh, record, release_id, final, problems, outcome, answered):
-    """Decide publish's readback pass; return only when every recorded fact holds.
+def contain_publication(gh, record, release_id, partial, problems, outcome):
+    """Decide containment from the first part of publish's readback pass: the assets and the endpoint.
 
-    `outcome` is the publication write's (`already-published` on a verify-only rerun). The order is the containment
-    order: a changed release is returned to draft first, even when its state reads are stale, since the assets are read
-    by release ID; then the release's own endpoint decides whether it is published, since a draft there cannot tell a
-    stale read of the draft from a real return to draft, whatever the listing shows; then every other fact. After a
-    write, a fact that contradicts it is a failure; on a verify-only rerun, a refusal.
+    It runs before the listing and tag reads, which can wait for a lagging read, so that a changed release is returned
+    to draft without that wait. A changed release is returned to draft even when its state reads are stale, since the
+    assets are read by release ID. `outcome` is the publication write's (`already-published` on a verify-only rerun).
     """
     already = outcome == "already-published"
-    failed = "refused" if already else "fail"
-    endpoint, assets = final.endpoint, problems.get("assets")
+    endpoint, assets = partial.endpoint, problems.get("assets")
     if isinstance(endpoint, Failed):
         if outcome == "unknown":
             raise Stop("unknown", f"publishing release {release_id} has an unknown outcome, and reading it back "
@@ -1450,6 +1453,20 @@ def classify_publication(gh, record, release_id, final, problems, outcome, answe
                        assets.detail)
         return_to_draft(gh, record, release_id, f"after publication, the release's assets differ from the draft "
                         f"receipt: {assets}", assets.detail)
+
+
+def classify_publication(release_id, final, problems, outcome, answered):
+    """Decide the rest of publish's readback pass, once `contain_publication` returned; return only when every fact
+    holds.
+
+    The release's own endpoint decides first whether it is published, since a draft there cannot tell a stale read of
+    the draft from a real return to draft, whatever the listing shows; then every other fact. After a write, a fact
+    that contradicts it is a failure; on a verify-only rerun, a refusal.
+    """
+    already = outcome == "already-published"
+    failed = "refused" if already else "fail"
+    endpoint = final.endpoint
+    published = release_state(endpoint) == "published"
     if not published:
         raise Stop("refused" if already else "unknown",
                    f"after publication, release {release_id} "
