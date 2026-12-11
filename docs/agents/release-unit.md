@@ -660,7 +660,7 @@ reference implies (`true` makes the release a draft) but does not state, and
 immutable releases staying off for this repository, since an immutable
 release's documented editable fields do not include its draft state. If GitHub
 refuses the revert, the run ends `unknown` and the operator restores the draft
-state by hand.
+state by hand, unless the release is immutable (Recover gives that branch).
 
 `promote` refuses unless the receipted release is published with exactly the
 manifest's assets and each asset downloads anonymously at its public URL with
@@ -926,6 +926,15 @@ the retained files are lost, reconcile the release with its inventory:
 construction cannot resume the same release. The examples below are ordinary
 dispatches, whose `receipt_runs` name runs with live receipt artifacts.
 
+Before each `publish` dispatch, confirm that immutable releases are off for the
+repository, whether set on it or enforced by its owner:
+`gh api repos/nisavid/computer-use-linux/immutable-releases` answers 404 while
+they are off, and `"enabled": true` while they are on (the call needs admin
+read access). A published immutable release cannot be returned to draft, and
+its assets cannot be changed or deleted, so neither the publisher's revert nor
+the repairs by hand under Recover can work. While they are on, do not dispatch
+`publish`: escalate for a recorded maintainer decision.
+
 ```sh
 gh workflow run fork-release-publish.yml --repo nisavid/computer-use-linux --ref main \
   -f step=stage -f unit_run_id=<run-id> -f manifest_sha256=<reviewed-digest> \
@@ -1023,57 +1032,58 @@ fails. The way out is by hand:
      first, as the next paragraph describes.
 
 After an unknown or failed `publish` result, dispatch `publish` again: a
-release that reads as published with the receipted assets is verified without
-a write, whatever workflow changes `main` has taken meanwhile. A release that
+release that reads as published with the receipted assets is verified without a
+write, whatever workflow changes `main` has taken meanwhile. A release that
 still reads as a draft needs the write, which waits until `main`'s workflow
 files match the candidate's. The exception is a `publish` that failed because
 the tag was replaced during publication or no longer peels to the candidate
 (its receipt says to reconcile the tag, and that promotion is withheld):
 dispatching it again cannot recover it, since a rerun refuses such a tag, or a
-missing one, and cannot pass. Reconcile the tag first,
-by hand: have the repository owner, or someone with push access, restore it
-outside the publisher, which never moves a tag. When the draft receipt
-records a tag, restore that tag object. When it records none, publication
-created the tag at the candidate and no receipt names the object it made:
-recreate the tag at the candidate commit. Then dispatch `publish` again; it
-verifies the release without a write, and its receipt records the tag it
-reads. When the replacement must stand, the published release no longer
-matches its receipts: promotion stays withheld, and the release needs a
-recorded maintainer decision. A `publish` that returned the release to
-draft (`fail`, with `revert-to-draft` applied) leaves a draft
-whose assets differ from the draft receipt: reconcile them by hand. `publish`
-refuses that draft while its assets differ from the draft receipt. Once they
-are exactly the receipted assets again, and the draft receipt recorded the tag,
-dispatch `publish` again with the same receipts; otherwise, including a draft
-receipt that recorded no tag (the first publication created it), run `stage`
-again and requalify. A
-`publish` that ended `unknown` around the revert, or a rerun that found the
-published assets differing, needs the release made a draft by hand first.
-A `promote` that failed after its push because an asset was missing or
-differed, or a promoted release that later loses an asset, leaves the stable
-catalog naming a release that cannot serve it. Read the release back with
-`observe`. Restore a missing asset by hand, outside the publisher, with exactly
-the manifest's bytes from the retained release unit (same name, same bytes, so
-the manifest's digest still holds), then dispatch `promote` again with the same
-preimage: it verifies the ref without a write and checks the assets again. An
-asset that cannot be restored with those bytes needs a recorded maintainer
-decision; the publisher never moves the stable ref back. A `promote` that
-failed after its push because the tag no longer is the tag object that the
-publication receipt records needs that tag object restored by hand, outside the
-publisher; then dispatch `promote` again with the same preimage, which
-verifies the ref without a write and checks the tag and the assets again.
-After an unknown push, read the ref back with `git ls-remote` and compare it with the
-authorized preimage and the derived promotion commit. When it is one of the
-two and the authority for that preimage still holds, retry by dispatching
-`promote` again with the same preimage: a ref that already is the derived
-promotion commit is verified without a write. After a "ref moved" result, read the ref
-and obtain authority for its current preimage before promoting again. After a
-refused push that left the ref at its preimage (a branch rule or a hook refused
-the update), resolve that cause, then dispatch `promote` again with the same
-preimage. A
-workflow change on `main` after publication needs no recovery: `publish`'s
-readback and `promote` record it and proceed. A catalog tree that holds workflow files needs a new
-unit.
+missing one, and cannot pass. Reconcile the tag first, by hand: have the
+repository owner, or someone with push access, restore it outside the
+publisher, which never moves a tag. When the draft receipt records a tag,
+restore that tag object. When it records none, publication created the tag at
+the candidate and no receipt names the object it made: recreate the tag at the
+candidate commit. Then dispatch `publish` again; it verifies the release
+without a write, and its receipt records the tag it reads. When the replacement
+must stand, the published release no longer matches its receipts: promotion
+stays withheld, and the release needs a recorded maintainer decision. A
+`publish` that returned the release to draft (`fail`, with `revert-to-draft`
+applied) leaves a draft whose assets differ from the draft receipt: reconcile
+them by hand. `publish` refuses that draft while its assets differ from the
+draft receipt. Once they are exactly the receipted assets again, and the draft
+receipt recorded the tag, dispatch `publish` again with the same receipts;
+otherwise, including a draft receipt that recorded no tag (the first
+publication created it), run `stage` again and requalify. A `publish` that
+ended `unknown` around the revert, or a rerun that found the published assets
+differing, needs the release made a draft by hand first. When the release reads
+as immutable, or a revert was refused while immutable releases were on, neither
+the draft state nor the assets can be repaired: keep promotion withheld and
+escalate for a recorded maintainer decision instead. A `promote` that failed
+after its push because an asset was missing or differed, or a promoted release
+that later loses an asset, leaves the stable catalog naming a release that
+cannot serve it. Read the release back with `observe`. Restore a missing asset
+by hand, outside the publisher, with exactly the manifest's bytes from the
+retained release unit (same name, same bytes, so the manifest's digest still
+holds), then dispatch `promote` again with the same preimage: it verifies the
+ref without a write and checks the assets again. An asset that cannot be
+restored with those bytes needs a recorded maintainer decision; the publisher
+never moves the stable ref back. A `promote` that failed after its push because
+the tag no longer is the tag object that the publication receipt records needs
+that tag object restored by hand, outside the publisher; then dispatch
+`promote` again with the same preimage, which verifies the ref without a write
+and checks the tag and the assets again. After an unknown push, read the ref
+back with `git ls-remote` and compare it with the authorized preimage and the
+derived promotion commit. When it is one of the two and the authority for that
+preimage still holds, retry by dispatching `promote` again with the same
+preimage: a ref that already is the derived promotion commit is verified
+without a write. After a "ref moved" result, read the ref and obtain authority
+for its current preimage before promoting again. After a refused push that left
+the ref at its preimage (a branch rule or a hook refused the update), resolve
+that cause, then dispatch `promote` again with the same preimage. A workflow
+change on `main` after publication needs no recovery: `publish`'s readback and
+`promote` record it and proceed. A catalog tree that holds workflow files needs
+a new unit.
 
 `python3 scripts/fork_release_publish_test.py` is the publisher's regression
 test. It constructs a real unit from a stub runtime and a fixture allocation
