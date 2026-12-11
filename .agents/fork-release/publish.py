@@ -121,7 +121,8 @@ class ApiError(Exception):
     """A read failed, or the provider rejected a write; the body stays out of the message."""
 
     def __init__(self, method, label, status=None, body=b"", unit="HTTP", reason=None):
-        # `reason` is fixed text that stands in for a status when the request ended without one.
+        # `reason` is fixed text that stands in for the status: a request ended without one, or the client refused an
+        # answer whose status it accepted.
         super().__init__(f"{method} {label} returned {reason or f'{unit} {status}'}")
         self.status = status
         self.detail = body[:300].decode("utf-8", "replace") if isinstance(body, bytes) else str(body)[:300]
@@ -159,8 +160,8 @@ def strict_json(data, what):
 #
 # The shape checks below are a second line of defence, for the receipts a workflow reads and for every receipt the
 # publisher writes (which pass through `redact`). They match only the listed shapes: they hold every string to
-# printable ASCII and refuse filesystem paths, other URLs, email addresses, and the listed credential shapes, but a
-# credential of another shape (`token=...`, `password: ...`) passes them. A URL of this repository is exempt only
+# printable ASCII and refuse absolute and home-relative paths, other URLs, email addresses, and the listed credential
+# shapes, but a relative path and a credential of another shape (`token=...`, `password: ...`) pass them. A URL of this repository is exempt only
 # from the path and other-URL checks: its text is still checked for email addresses and credentials. No receipt the
 # publisher writes holds a URL (its messages name request paths only), so a repository URL may carry a path and
 # nothing else: any query, fragment, or `@` (userinfo included) is refused, with no allow-list of query shapes.
@@ -630,7 +631,7 @@ class GitHub:
     def release(self, release_id):
         release = self.get_json(f"/releases/{release_id}", absent_ok=True)
         if release is not None and (not isinstance(release, dict) or release.get("id") != release_id):
-            raise ApiError("GET", f"releases/{release_id}", 200, b"another release ID")
+            raise ApiError("GET", f"releases/{release_id}", 200, reason="another release ID")
         return release
 
     def release_assets(self, release_id):
@@ -745,6 +746,11 @@ def check_tag(gh, manifest, observations):
                 f"the manifest binds tag object {publication['tag_object']} ({publication['tag_object_type']}), "
                 f"but the observed tag is {observed}")
     return observed
+
+
+def describe_tag(observed):
+    """A tag's object and type as validated identities, or None for no tag."""
+    return f"{observed['tag_object']} ({observed['tag_object_type']})" if observed else None
 
 
 def require_recorded_tag(tag, observed, recorded, source):
@@ -974,6 +980,9 @@ def stage(ctx, record, gh, args):
         entry = record.write("create-draft")
         try:
             created = gh.create_release(payload)
+            if api_id(created.get("id")) is None:
+                # The write was accepted, but its answer names no release: as unresolved as an unreadable answer.
+                raise UnknownOutcome("POST releases returned no valid release ID")
             entry.update(outcome="applied", release_id=api_id(created.get("id")))
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
@@ -1093,6 +1102,14 @@ def publish(ctx, record, gh, args):
         require([describe_asset(before[name]) for name in sorted(before)] == receipted,
                 f"draft {release_id} no longer holds the receipted assets", "Stage again and requalify the draft.")
         require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
+        # Read the tag again just before the write: one that appeared or moved while the draft was verified is not the
+        # tag the checks above allowed. A tag that changes after this read and before the write is not seen until the
+        # readback below, since the provider offers no conditional publication.
+        current_tag = gh.tag(tag)
+        if current_tag != observed_tag:
+            refuse(f"tag {tag} changed while publish verified the draft: it reads as {describe_tag(current_tag)}, "
+                   f"not {describe_tag(observed_tag)}",
+                   "Read the tag back with `observe` and reconcile it before publishing again.")
         # The write creates the tag only when none exists; it must not adopt one that appeared after staging.
         # (A verify-only rerun cannot tell its own earlier creation from a replacement, so it does not check this.)
         if draft.get("tag") is None and observed_tag is not None:

@@ -565,6 +565,27 @@ class StageTest(PublisherCase):
         self.assertRegex(stderr, "competing writer")
         self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
 
+    def create_answering(self, answer):
+        """The create applies, but its answer is `answer` rather than the created release."""
+        self.stub.before["create"] = lambda stub: stub.add_release(target=self.fixture.candidate)
+        self.stub.faults["create"] = (201, answer)
+
+    def assert_read_back_not_repeated(self, receipt):
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(self.stub.count("create"), 1)
+        self.assertEqual(self.effects(receipt)[:2], [("create-draft", "unknown"), ("create-draft-readback", "visible")])
+        self.assertEqual(self.asset_names(self.staged_release()), sorted(self.fixture.assets()))
+
+    def test_a_create_answer_without_a_release_id_is_read_back_not_repeated(self):
+        self.create_answering({})
+        receipt, _ = self.stage()
+        self.assert_read_back_not_repeated(receipt)
+
+    def test_a_create_answer_with_an_invalid_release_id_is_read_back_not_repeated(self):
+        self.create_answering({"id": "101", "tag_name": TAG, "draft": True})
+        receipt, _ = self.stage()
+        self.assert_read_back_not_repeated(receipt)
+
     def test_a_created_draft_the_listing_does_not_show_yet_is_unknown(self):
         original = self.publisher.GitHub.releases_for_tag
 
@@ -1016,14 +1037,18 @@ class OutsideTextTest(PublisherCase):
                     self.stub.releases[release_id][field] = plant
                     _, receipt = self.stage_planted(plant)
                     self.assertEqual(receipt["status"], "refused")
-            with self.subTest(plant=plant, field="id in the answer to a single-release read"):
-                self.reset()
-                release_id = self.stub.add_release(target=self.fixture.candidate)
-                # The listing is valid; only the read of that one release answers with another ID.
-                self.stub.faults["get-release"] = (200, self.stub.release_json(release_id) | {"id": plant,
-                                                                                                "draft": False})
-                _, receipt = self.stage_planted(plant)
-                self.assertNotEqual(receipt["status"], "pass")
+            # The listing is valid; only the read of that one release answers with another ID. As a draft, the answer
+            # differs only in its ID; as a published release, a message about its state would name the planted ID.
+            for state, change in (("a draft", {}), ("published", {"draft": False})):
+                with self.subTest(plant=plant, field=f"id in the answer to a single-release read, {state}"):
+                    self.reset()
+                    release_id = self.stub.add_release(target=self.fixture.candidate)
+                    self.stub.faults["get-release"] = (200, self.stub.release_json(release_id) | {"id": plant} | change)
+                    _, receipt = self.stage_planted(plant)
+                    self.assertEqual(receipt["status"], "refused")
+                    self.assertEqual(receipt["observations"]["result"],
+                                     f"GET releases/{release_id} returned another release ID")
+                    self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
             with self.subTest(plant=plant, field="id in the answer to a create"):
                 self.reset()
                 self.stub.faults["create"] = (201, {"id": plant, "tag_name": TAG, "draft": True})
@@ -1551,6 +1576,38 @@ class PublishTest(PublisherCase):
         receipt, stderr = self.publish(expect=2)
         self.assertRegex(stderr, "the draft receipt records no tag")
         self.assertRegex(receipt["next_action"], "run stage again")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
+    def tag_changing_while_publish_verifies(self, change):
+        """Run `change` once publish has verified the draft's assets, before its write."""
+        original = self.publisher.receipted_release
+
+        def verified_then_changed(gh, manifest, release_id, draft):
+            result = original(gh, manifest, release_id, draft=draft)
+            if draft:
+                change()
+            return result
+        return unittest.mock.patch.object(self.publisher, "receipted_release", verified_then_changed)
+
+    def test_a_tag_that_appears_while_publish_verifies_a_tagless_draft_refuses_the_write(self):
+        with self.tag_changing_while_publish_verifies(lambda: self.annotate("d" * 40)):
+            receipt, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed while publish verified the draft: it reads as d{{40}} \\(tag\\), "
+                                 "not None")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
+    def test_a_recorded_tag_that_moves_while_publish_verifies_the_draft_refuses_the_write(self):
+        self.annotate("a" * 40)
+        staged, _ = self.stage()
+        draft = self.save(staged, "draft-tagged.json")
+        with self.tag_changing_while_publish_verifies(lambda: self.annotate("b" * 40)):
+            receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(draft))
+        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed while publish verified the draft: it reads as b{{40}} \\(tag\\), "
+                                 "not a{40} \\(tag\\)")
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
