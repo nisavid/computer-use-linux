@@ -671,44 +671,47 @@ its identity, dates, and message are fixed by the catalog commit and the
 preimage, so every run derives the same commit. With `absent`, it is the
 parentless catalog commit itself. `promote` refuses a catalog tree that holds
 `.github/workflows`, the one case in which the workflow token's restriction
-could reach it. It pushes the promotion commit, which is a fast-forward from the
-observed preimage, with a lease on that preimage:
-`git push --force-with-lease=refs/heads/latest-stable:<observed-preimage>
-<remote> <promotion-commit>:refs/heads/latest-stable`. For an absent ref the
-lease is empty (`--force-with-lease=refs/heads/latest-stable:`), so the ref
-must still be absent. The update is still a fast-forward, so a branch rule
-that forbids non-fast-forward updates does not block it. The lease makes the
-remote refuse the push if the ref moved, was rewound to an ancestor of the
-preimage, was deleted, or appeared after the observation. `promote` reads the
-ref back after the push, records it, and never sends the push again. Git's
-porcelain line for the ref decides what the push did. The flag `=` means the
-remote already held the promotion commit (another writer delivered the same
-commit first), so the push is recorded as the no-write `already-promoted`; a
-fast-forward, forced, or new-ref flag records `applied`; `!` with the summary
-`[rejected]` or `[remote rejected]` records a refusal. A refused push ends
-`fail` when the ref then reads as anything but the promotion commit. When it
-reads as the promotion commit, another writer delivered that commit, and the
-run goes on to the readback as after an up-to-date push, with nothing written.
-When the ref reads as anything but the observed preimage, the result is "ref
-moved". When it still holds the preimage, as when a branch rule
-or a hook refused the update, the result says that the push was not applied,
-and `promote` may be dispatched again once the cause is resolved. A push that
-exits non-zero without such a line (with another `!` summary, such as
+could reach it. It pushes the promotion commit, which is a fast-forward from
+the observed preimage, with a lease on that preimage: `git push
+--force-with-lease=refs/heads/latest-stable:<observed-preimage> <remote>
+<promotion-commit>:refs/heads/latest-stable`. For an absent ref the lease is
+empty (`--force-with-lease=refs/heads/latest-stable:`), so the ref must still
+be absent. The update is still a fast-forward, so a branch rule that forbids
+non-fast-forward updates does not block it. The lease makes the remote refuse
+the push if the ref moved, was rewound to an ancestor of the preimage, was
+deleted, or appeared after the observation. `promote` reads the ref back after
+the push, records it, and never sends the push again. One rule records what the
+push did, from what Git reports alone. Git's porcelain line for the ref decides
+first. The flag `=` means the remote already held the promotion commit (another
+writer delivered the same commit first), so the push is recorded as the
+no-write `already-promoted`; a fast-forward, forced, or new-ref flag records
+`applied`; `!` with the summary `[rejected]` or `[remote rejected]` records a
+refusal. Without such a line, a zero exit records `applied`, and a non-zero
+exit records `unknown`. A refused push ends `fail` when the ref then reads as
+anything but the promotion commit. When it reads as the promotion commit,
+another writer delivered that commit, and the run goes on to the readback as
+after an up-to-date push, with nothing written. When the ref reads as anything
+but the observed preimage, the result is "ref moved". When it still holds the
+preimage, as when a branch rule or a hook refused the update, the result says
+that the push was not applied, and `promote` may be dispatched again once the
+cause is resolved. A push recorded `unknown` (with another `!` summary, such as
 `[remote failure]`, which means the remote did not report the update, or with
-none), while the ref reads as anything but the promotion commit, ends
-`unknown`: its answer may have been lost after the remote applied the update.
-A push that Git reports as applied or up to date ends `fail` when the ref then
-reads as another commit, because a competing writer moved it; one that Git
-acknowledged is still recorded as `applied`. When a read of the ref back fails
-(its listing after the push, or the fetch that reads back its commit, tree, and
-parents), the porcelain line still decides the recorded effect: after a push
-that Git reports as up to date or refused, or with the ref already promoted,
-nothing was written and the run refuses; after any other, it ends `unknown`.
-This is the publisher's only lease, and it never forces an unleased update.
-When the ref already is the promotion commit derived from the authorized
-preimage, `promote` writes nothing.
-It reads back the ref, its tree, and its parents, and the receipt binds
-`promotion_commit` with the authorized and observed preimages.
+no line) ends `unknown` while the ref reads as anything but the promotion
+commit: its answer may have been lost after the remote applied the update. When
+the ref reads as the promotion commit, the run goes on to the readback with the
+push still recorded `unknown` and a `push-readback` effect recording the commit
+as `visible`, since another writer may have delivered it. A push that Git
+reports as applied or up to date ends `fail` when the ref then reads as another
+commit, because a competing writer moved it; one that Git acknowledged is still
+recorded as `applied`. When a read of the ref back fails (its listing after the
+push, or the fetch that reads back its commit, tree, and parents), the
+porcelain line still decides the recorded effect: after a push that Git reports
+as up to date or refused, or with the ref already promoted, nothing was written
+and the run refuses; after any other, it ends `unknown`. This is the
+publisher's only lease, and it never forces an unleased update. When the ref
+already is the promotion commit derived from the authorized preimage, `promote`
+writes nothing. It reads back the ref, its tree, and its parents, and the
+receipt binds `promotion_commit` with the authorized and observed preimages.
 
 The lease covers only the ref, not the release's assets or its tag, and anyone
 who can edit the repository's releases can delete or replace an asset at any
