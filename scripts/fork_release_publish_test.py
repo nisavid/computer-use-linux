@@ -2613,8 +2613,11 @@ class PromoteTest(PublisherCase):
         self.assertRegex(stderr, "after the push, .* but the releases naming")
         self.assertRegex(receipt["next_action"], "^Reconcile the releases for this tag")
 
-    def push_reporting_failure(self, apply, move=False):
-        """A push that exits 128 with no refusal line: it may apply first (a lost answer), then a competitor moves."""
+    def push_reporting_failure(self, apply, move=False, summary=None):
+        """A push that exits non-zero without a refusal: it may apply first (a lost answer), then a competitor moves.
+
+        With `summary`, the porcelain output marks the ref `!` with that summary and the exit is 1; otherwise there is
+        no table and the exit is 128."""
         pushing = self.publisher.GIT
 
         def push(command, env):
@@ -2624,8 +2627,30 @@ class PromoteTest(PublisherCase):
                 pushing(command, env)
             if move:
                 self.seed_stable("competitor after the push")
+            if summary is not None:
+                stdout = f"To remote\n!\t{command[-1]}\t{summary}\nDone\n".encode()
+                return subprocess.CompletedProcess(command, 1, stdout, b"error: failed to push some refs")
             return subprocess.CompletedProcess(command, 128, b"", b"fatal: the remote end hung up unexpectedly")
         return unittest.mock.patch.object(self.publisher, "GIT", push)
+
+    def test_a_remote_failure_line_is_not_a_refusal(self):
+        # Git marks a ref `!` with [remote failure] when the remote did not report the update: it may have applied.
+        previous = self.seed_stable()
+        with self.push_reporting_failure(True, True, "[remote failure] (remote failed to report status)"):
+            receipt, stderr = self.promote(preimage=previous, expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("push", "unknown")])
+        self.assertNotRegex(stderr, "refused")
+        self.assert_stable_ref_recovery(receipt)
+
+    def test_a_remote_rejected_line_is_a_refusal(self):
+        # A pre-receive hook's refusal: nothing applied, and the ref still holds the preimage.
+        previous = self.seed_stable()
+        with self.push_reporting_failure(False, False, "[remote rejected] (pre-receive hook declined)"):
+            receipt, stderr = self.promote(preimage=previous, expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertEqual(self.effects(receipt), [("push", "rejected")])
+        self.assertRegex(stderr, "was not applied; the ref still holds the preimage")
 
     def test_a_failed_push_without_a_refusal_line_is_unknown(self):
         for label, apply, move in (("applied, then moved", True, True), ("not applied", False, False)):

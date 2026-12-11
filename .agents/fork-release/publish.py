@@ -1485,10 +1485,13 @@ def promote(ctx, record, gh, args):
         record.observations["final_ref"] = final
         if final != target:
             # Git exits 0 only when the remote took the update: the push applied, and a competing writer moved the ref
-            # after it. A non-zero exit is a refusal only when the porcelain output marks the ref `!`; without that
-            # line the answer may have been lost after the remote applied the update, so the outcome is unknown.
-            refused = any(line.split("\t")[0] == "!" and line.split("\t")[1:2] == [f"{target}:{STABLE_REF}"]
-                          for line in result.stdout.decode("utf-8", "replace").splitlines())
+            # after it. A non-zero exit is a refusal only when the porcelain output marks the ref `!` with a
+            # [rejected] or [remote rejected] summary. Any other line ([remote failure] means the remote did not report
+            # the update), or none, may hide an update the remote applied before its answer was lost: unknown.
+            refused = any(fields[0] == "!" and fields[1:2] == [f"{target}:{STABLE_REF}"]
+                          and fields[2:3] and fields[2].startswith(("[rejected]", "[remote rejected]"))
+                          for fields in (line.split("\t") for line in
+                                         result.stdout.decode("utf-8", "replace").splitlines()))
             entry["outcome"] = "applied" if result.returncode == 0 else "rejected" if refused else "unknown"
             if result.returncode != 0 and not refused:
                 raise Stop("unknown", f"the push to {STABLE_REF} exited {result.returncode} without a refusal, and the "
