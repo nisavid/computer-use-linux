@@ -462,8 +462,9 @@ finds the release already published, and `promote`, are therefore not blocked
 by a later workflow change on `main`. Every `stage` run, even one that would
 write nothing, and a `publish` write that is still pending wait until `main`'s
 workflow files match the candidate's again. The prologue also refuses unless
-each receipt has exactly the receipt fields with the right types and is
-public-safe (see below), and the operation's required receipts are present,
+each receipt has exactly the receipt fields with the right types and passes
+the shape check (see Public-safe records), and the operation's required
+receipts are present,
 `pass`, and bound to the same manifest digest. A route receipt
 names its route in `identities.route` (`account_zip` or `catalog`). A route
 receipt whose status is `fail` or `unknown`, such as one recording an account
@@ -479,9 +480,16 @@ receipt (for `publish`) or the publication receipt (for `promote`) records;
 candidate during publication fails the run and is not recorded as passing.
 When the draft receipt records no tag, the `publish` write creates it, and
 `publish` refuses to write if a tag has appeared since staging: reconcile the
-tag, then run `stage` again so that a new draft receipt records it. A
-verify-only `publish` rerun cannot tell its own earlier creation from a
-replacement, so it records the tag it reads.
+tag, then run `stage` again so that a new draft receipt records it. Just
+before its write, `publish` reads the tag once more and refuses if it differs
+from its first read, so a tag that appears or moves while the draft is
+verified stops the write. A window remains between that read and the write,
+since GitHub offers no conditional publication: a tag that changes there is
+seen only by the readback after the write, which fails the run for a recorded
+tag that moved or a tag that no longer peels to the candidate. When the draft
+receipt records no tag, a tag created in that window at the candidate is
+recorded as the publication's tag. A verify-only `publish` rerun cannot tell
+its own earlier creation from a replacement, so it records the tag it reads.
 Binding a manifest release ID in `publish` and `promote` waits for the builder
 to bind existing identities (#69).
 
@@ -548,7 +556,8 @@ derived from the authorized preimage, `promote` writes nothing. It reads back th
 binds `promotion_commit` with the authorized and observed preimages.
 
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
-429 response, or a 2xx response with an unreadable body) is never sent again
+429 response, a 2xx response with an unreadable body, or a draft creation
+whose answer names no valid release ID) is never sent again
 in the same run. The publisher reads the destination back: when the effect is
 visible it continues; otherwise, or when the readback itself fails, it stops
 with status `unknown`. A failed or unreadable read after a write also ends
@@ -574,38 +583,51 @@ in receipts rather than the manifest.
 
 The repository is public, so its workflow inputs, run logs, and artifacts are
 public. The publisher builds every string of a receipt it writes only from
-fixed text and values it has validated: versions, digests, commit and object
-IDs, numeric release and asset IDs, the manifest's asset names, statuses, and
-its own request paths. Text from outside the publisher never reaches a
-receipt. That covers a provider's response body, reason phrase, and redirect
-location; a provider field it has not validated, such as an unapproved
-asset's name, a release's target, or an asset's state; an exception's text, a
-command's output or standard error, and the builder's diagnostics; an input
-receipt's keys and any kind or route the operation does not take; and an
-argument or workflow environment value it does not expect, which the receipt
-records as `unrecognized` (an unexpected `--manifest-sha256` as null). Such
-text reaches only a local terminal. In Actions the publisher prints a summary
-of the receipt (status, kind, digests, identities, effects, procedure
-revision, and next action) and its message.
+fixed text, values it produces itself (timestamps and computed digests), and
+values it has validated: versions, digests, commit and object IDs, numeric
+release and asset IDs, the manifest's asset names, statuses, workflow run
+numbers, the expected repository and refs, and its own request paths.
+Unvalidated text from outside the publisher never reaches a receipt. That
+covers a provider's response body, reason phrase, and redirect location; a
+provider field it has not validated, such as an unapproved asset's name, a
+release's target, or an asset's state; an exception's text, a command's output
+or standard error, and the builder's diagnostics; an input receipt's keys and
+any kind or route the operation does not take; and an argument or workflow
+environment value that fails its check, which the receipt records as
+`unrecognized` (a malformed `--manifest-sha256` as null). The checks are of
+shape for digests, run numbers, and commit IDs, and of equality for the
+repository, the workflow ref, and the branch ref. In Actions an operation
+prints only a summary of its receipt (status, kind, digests, identities,
+effects, procedure revision, and next action) and its message, and `check`
+prints only its result or its refusal message; the local detail of a stop is
+printed only outside Actions. Argument parsing is the one exception: it
+rejects an argument it cannot parse by echoing it before any receipt exists,
+so the workflow passes only arguments its wrapper has validated.
 
-A shape check is the second line of defence. It applies to every receipt a
-workflow reads and to every receipt the publisher writes, and it matches only
-the shapes it lists: every string must be printable ASCII of at most 1,000
-characters, and none may hold a filesystem path, a URL outside this
-repository, an email address, or a listed credential shape (GitHub token
-prefixes, a bearer token or `Authorization:` header, `x-access-token`, or a
-PEM block). A credential of another shape, such as `token=...` or
-`password: ...`, passes it; the guarantee above does not rest on it. No
-receipt the publisher writes holds a URL, so a URL of this repository may
-carry a path only: a `?`, `#`, or `@` anywhere after the repository name is
-refused, and so is userinfo in any URL. A bare repository URL may end in
-`.git`, and it may be followed by the end of the string, a space, or sentence
-punctuation (`.`, `,`, `)`, `"`, `'`, `;`, `:`) before either; a longer
-repository name is a URL outside this repository. The publisher refuses an
-input receipt that fails, and it replaces any such string in its own receipts
-with `withheld: not public-safe`. An input receipt is already public when a
-workflow reads it, so whoever writes one keeps credentials out of it; the
-publisher copies from it only values it validates.
+A shape check is the second line of defence. It applies to every input
+receipt the publisher reads and to every receipt it writes, and it matches
+only the shapes it lists. Every string must be printable ASCII without a
+backslash, at most 1,000 characters long (an object key at most 100). None
+may hold an absolute or home-relative path (`/` or `~/` followed by a letter,
+digit, `.`, `_`, or `-`, at the start of the string or after whitespace, a
+quote, `(`, `[`, `{`, `=`, `,`, `;`, or `:`), a `scheme://` URL other than
+one of this repository, an email address, or a listed credential shape: a
+GitHub token prefix (`ghp_`, `gho_`, `ghu_`, `ghs_`, or `ghr_` followed by at
+least eight letters or digits, or `github_pat_`), `bearer` followed by
+whitespace, `%20`, or `+`, `authorization:`, `x-access-token`, or `-----begin`,
+in any case. A relative path such as `notes/private` or `../secret.txt`, a
+path inside a word, and a credential of another shape, such as `token=...` or
+`password: ...`, pass it; the guarantee above does not rest on it. No receipt
+the publisher writes holds a URL, so a URL of this repository may carry a path
+only: a `?`, `#`, or `@` anywhere in it after the repository name is refused,
+and so is userinfo in any URL. A bare repository URL may end in `.git`, and it
+may be followed by the end of the string, whitespace, or sentence punctuation
+(`.`, `,`, `)`, `"`, `'`, `;`, `:`) before either; a longer repository name is
+a URL outside this repository. The publisher refuses an input receipt that
+fails, and in its own receipts it replaces any such string with `withheld: not
+public-safe` and any such key with `withheld-<n>`. An input receipt is
+already public when a workflow reads it, so whoever writes one keeps
+credentials out of it; the publisher copies from it only values it validates.
 Account identifiers and other private observations need a restricted record
 outside workflow artifacts, which the public receipt names by digest; no such
 channel exists yet.
