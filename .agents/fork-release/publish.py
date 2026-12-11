@@ -849,9 +849,6 @@ NOT_THIS_RELEASE = f"If it does not, it may now serve another release: {ESCALATE
 MAKE_DRAFT_BY_HAND = (f"Read the release back with `observe`. If it still shows {THIS_RELEASE}, make it a draft again "
                       "by hand, outside the publisher, then reconcile its assets with the draft receipt. "
                       f"{NOT_THIS_RELEASE} Promotion is withheld.")
-REVERT_WITHHELD = (f"Read the release back with `observe`. If it still shows {THIS_RELEASE}, make it a draft by hand, "
-                   f"outside the publisher; then reconcile its record and its assets by hand. {NOT_THIS_RELEASE} "
-                   "Promotion is withheld.")
 CONFIRM_BEFORE_REVERT = ("Read the release back with `observe` and compare its assets with the draft receipt. If they "
                          "match, dispatch publish again: it verifies the publication without a write. If they differ "
                          f"and the release still shows {THIS_RELEASE}, make it a draft by hand, outside the publisher, "
@@ -920,6 +917,9 @@ REVERT_ANSWER_MOVED = f"In GitHub's answer to the revert, the release {MOVED}"
 REVERT_READBACK_MOVED = f"After the revert, the release {MOVED}"
 PUBLISH_ANSWER_MOVED = f"In GitHub's answer to the publication, the release {MOVED}"
 PUBLISH_READBACK_MOVED = f"After publication, the release {MOVED}"
+PUBLISH_FIRST_PASS_MOVED = f"On the run's first read, the release {MOVED}"
+UNREAD_ESCALATION = (f"The release was not read back as {THIS_RELEASE}. Read it back with `observe`; {ESCALATE}. "
+                     "Promotion is withheld.")
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
                       "docs/agents/release-unit.md).")
 DOWNLOAD_WITHHELD = ("Promotion is withheld until ordinary public download works; record a failed public-download "
@@ -1470,6 +1470,8 @@ def publish(ctx, record, gh, args):
     # refuses before any check that only a write needs, and a failed read of one hides no contradiction the other shows.
     first = release_snapshot(gh, manifest, release_id, records_only=True)
     require_snapshot(snapshot_problems(first, manifest, release_id, "publish", draft=None))
+    for read in release_reads(first, release_id):  # its ID, tag, and target, before `already` is decided
+        require_ours(manifest, release_id, read, "first-pass", "refused", "on the run's first read")
     already = release_state(first.endpoint) == "published"
     answer = None  # GitHub's answer to the publication update, which no later read can show
     if already:
@@ -1542,27 +1544,27 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
     endpoint, assets = partial.endpoint, problems.get("assets")
     if isinstance(endpoint, Failed) and isinstance(assets, Stop):
         # The assets are confirmed to differ and the release's state is unread: no revert, the change reported first.
-        raise Stop("refused" if already else "unknown", f"after publication, the release's assets differ from the "
-                   f"draft receipt: {assets}{failed_reads(problems)}", MAY_BE_PUBLIC, assets.detail)
+        conclude(manifest, release_id, endpoint, "publish-readback", "refused" if already else "unknown",
+                 f"after publication, the release's assets differ from the draft receipt: {assets}",
+                 detail=assets.detail)
     if isinstance(endpoint, Failed):
         return  # the release's state is unread: no revert, and the whole pass decides
     published = release_state(endpoint) == "published"
     if outcome == "unknown" and not published:
         # The release may be published anyway, so its assets are judged as the run that published judges them; with no
         # acknowledgement this run sends no revert, and a failed read of them leaves it unknown, named beside the state.
+        lead = f"publishing release {release_id} has an unknown outcome"
         if isinstance(assets, Stop):
-            raise Stop("unknown", f"publishing release {release_id} has an unknown outcome, it still reads as a draft, "
-                       f"and its assets differ from the draft receipt: {assets}", MAY_BE_PUBLIC, assets.detail)
-        raise Stop("unknown", f"publishing release {release_id} has an unknown outcome and it still reads as a draft"
-                   f"{failed_reads(problems)}",
-                   "Read the release back again; publish again only once it is confirmed to be an unchanged draft.")
+            conclude(manifest, release_id, endpoint, "unconfirmed-changed", "unknown", lead,
+                     f", and its assets differ from the draft receipt: {assets}", assets.detail)
+        conclude(manifest, release_id, endpoint, "unconfirmed", "unknown", lead, failed_reads(problems))
     if isinstance(assets, Stop):
         if already:
             # A verify-only rerun writes nothing: the containment write belongs to the run that published.
-            raise Stop("refused", f"the release's assets differ from the draft receipt: {assets}", MAKE_DRAFT_BY_HAND,
-                       assets.detail)
-        return_to_draft(gh, record, manifest, release_id, receipted, f"after publication, the release's assets "
-                        f"differ from the draft receipt: {assets}", assets.detail)
+            conclude(manifest, release_id, endpoint, "verify-changed", "refused",
+                     f"the release's assets differ from the draft receipt: {assets}", detail=assets.detail)
+        return_to_draft(gh, record, manifest, release_id, receipted, endpoint, f"after publication, the release's "
+                        f"assets differ from the draft receipt: {assets}", assets.detail)
 
 
 def classify_publication(manifest, release_id, final, problems, outcome, answer):
@@ -1581,37 +1583,31 @@ def classify_publication(manifest, release_id, final, problems, outcome, answer)
     failed = "refused" if already else "fail"
     order = ("assets", "endpoint", "listing", "tag")
     note = failed_reads(problems, order)
-    if answer is not None and not still_ours(answer, manifest, release_id):
-        raise Stop(failed, f"after publication: GitHub's answer to the update shows that "
-                   f"{moved_reason(answer, manifest, release_id)}{note}", PUBLISH_ANSWER_MOVED)
-    moved = [read for read in release_reads(final, release_id) if read is not None
-             and not still_ours(read, manifest, release_id)]
-    if moved:
-        raise Stop("unknown" if outcome == "unknown" else failed,
-                   f"after publication, {moved_reason(moved[0], manifest, release_id)}{note}", PUBLISH_READBACK_MOVED)
+    require_ours(manifest, release_id, answer, "publish-answer", failed,
+                 "after publication, GitHub's answer to the update", note)
+    for read in release_reads(final, release_id):
+        require_ours(manifest, release_id, read, "publish-readback", "unknown" if outcome == "unknown" else failed,
+                     "after publication", note)
     endpoint, status = final.endpoint, failed
     readable = not isinstance(endpoint, Failed)
     if readable and release_state(endpoint) != "published":
-        raise Stop("refused" if already else "unknown",
-                   f"after publication, release {release_id} "
-                   f"{'reads as absent' if endpoint is None else 'still reads as a draft'} at its own endpoint",
-                   CONFIRM_PUBLICATION)
+        conclude(manifest, release_id, endpoint, "still-draft", "refused" if already else "unknown",
+                 "after publication")
     # With the endpoint unread, the answer's state is not judged either: only the endpoint decides it.
     answered = None if answer is None else problem_of(lambda: check_release(answer, manifest,
                                                                             False if readable else None, release_id))
     if answered is not None:
-        raise Stop(failed, f"after publication: GitHub's answer to the update shows that {answered}{note}",
-                   "Reconcile the published release by hand; promotion is withheld.")
+        conclude(manifest, release_id, answer, "answer-wrong", failed,
+                 f"after publication: GitHub's answer to the update shows that {answered}", note)
     if readable:
         found = first_contradiction(problems, order)
     else:
         found = confirmed_contradiction(problems, order)
-        if found is None:
-            if outcome == "unknown":
-                raise Stop("unknown", f"publishing release {release_id} has an unknown outcome, and reading it back "
-                           f"failed: {endpoint.error}", "Read the release back before any further write.",
-                           getattr(endpoint.error, "detail", None))
-            raise endpoint.error  # a failed read: unknown after the write, with no revert
+        if found is None:  # a failed read: unknown after the write, with no revert
+            conclude(manifest, release_id, endpoint, "publish-readback", "refused" if already else "unknown",
+                     f"publishing release {release_id} has an unknown outcome" if outcome == "unknown"
+                     else "after publication",
+                     detail=getattr(endpoint.error, "detail", None))
         status = "unknown" if outcome == "unknown" else failed
     if found is not None:
         fact, problem, note = found
@@ -1639,24 +1635,70 @@ def still_ours(release, manifest, release_id):
     return moved_reason(release, manifest, release_id) is None
 
 
-def withhold_revert(record, manifest, release_id, why, detail, reason=None,
-                   next_action=REVERT_WITHHELD) -> typing.NoReturn:
+def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=None) -> typing.NoReturn:
+    """End a run with a conclusion about this run's release: the one way publish's first pass, `contain_publication`,
+    `classify_publication`, `withhold_revert`, and `return_to_draft` say what the release is or what to do with it by
+    hand. `read` is the latest read of the record the conclusion rests on, and `still_ours` (its ID, tag, and target)
+    judges it first: a record that no longer reads as this run's publication, or that was not read (absent, a failed
+    read, or `UNREAD`), gets only the escalation and no claim about its state. A kind without a claim (None) is only
+    for a record that is not shown to be this run's publication."""
+    claim, action, moved = {
+        "first-pass": (None, None, PUBLISH_FIRST_PASS_MOVED),
+        "publish-answer": (None, None, PUBLISH_ANSWER_MOVED),
+        "publish-readback": (None, None, PUBLISH_READBACK_MOVED),
+        "unconfirmed-changed": (", it still reads as a draft", MAY_BE_PUBLIC, PUBLISH_READBACK_MOVED),
+        "unconfirmed": (" and it still reads as a draft", "Read the release back again; publish again only once it is "
+                        "confirmed to be an unchanged draft.", PUBLISH_READBACK_MOVED),
+        "verify-changed": ("", MAKE_DRAFT_BY_HAND, PUBLISH_READBACK_MOVED),
+        "still-draft": (f", release {release_id} still reads as a draft at its own endpoint", CONFIRM_PUBLICATION,
+                        PUBLISH_READBACK_MOVED),
+        "answer-wrong": ("", "Reconcile the published release by hand; promotion is withheld.", PUBLISH_READBACK_MOVED),
+        "withheld": (None, None, PUBLISH_READBACK_MOVED),
+        "confirm-before-revert": ("", CONFIRM_BEFORE_REVERT, PUBLISH_READBACK_MOVED),
+        "make-draft": ("", MAKE_DRAFT_BY_HAND, PUBLISH_READBACK_MOVED),
+        "revert-answer": (None, None, REVERT_ANSWER_MOVED),
+        "still-published": (", the release still reads as published", MAKE_DRAFT_BY_HAND, REVERT_READBACK_MOVED),
+        "revert-unknown": (", and a read that shows a draft cannot tell the revert from the release before "
+                           "publication", MAKE_DRAFT_BY_HAND, REVERT_READBACK_MOVED),
+        "draft-again": ("; it is a draft again", "Reconcile the draft's assets with the draft receipt by hand (the "
+                        "publisher never deletes or replaces an asset); promotion is withheld. Then publish again on "
+                        "the same receipts, or stage again and requalify, as Publisher, Recover, in "
+                        "docs/agents/release-unit.md describes.", REVERT_READBACK_MOVED),
+    }[kind]
+    if isinstance(read, dict) and still_ours(read, manifest, release_id) and claim is not None:
+        raise Stop(status, f"{lead}{claim}{tail}", action, detail)
+    if isinstance(read, dict):
+        raise Stop(status, f"{lead}: {moved_reason(read, manifest, release_id)}{tail}", moved, detail)
+    unread = f"reading it back failed: {read.error}" if isinstance(read, Failed) else (
+        "it reads as absent" if read is None else "the run was interrupted while reading it")
+    raise Stop(status, f"{lead}: release {release_id} is not shown to be this run's publication, since "
+               f"{unread}{tail}", UNREAD_ESCALATION, detail)
+
+
+def require_ours(manifest, release_id, read, kind, status, lead, tail=""):
+    """Escalate, through `conclude`, when a record that was read no longer reads as this run's publication."""
+    if isinstance(read, dict) and not still_ours(read, manifest, release_id):
+        conclude(manifest, release_id, read, kind, status, lead, tail)
+
+
+def withhold_revert(record, manifest, release_id, why, detail, read, reason=None,
+                   kind="withheld") -> typing.NoReturn:
     """Send no revert to a release that may no longer be this run's publication, or whose change a second read does
-    not confirm; the operator decides by hand."""
+    not confirm; `conclude` says what the operator does next."""
     record.effect("revert-to-draft", release_id=release_id, outcome="withheld")
-    if reason is None:
-        reason = f"release {release_id} no longer reads as this run's publication of {tag_name(manifest)}"
-    raise Stop("unknown", f"{why}; {reason}, so the publisher sent no revert", next_action, detail)
+    reason = reason or "the release's record was checked just before the revert"
+    conclude(manifest, release_id, read, kind, "unknown", f"{why}; {reason}, so the publisher sent no revert",
+             detail=detail)
 
 
-def return_to_draft(gh, record, manifest, release_id, receipted, why, detail) -> typing.NoReturn:
+def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, detail) -> typing.NoReturn:
     """Contain a published release whose assets differ from the draft receipt: set it back to draft, then stop.
 
     This is the one write the publisher makes to undo another, and it is sent only for a confirmed change to a record
     that is still this run's publication. It sends only `draft: true`: it deletes nothing and sends no change to a
     tag or asset. It ends `fail` when GitHub acknowledged the revert and a readback shows this run's release as a
-    draft, and `unknown` otherwise: with the next action to make the release a draft by hand, or to escalate when the
-    record no longer reads as this run's publication.
+    draft, and `unknown` otherwise; `conclude` gives the next action from the latest read of the release (`endpoint`,
+    the pass's, until the run reads it again).
     """
     # A second read of the assets, judged as the pass judges them, confirms the change; one that agrees with the draft
     # receipt shows that one of the two reads was stale or faulty, and which one is unknown, so no revert is sent.
@@ -1665,28 +1707,26 @@ def return_to_draft(gh, record, manifest, release_id, receipted, why, detail) ->
         confirm = Snapshot(attempt(lambda: verify_release_assets(gh, release_id, manifest)), UNREAD, UNREAD, UNREAD,
                            UNREAD)
     except (KeyboardInterrupt, Interrupted):
-        withhold_revert(record, manifest, release_id, why, detail, "the run was interrupted while reading its assets "
-                        "again before the revert", CONFIRM_BEFORE_REVERT)
+        withhold_revert(record, manifest, release_id, why, detail, endpoint, "the run was interrupted while reading "
+                        "its assets again before the revert", "confirm-before-revert")
     assets = snapshot_problems(confirm, manifest, release_id, "publish", draft=False, receipted=receipted).get("assets")
     if assets is None:
-        withhold_revert(record, manifest, release_id, why, detail, "a second read of its assets matches the draft "
-                        "receipt", CONFIRM_BEFORE_REVERT)
+        withhold_revert(record, manifest, release_id, why, detail, endpoint, "a second read of its assets matches the "
+                        "draft receipt", "confirm-before-revert")
     if not isinstance(assets, Stop):
-        withhold_revert(record, manifest, release_id, why, detail, f"reading its assets again before the revert "
-                        f"failed ({assets})", CONFIRM_BEFORE_REVERT)
+        withhold_revert(record, manifest, release_id, why, detail, endpoint, f"reading its assets again before the "
+                        f"revert failed ({assets})", "confirm-before-revert")
     # The record is read again just before the revert, which is sent only while it is still this run's publication.
     # GitHub offers no conditional update, so an edit between this read and the revert is not seen.
     try:
         current = gh.release(release_id)
     except (KeyboardInterrupt, Interrupted):
-        withhold_revert(record, manifest, release_id, why, detail,
-                        "the run was interrupted while reading the release again before the revert")
+        withhold_revert(record, manifest, release_id, why, detail, UNREAD)
     except ApiError as error:
-        withhold_revert(record, manifest, release_id, why, detail,
-                        f"reading release {release_id} again before the revert failed ({error})")
+        withhold_revert(record, manifest, release_id, why, detail, Failed(error))
     if not still_ours(current, manifest, release_id):
-        withhold_revert(record, manifest, release_id, why, detail)
-    entry, moved = record.write("revert-to-draft", release_id=release_id), False
+        withhold_revert(record, manifest, release_id, why, detail, current)
+    entry, moved, answer = record.write("revert-to-draft", release_id=release_id), False, None
     try:
         answer = gh.update_release(release_id, {"draft": True})
         # As for the publication answer: only an answer that names this release as a draft acknowledges the revert.
@@ -1701,45 +1741,37 @@ def return_to_draft(gh, record, manifest, release_id, receipted, why, detail) ->
         else:
             entry["outcome"] = "applied"
     except (KeyboardInterrupt, Interrupted):
-        raise Stop("unknown", f"{why}; the run was interrupted while returning it to draft", MAKE_DRAFT_BY_HAND,
-                   detail) from None
+        conclude(manifest, release_id, current, "make-draft", "unknown",
+                 f"{why}; the run was interrupted while returning it to draft", detail=detail)
     except UnknownOutcome as error:
         entry.update(outcome="unknown", error=str(error))
     except ApiError as error:
         entry.update(outcome="rejected", error=str(error))
-        raise Stop("unknown", f"{why}; returning it to draft was rejected", MAKE_DRAFT_BY_HAND, detail) from None
+        conclude(manifest, release_id, current, "make-draft", "unknown",
+                 f"{why}; returning it to draft was rejected", detail=detail)
     if moved:
         # The revert reached a record that may now serve another release: no readback by its ID settles that.
-        raise Stop("unknown", f"{why}; {entry['error']}", REVERT_ANSWER_MOVED, detail)
+        conclude(manifest, release_id, answer, "revert-answer", "unknown", f"{why}; GitHub's answer to the "
+                 "revert", detail=detail)
     try:
         observed = readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is True)
     except (KeyboardInterrupt, Interrupted):
-        raise Stop("unknown", f"{why}; the run was interrupted while reading the release back after returning it to "
-                   "draft", MAKE_DRAFT_BY_HAND, detail) from None
+        observed = UNREAD
     except ApiError as error:
-        raise Stop("unknown", f"{why}; reading the release back after returning it to draft failed: {error}",
-                   MAKE_DRAFT_BY_HAND, detail) from None
-    if observed is None:
-        raise Stop("unknown", f"{why}; after returning it to draft, release {release_id} reads as absent",
-                   MAKE_DRAFT_BY_HAND, detail)
-    if not still_ours(observed, manifest, release_id):
-        # A record that no longer reads as this run's publication may now serve another release, draft or not: this
-        # release is not shown to be a draft again, and nothing is resent.
-        raise Stop("unknown", f"{why}; after returning it to draft, release {release_id} no longer reads as this run's "
-                   "publication", REVERT_READBACK_MOVED, detail)
-    if observed.get("draft") is not True:
-        raise Stop("unknown", f"{why}; after returning it to draft, the release still reads as published",
-                   MAKE_DRAFT_BY_HAND, detail)
+        observed = Failed(error)
+    # A record that no longer reads as this run's publication may now serve another release, draft or not: `conclude`
+    # escalates it, and nothing is resent.
+    lead = f"{why}; after returning it to draft"
+    require_ours(manifest, release_id, observed, "still-published", "unknown", lead)
+    if not isinstance(observed, dict) or observed.get("draft") is not True:
+        conclude(manifest, release_id, observed, "still-published", "unknown", lead, detail=detail)
     if entry["outcome"] == "unknown":
         # The release was a draft before publication too, so a read that shows a draft may be a stale one: it is
         # recorded, but only a revert GitHub acknowledged settles the run.
         record.effect("revert-to-draft-readback", release_id=release_id, outcome="visible")
-        raise Stop("unknown", f"{why}; returning it to draft has an unknown outcome, and a read that shows a draft "
-                   "cannot tell the revert from the release before publication", MAKE_DRAFT_BY_HAND, detail)
-    raise Stop("fail", f"{why}; it is a draft again", "Reconcile the draft's assets with the draft receipt by hand "
-               "(the publisher never deletes or replaces an asset); promotion is withheld. Then publish again on the "
-               "same receipts, or stage again and requalify, as Publisher, Recover, in docs/agents/release-unit.md "
-               "describes.", detail)
+        conclude(manifest, release_id, observed, "revert-unknown", "unknown",
+                 f"{why}; returning it to draft has an unknown outcome", detail=detail)
+    conclude(manifest, release_id, observed, "draft-again", "fail", why, detail=detail)
 
 
 # --------------------------------------------------------------------------

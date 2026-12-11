@@ -602,7 +602,10 @@ creates a second draft.
 the release at its own endpoint and in the releases listing to decide whether
 an earlier run published it. Both records must show the receipted release ID,
 the manifest's tag, and no prerelease, and when one read fails, a contradiction
-that the other shows is reported first, with the failed read beside it. When
+that the other shows is reported first, with the failed read beside it. Each
+record that this first pass reads must also show the candidate as its target
+before the run decides whether an earlier run published the release: one that
+does not refuses the run before any write, with the escalation below. When
 the listing names the release in another
 state than its endpoint (as when one of them lags), `publish` refuses before
 any check that only a write needs, and its next action is to dispatch again
@@ -619,18 +622,24 @@ reads, no longer shows the release ID this run recorded, the manifest's tag,
 and the candidate as its target, the record may now serve another release: the
 run sends no revert, and its next action is to leave that record's visibility
 alone and escalate for a recorded maintainer decision, never to reconcile it by
-hand. Such a run ends `fail` after the update and `refused` on a verify-only
-rerun, or `unknown` when its assets changed too and the revert is withheld.
+hand. Such a run ends `fail` after an acknowledged update; it ends `unknown`
+when the update's outcome is unknown (for a record in the readback), or when
+its assets changed too and the revert is withheld. A verify-only rerun has no
+answer to check: it refuses such a record at its first read or in the readback.
 When an earlier run already published it,
 `publish` writes nothing and verifies it instead; a published release that
 differs from the draft receipt refuses. Either way it reads back that the
 release is published with the receipted assets, at both records, that the tag
 peels to the candidate, and that GitHub's latest release is not this one. The
 release's own endpoint decides whether it is published: when it still shows a
-draft (or reads as absent) after every readback, the run that published ends
+draft after every readback, the run that published ends
 `unknown` (a stale read of the draft and a real return to draft look the same),
 and a verify-only rerun refuses; neither passes, whatever the releases listing
-shows. That check follows the asset check, so a changed release is still
+shows. When it reads as absent there instead, or its read fails, the release is
+not shown to be this run's publication: the run ends the same way, and its next
+action is to read the release back, leave its visibility alone, and escalate
+for a recorded maintainer decision, with no claim about its state. That check
+follows the asset check, so a changed release is still
 returned to draft first. The listing is then read back, as the endpoint is,
 until it shows the release in the endpoint's state; one that still disagrees
 after every readback stops the run, named as such. When both reads lag together
@@ -648,9 +657,12 @@ containment before it reads the releases listing or the tag, so neither a
 listing that lags or shows another release nor a lagging tag read delays or
 hides it; it checks every asset's state, size, digest, and bytes against the
 manifest and compares the assets with the draft receipt. When the read of the
-release's own endpoint fails, it sends no revert and still reads the listing
+release's own endpoint fails, it sends no revert and, unless the assets already
+differ, still reads the listing
 and the tag, so a contradiction they confirm (a tag that moved, for instance)
 is reported before the failed read, and the release is never taken for a draft.
+When the assets already differ, the run ends at once, naming them and the
+failed read, with the escalation for a release that was not read.
 The run that published
 then reads the assets once more, judged the same way, bytes included, since the
 first read may have found the change only in the bytes, and only on a confirmed
@@ -667,11 +679,11 @@ must show the receipted release ID, the manifest's tag, and the candidate as
 its target. A record whose tag or target changed, or that reads as absent or
 whose read fails or is interrupted just before the revert, gets no revert; the
 run records a `revert-to-draft` effect `withheld`, ends `unknown`, and its next
-action is to read the release back, make it a draft by hand if it still shows
-that release ID, tag, and target, and reconcile its record and assets by hand.
-A record that does not may now serve another release, so the operator leaves
-its visibility alone and escalates for a recorded maintainer decision; every
-instruction to make a release a draft by hand carries this condition. The
+action is to read the release back, leave its visibility alone, and escalate
+for a recorded maintainer decision: a record that moved may now serve another
+release, and one that was not read is not shown to be this run's. Every
+instruction to make a release a draft by hand carries the condition that the
+release still shows that release ID, tag, and target. The
 revert sends only `draft: true`, recorded as its own `revert-to-draft` effect
 and read back; it deletes nothing and sends no change to a tag or asset. The
 changed asset is public until the revert lands. Only a revert that GitHub
@@ -683,25 +695,27 @@ longer shows the release ID this run recorded, the manifest's tag, and the
 candidate as its target leaves it unknown too, and ends the run `unknown` at
 once: the record may now serve another release, so the next action is to leave
 its visibility alone and escalate for a recorded maintainer decision. A
-readback after the revert that no longer shows them ends the run `unknown` the
+readback after the revert that no longer shows them, or that reads as absent,
+fails, or is interrupted, ends the run `unknown` the
 same way, draft or not, and the revert is not resent. If GitHub
 rejects the revert, its outcome is unknown (even when a read then shows a
 draft, since the release was a draft before publication too and a stale read
-looks the same), the release reads as absent, or the run is interrupted while
-sending it or reading it back, the run ends `unknown`, and its next action says
+looks the same), or the run is interrupted while
+sending it, the run ends `unknown`, and its next action says
 to make the release a draft by hand if it still shows the release ID this run
 recorded, the manifest's tag, and the candidate as its target, then reconcile.
 Four exits make no revert, or lose its next action: an interruption between the
 update and the read of the release just before the revert, outside the two
 reads that withhold it, and a failed read of the release or its assets in the
 readback pass, each end `unknown` without a revert; an interruption while the
-publisher removes its scratch files, even after a revert, ends `unknown`. All
-three name the usual readback next action, unless the readback pass confirmed a
-contradiction: that is reported first, with the failed read named beside it (a
-run whose update GitHub acknowledged then ends `fail`), and when the read of
-the release failed while the assets differ from the draft
-receipt, the next action is the one for a release that may be public with
-changed assets, below. The fourth is an update whose answer was lost while the
+publisher removes its scratch files, even after a revert, ends `unknown`. A
+failed read of the release names the escalation for a release that was not
+read; the others name the usual readback next action, unless the readback pass
+confirmed a contradiction: that is reported first, with the failed read named
+beside it (a run whose update GitHub acknowledged then ends `fail`), and when
+the read of the release failed while the assets differ from the draft receipt,
+the run names them with that escalation. The fourth is an update whose answer
+was lost while the
 release's own endpoint still shows a draft after every readback: it ends
 `unknown` and sends no revert, since that read cannot tell a stale read from an
 update never applied. It still checks the assets against the draft receipt.
@@ -710,6 +724,9 @@ only once it is confirmed to be an unchanged draft. When they differ, its next
 action says that the release may be public with changed assets: read it back
 now, and make it a draft by hand if it is published and still shows that
 release ID, tag, and target, then reconcile its assets with the draft receipt.
+Both hold only while that read shows this run's release: one that no longer
+does, or that reads as absent, ends with the escalation instead, and makes no
+claim that the release still reads as a draft.
 A verify-only rerun that then finds the assets differing writes nothing and
 refuses with the make-it-a-draft instruction. `promote` refuses a release that
 is a draft or whose assets are incomplete or differ from the manifest; for a
@@ -1156,7 +1173,8 @@ withheld its revert because a second read of the assets agreed with the draft
 receipt, or failed, needs the assets read back first, and is not made a draft
 before that: when they match the draft receipt, dispatch `publish` again to
 verify the publication without a write; when they differ, treat it as below.
-Any other `publish` that ended `unknown` around the revert, or a rerun that
+Any other `publish` that ended `unknown` around the revert, unless its next
+action escalates, or a rerun that
 found the published assets differing, needs the release made a draft by hand
 first, while it still shows the release ID this run recorded, the manifest's
 tag, and the candidate as its target; a record that does not may now serve
