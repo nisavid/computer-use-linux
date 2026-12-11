@@ -8,6 +8,7 @@ fixture allocation receipt. Nothing here reaches GitHub, allocates a version,
 or writes a real release, tag, asset, or ref.
 """
 
+import ast
 import contextlib
 import hashlib
 import http.server
@@ -522,6 +523,33 @@ class PublisherCase(unittest.TestCase):
 
 
 class StageTest(PublisherCase):
+    def test_no_request_to_the_loopback_stub_goes_through_a_proxy(self):
+        # Every proxy variable points at a listener that records what reaches it. A whole stage, whose asset reads
+        # redirect to another loopback host, still talks to the stub directly: no request, and no token, reaches the
+        # proxy, on the first hop or after a redirect.
+        seen = []
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def record(self):
+                seen.append((self.command, self.path, self.headers.get("Authorization") is not None))
+                self.send_response(502)
+                self.end_headers()
+            do_GET = do_POST = do_PATCH = do_PUT = do_DELETE = do_CONNECT = record
+
+            def log_message(self, format, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        proxy = f"http://127.0.0.1:{server.server_address[1]}"
+        with unittest.mock.patch.dict(os.environ, {name: proxy for name in (
+                "http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")}):
+            receipt, _ = self.stage()
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(seen, [])
+
     def test_fresh_stage_creates_one_draft_with_every_approved_asset(self):
         receipt, _ = self.stage()
         release_id = self.staged_release()
@@ -1630,7 +1658,11 @@ class PublicTextTest(unittest.TestCase):
                 self.assertIn(self.publisher.ESCALATE, value)
         # A record that no longer reads as this run's release is never named for a manual draft, and the escalation is
         # the shared one.
-        for name in ("STAGED_RELEASE_MOVED", "REVERT_ANSWER_MOVED"):
+        moved = sorted(name for name, value in vars(self.publisher).items()
+                       if isinstance(value, str) and name != "MOVED" and self.publisher.MOVED in value)
+        self.assertEqual(moved, ["PUBLISH_ANSWER_MOVED", "PUBLISH_READBACK_MOVED", "REVERT_ANSWER_MOVED",
+                                 "REVERT_READBACK_MOVED", "STAGED_RELEASE_MOVED"])
+        for name in moved:
             with self.subTest(name):
                 value = getattr(self.publisher, name)
                 self.assertNotRegex(value, r"draft[^.]* by hand")
@@ -1715,6 +1747,537 @@ class PublicTextTest(unittest.TestCase):
 
 # --------------------------------------------------------------------------
 # publish
+
+
+# --------------------------------------------------------------------------
+# Class checks: the sites each check covers are found in the publisher's own code
+
+
+def own_nodes(node):
+    """The nodes under `node` that belong to it, not to a function or class defined inside it."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield child
+        yield from own_nodes(child)
+
+
+def statement_chains(function):
+    """Map the id of each node of `function`'s own body to the statements that enclose it: one (statement list,
+    index) pair per level, outermost first. A node in a statement's header (a test, a value, an iterator) has that
+    statement's chain; a node in one of its blocks has a longer one."""
+    chains = {}
+
+    def block(statements, chain):
+        for index, statement in enumerate(statements):
+            here = chain + ((id(statements), index),)
+            chains[id(statement)] = here
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for value in ast.iter_fields(statement):
+                value = value[1]
+                items = value if isinstance(value, list) else [value]
+                if items and isinstance(items[0], ast.stmt):
+                    block(items, here)
+                elif items and isinstance(items[0], ast.excepthandler):
+                    for handler in items:
+                        for node in ast.walk(handler.type) if handler.type else ():
+                            chains.setdefault(id(node), here)
+                        block(handler.body, here + ((id(handler), 0),))
+                else:
+                    for item in items:
+                        if isinstance(item, ast.AST):
+                            for node in ast.walk(item):
+                                chains.setdefault(id(node), here)
+    block(function.body, ())
+    return chains
+
+
+def dominates(chains, first, then):
+    """Whether `first` runs on every path that reaches `then` within one function, read from the statement
+    structure alone: `first` lies in a statement before the one that holds `then` in a statement list that encloses
+    both, or in the header of a statement that holds `then`. Exceptions, loops, and short-circuit operators are not
+    modelled."""
+    a, b = chains.get(id(first), ()), chains.get(id(then), ())
+    if b[:len(a)] == a:
+        return (first.lineno, first.col_offset) <= (then.lineno, then.col_offset)
+    level = len(a) - 1
+    return len(b) > level and a[:level] == b[:level] and a[level][0] == b[level][0] and a[level][1] < b[level][1]
+
+
+def position(node):
+    return node.lineno, node.col_offset
+
+
+class PublisherCode:
+    """The publisher's functions, read with `ast`, and the facts that the two class checks find in them."""
+
+    FACTS = {"assets", "downloads", "endpoint", "listing", "tag"}
+    # The pass's producers turn each read into its fact's value or problem, and the finders order the problems: they
+    # end no run themselves on a pass's behalf, so the checks judge the code that uses them.
+    PRODUCERS = {"release_snapshot", "snapshot_problems"}
+    FINDERS = {"first_contradiction", "require_snapshot", "confirmed_contradiction"}
+    NOTES = {"failed_reads", "also_failed"}
+    IDENTITY = {"still_ours", "check_release", "snapshot_problems"}
+
+    def __init__(self, path):
+        self.text = path.read_text()
+        self.tree = ast.parse(self.text)
+        self.functions, self.parent = {}, {}
+
+        def collect(node, prefix, parent):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    name = f"{prefix}{child.name}"
+                    self.functions[name], self.parent[name] = child, parent
+                    collect(child, f"{name}.", name)
+                elif not isinstance(child, ast.ClassDef):
+                    collect(child, prefix, parent)
+        collect(self.tree, "", None)
+        self.noreturn = {name for name, function in self.functions.items() if "." not in name
+                         and function.returns is not None and ast.unparse(function.returns).endswith("NoReturn")}
+        self.constants = {}
+        module = load_module(path, f"class_checks_{id(self)}")
+        for node in self.tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                value = getattr(module, node.targets[0].id, None)
+                if isinstance(value, str):
+                    self.constants[node.targets[0].id] = value
+        self.this_release = module.THIS_RELEASE
+        self.values = self.pass_values()
+
+    def resolve(self, caller, name):
+        """The function a bare name calls from `caller`: a function nested in it or in an enclosing one, or a
+        module-level one."""
+        scope = caller
+        while scope is not None:
+            if f"{scope}.{name}" in self.functions:
+                return f"{scope}.{name}"
+            scope = self.parent[scope]
+        return name if name in self.functions else None
+
+    def excluded(self, name):
+        root = name.split(".")[0]
+        return root in self.PRODUCERS | self.FINDERS | self.NOTES
+
+    # -- (a) a pass's values
+
+    def value_of(self, expression, env, returns):
+        """The pass value an expression holds: (kind, partial, single), a tuple of them, or None. `kind` is `pass`
+        (a Snapshot), `problems` (its judgment), `fact` (one read), or `problem` (one fact's problem)."""
+        if isinstance(expression, ast.Name):
+            return env.get(expression.id)
+        if isinstance(expression, ast.Tuple):
+            return tuple(self.value_of(item, env, returns) for item in expression.elts)
+        if isinstance(expression, ast.Attribute) and expression.attr in self.FACTS:
+            base = self.value_of(expression.value, env, returns)
+            if isinstance(base, tuple) and len(base) == 3 and base[0] == "pass":
+                return ("fact", base[1], base[2])
+            return None
+        if isinstance(expression, ast.Subscript):
+            base = self.value_of(expression.value, env, returns)
+            if isinstance(base, tuple) and len(base) == 3 and base[0] == "problems":
+                return ("problem", base[1], base[2])
+            return None
+        if not isinstance(expression, ast.Call):
+            return None
+        func = expression.func
+        if isinstance(func, ast.Attribute) and func.attr == "get":
+            base = self.value_of(func.value, env, returns)
+            if isinstance(base, tuple) and len(base) == 3 and base[0] == "problems":
+                return ("problem", base[1], base[2])
+            return None
+        if not isinstance(func, ast.Name):
+            return None
+        if func.id == "release_snapshot":
+            return ("pass", False, False)
+        if func.id == "Snapshot":
+            read = [arg for arg in expression.args if not (isinstance(arg, ast.Name) and arg.id == "UNREAD")]
+            return ("pass", False, len(read) == 1)
+        if func.id == "snapshot_problems" and expression.args:
+            base = self.value_of(expression.args[0], env, returns)
+            partial, single = (base[1], base[2]) if isinstance(base, tuple) and len(base) == 3 else (False, False)
+            return ("problems", partial, single)
+        return returns.get(func.id)
+
+    def bind(self, target, value, env):
+        if isinstance(target, ast.Name):
+            if isinstance(value, tuple) and len(value) == 3 and isinstance(value[0], str):
+                env[target.id] = value
+        elif isinstance(target, ast.Tuple) and isinstance(value, tuple) and len(value) == len(target.elts) and not (
+                len(value) == 3 and isinstance(value[0], str)):
+            for item, part in zip(target.elts, value):
+                self.bind(item, part, env)
+
+    def pass_values(self):
+        """{function: {name: (kind, partial, single)}}, from the producers' results through assignments, loops,
+        returns, and calls with a pass value as an argument; the function a pass hands its partial state to
+        (`release_snapshot(..., contain=...)`) takes a partial pass."""
+        params = {name: {} for name in self.functions}
+        for name, function in self.functions.items():
+            for node in own_nodes(function):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                        and node.func.id == "release_snapshot":
+                    for keyword in node.keywords:
+                        if keyword.arg == "contain" and isinstance(keyword.value, ast.Name):
+                            callee = self.resolve(name, keyword.value.id)
+                            if callee:
+                                params[callee][self.functions[callee].args.args[0].arg] = ("pass", True, False)
+        envs, returns = {}, {}
+        for _ in range(10):
+            changed = False
+            for name, function in self.functions.items():
+                env = dict(params[name])
+                local = {key.rsplit(".", 1)[-1]: value for key, value in returns.items()
+                         if self.resolve(name, key.rsplit(".", 1)[-1]) == key}
+                for _ in range(3):
+                    for node in own_nodes(function):
+                        if isinstance(node, ast.Assign):
+                            value = self.value_of(node.value, env, local)
+                            for target in node.targets:
+                                self.bind(target, value, env)
+                        elif isinstance(node, ast.For) and isinstance(node.iter, (ast.Tuple, ast.List)):
+                            values = [self.value_of(item, env, local) for item in node.iter.elts]
+                            values = [value for value in values if value]
+                            if values:
+                                self.bind(node.target, values[0], env)
+                for node in own_nodes(function):
+                    if isinstance(node, ast.Return) and node.value is not None:
+                        value = self.value_of(node.value, env, local)
+                        if value and returns.get(name) != value:
+                            returns[name], changed = value, True
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                        callee = self.resolve(name, node.func.id)
+                        if callee is None or self.excluded(callee):
+                            continue
+                        args = self.functions[callee].args.args
+                        pairs = list(zip([arg.arg for arg in args], node.args))
+                        pairs += [(keyword.arg, keyword.value) for keyword in node.keywords if keyword.arg]
+                        for param, argument in pairs:
+                            value = self.value_of(argument, env, local)
+                            if isinstance(value, tuple) and len(value) == 3 and isinstance(value[0], str) \
+                                    and params[callee].get(param) != value:
+                                params[callee][param], changed = value, True
+                envs[name] = env
+            if not changed:
+                break
+        return envs
+
+    # -- (a) failed reads that end a run
+
+    def guarded(self, function, node, name):
+        """Whether `node` lies in the block of an `if` whose test requires `isinstance(name, Stop)`: there, `name`
+        is a confirmed contradiction, not a failed read."""
+        for statement in own_nodes(function):
+            if not isinstance(statement, ast.If):
+                continue
+            tests = statement.test.values if isinstance(statement.test, ast.BoolOp) and isinstance(
+                statement.test.op, ast.And) else [statement.test]
+            if any(isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and test.func.id == "isinstance"
+                   and isinstance(test.args[0], ast.Name) and test.args[0].id == name
+                   and ast.unparse(test.args[1]) == "Stop" for test in tests):
+                if any(child is node for body in statement.body for child in ast.walk(body)):
+                    return True
+        return False
+
+    def carries_failed_read(self, function, env, expression):
+        """Whether `expression` raises, or names in its text, a read that failed: the `error` of a read, or a
+        problem not known to be a contradiction. Notes that name failed reads beside a contradiction, and a pass
+        that reads one fact alone, are not counted."""
+        def walk(node):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in self.NOTES:
+                return
+            yield node
+            for child in ast.iter_child_nodes(node):
+                yield from walk(child)
+        for node in walk(expression):
+            if isinstance(node, ast.Attribute) and node.attr == "error" and isinstance(node.value, ast.Name):
+                value = env.get(node.value.id)
+                if value and not value[2]:
+                    return True
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                value = env.get(node.id)
+                if value and value[0] == "problem" and not value[2] and not self.guarded(function, node, node.id):
+                    return True
+        return False
+
+    def failed_read_exits(self, name):
+        """The raises, and calls of functions that never return, through which `name` ends a run on a failed read
+        of a pass."""
+        function, env = self.functions[name], self.values[name]
+        exits = []
+        for node in own_nodes(function):
+            if isinstance(node, ast.Raise) and node.exc is not None:
+                if self.carries_failed_read(function, env, node.exc):
+                    exits.append(node)
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(
+                    node.value.func, ast.Name) and node.value.func.id in self.noreturn:
+                if self.carries_failed_read(function, env, node.value):
+                    exits.append(node)
+        return exits
+
+    def judges(self):
+        """Every function that holds a value of a pass over the release, apart from its producers and finders."""
+        return sorted(name for name, env in self.values.items() if env and not self.excluded(name))
+
+    def failed_read_violations(self):
+        """Each failed-read exit that no finder of the pass's contradictions dominates, or that a function holding a
+        partial pass makes before the pass reads its later facts."""
+        violations = []
+        for name in self.judges():
+            function, env = self.functions[name], self.values[name]
+            chains = statement_chains(function)
+            finders = [node for node in own_nodes(function) if isinstance(node, ast.Call)
+                       and isinstance(node.func, ast.Name) and node.func.id in self.FINDERS]
+            partial = any(value[1] for value in env.values())
+            for exit in self.failed_read_exits(name):
+                where = f"{name}:{exit.lineno}: {ast.unparse(exit).splitlines()[0]}"
+                if partial:
+                    violations.append(f"{where} (a partial pass: its later facts are not yet read)")
+                elif not any(dominates(chains, finder, exit) for finder in finders):
+                    violations.append(f"{where} (no finder of the pass's contradictions comes first)")
+        return violations
+
+    # -- (b) claims about this run's release
+
+    CLAIM_TEXT = re.compile(r"\bis a draft again\b|\bis published\b|\bwas published\b|\breturned to draft\b|"
+                            r"\bis contained\b|\bwas reverted\b|\bthe published release\b|\bthe draft's assets\b")
+    CLAIM_OUTCOMES = {"applied", "visible", "already-published"}
+    CLAIM_KEYS = {"release_state", "draft"}
+
+    def text_of(self, node):
+        """The text of a string expression, with the module's string constants it names filled in, or None."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in self.constants:
+            return self.constants[node.id]
+        if isinstance(node, ast.JoinedStr):
+            parts = []
+            for value in node.values:
+                if isinstance(value, ast.Constant):
+                    parts.append(str(value.value))
+                elif isinstance(value, ast.FormattedValue) and isinstance(value.value, ast.Name) \
+                        and value.value.id in self.constants:
+                    parts.append(self.constants[value.value.id])
+                else:
+                    parts.append("{}")
+            return "".join(parts)
+        return None
+
+    @staticmethod
+    def action(call):
+        """The action a `record.write(...)` or `record.effect(...)` call names, or None."""
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr in (
+                "write", "effect") and ast.unparse(call.func.value) == "record" and call.args and isinstance(
+                call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
+            return call.args[0].value
+        return None
+
+    def claims(self, function):
+        """The sites where `function` records, or says in a message or next action, that this run's release is
+        published, a draft (again), contained, or reverted. Text that carries the identity condition itself (the
+        release ID, tag, and target) leaves the check to the operator, and is not counted."""
+        docstring = ast.get_docstring(function, clean=False)
+        visibility = re.compile(r"draft|publish")
+        bound = []  # (position, name, whether the write it records changes a release's visibility)
+        for node in own_nodes(function):
+            if isinstance(node, ast.Assign):
+                value = node.value.elts[0] if isinstance(node.value, ast.Tuple) else node.value
+                target = node.targets[0].elts[0] if isinstance(node.targets[0], ast.Tuple) else node.targets[0]
+                action = self.action(value)
+                if action and isinstance(target, ast.Name):
+                    bound.append((position(node), target.id, bool(visibility.search(action))))
+
+        def entry(name, node):
+            """Whether `name`, where `node` uses it, holds the effect entry of a write to a release's visibility."""
+            last = [visible for where, bound_name, visible in sorted(bound) if bound_name == name
+                    and where < position(node)]
+            return bool(last) and last[-1]
+        found = []
+        for node in own_nodes(function):
+            text = self.text_of(node)
+            if text is not None and text != docstring and self.CLAIM_TEXT.search(text) \
+                    and self.this_release not in text:
+                found.append(node)
+            elif isinstance(node, ast.Call) and visibility.search(self.action(node) or "") and any(
+                    keyword.arg == "outcome" and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value in self.CLAIM_OUTCOMES for keyword in node.keywords):
+                found.append(node)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "update" \
+                    and isinstance(node.func.value, ast.Name) and entry(node.func.value.id, node) and any(
+                    keyword.arg == "outcome" and isinstance(keyword.value, ast.Constant)
+                    and keyword.value.value in self.CLAIM_OUTCOMES for keyword in node.keywords):
+                found.append(node)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant):
+                        key, base = target.slice.value, ast.unparse(target.value)
+                        if (entry(base, node) and key == "outcome" and isinstance(node.value, ast.Constant)
+                                and node.value.value in self.CLAIM_OUTCOMES) or (
+                                base.endswith("observations") and key in self.CLAIM_KEYS):
+                            found.append(node)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "update" \
+                    and ast.unparse(node.func.value).endswith("observations") and node.args and isinstance(
+                    node.args[0], ast.Dict) and any(isinstance(key, ast.Constant) and key.value in self.CLAIM_KEYS
+                                                    for key in node.args[0].keys):
+                found.append(node)
+        return found
+
+    def aliases(self, function):
+        """{name: the expression it was assigned from} for plain and tuple assignments in `function`."""
+        aliases = {}
+        for node in own_nodes(function):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target, value = node.targets[0], node.value
+                if isinstance(target, ast.Name):
+                    aliases[target.id] = value
+                elif isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple) and len(target.elts) == len(
+                        value.elts):
+                    for item, part in zip(target.elts, value.elts):
+                        if isinstance(item, ast.Name):
+                            aliases[item.id] = part
+        return aliases
+
+    @staticmethod
+    def keys(expression, aliases):
+        """The record an expression names, and the names it derives from (`endpoint`, then `final.endpoint` and
+        `final` when `endpoint = final.endpoint`)."""
+        found, seen = set(), set()
+        while expression is not None and id(expression) not in seen:
+            seen.add(id(expression))
+            found.add(ast.unparse(expression))
+            root = expression
+            while isinstance(root, (ast.Attribute, ast.Subscript)):
+                root = root.value
+            if isinstance(root, ast.Name):
+                found.add(root.id)
+            expression = aliases.get(root.id) if isinstance(root, ast.Name) and isinstance(
+                aliases.get(root.id), (ast.Name, ast.Attribute)) else None
+        return found
+
+    def state_tests(self, function, aliases):
+        """[(node, keys)] for each read of a record's visibility in `function`: `release_state(record)`,
+        `record.get("draft")`, `record["draft"]`, `check_release(record, ...)`, and an assignment from a read whose
+        settle predicate tests the draft flag. A lambda's own parameter is not a record of the function."""
+        lambda_params = {arg.arg for node in own_nodes(function) if isinstance(node, ast.Lambda)
+                         for arg in node.args.args}
+        tests = []
+        for node in own_nodes(function):
+            record = None
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in (
+                    "release_state", "check_release") and node.args:
+                record = node.args[0]
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get" \
+                    and node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "draft":
+                record = node.func.value
+            elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) \
+                    and node.slice.value == "draft" and isinstance(node.ctx, ast.Load):
+                record = node.value
+            elif isinstance(node, ast.Assign) and any(
+                    isinstance(inner, ast.Lambda) and any(
+                        isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute)
+                        and test.func.attr == "get" and test.args and isinstance(test.args[0], ast.Constant)
+                        and test.args[0].value == "draft" for test in ast.walk(inner.body))
+                    for inner in ast.walk(node.value)):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        tests.append((node, self.keys(target, aliases)))
+                continue
+            if record is not None:
+                root = record
+                while isinstance(root, (ast.Attribute, ast.Subscript)):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id in lambda_params:
+                    continue
+                tests.append((node, self.keys(record, aliases)))
+        return tests
+
+    def identity_checks(self, function, aliases):
+        """[(node, keys)] for each check that a record is still this run's release: `still_ours`, `check_release`,
+        or `snapshot_problems` on it (in a comprehension, on the names its iterator derives from), or comparisons of
+        both its `id` and its `tag_name`."""
+        checks = []
+        for node in own_nodes(function):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in self.IDENTITY \
+                    and node.args:
+                checks.append((node, self.keys(node.args[0], aliases)))
+            elif isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp)) and any(
+                    isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in self.IDENTITY
+                    for call in ast.walk(node)):
+                keys = set()
+                for generator in node.generators:
+                    for name in ast.walk(generator.iter):
+                        if isinstance(name, ast.Name):
+                            keys |= self.keys(name, aliases)
+                    keys |= self.keys(generator.target, aliases)
+                checks.append((node, keys))
+        compared = {}
+        for node in own_nodes(function):
+            if isinstance(node, ast.Compare):
+                for side in (node.left, *node.comparators):
+                    if isinstance(side, ast.Call) and isinstance(side.func, ast.Attribute) and side.func.attr == "get" \
+                            and side.args and isinstance(side.args[0], ast.Constant) \
+                            and side.args[0].value in ("id", "tag_name"):
+                        compared.setdefault(ast.unparse(side.func.value), {})[side.args[0].value] = node
+        for record, fields in compared.items():
+            if len(fields) == 2:
+                checks.append((max(fields.values(), key=position), {record}))
+        return checks
+
+    def claim_violations(self):
+        """Each claim about this run's release that a read of a record's visibility comes before, in the same
+        function, with no identity check on that record that runs first: before the claim, or before the read."""
+        violations = []
+        for name, function in sorted(self.functions.items()):
+            claims = self.claims(function)
+            if not claims:
+                continue
+            chains, aliases = statement_chains(function), self.aliases(function)
+            tests, checks = self.state_tests(function, aliases), self.identity_checks(function, aliases)
+            for claim in claims:
+                for test, keys in tests:
+                    if position(test) > position(claim):
+                        continue
+                    if not any(keys & checked and (dominates(chains, check, claim) or dominates(chains, check, test))
+                               for check, checked in checks):
+                        violations.append(f"{name}:{claim.lineno}: {ast.unparse(claim).splitlines()[0][:100]} "
+                                          f"(after a read of {sorted(keys)[0]}'s visibility at line {test.lineno}, "
+                                          "with no identity check first)")
+        return sorted(set(violations))
+
+
+class ClassCheckTest(unittest.TestCase):
+    """Two classes of fault, each checked at every site that the publisher's own code shows, not at a list of known
+    sites. What each check finds, and what it does not, is stated in its docstring."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.code = PublisherCode(ROOT / ".agents/fork-release/publish.py")
+
+    def test_no_pass_ends_a_run_on_a_failed_read_before_its_contradictions(self):
+        """Every function that holds a value of a pass over the release (a Snapshot, its problems, one of its facts,
+        or one fact's problem, followed through assignments, loops, returns, and calls) is a judge of that pass. A
+        judge may end a run on a failed read (raising it, or naming it in a stop) only where a finder of the pass's
+        confirmed contradictions has run first; a judge that holds a partial pass, before the pass reads its later
+        facts, never may. Covered: every raise, and every call of a function that never returns, in such a judge.
+        Not covered: a check that reads one fact alone (the second read of the assets before a revert, which has no
+        other fact to hide); a fact's own ordering inside the producer (`snapshot_problems`, `verify_release_assets`,
+        and `anonymous_downloads`, which the behavior tests cover); dominance through exceptions, loops, or
+        short-circuit operators."""
+        self.assertGreaterEqual(len(self.code.judges()), 6, self.code.judges())
+        self.assertEqual(self.code.failed_read_violations(), [])
+
+    def test_every_claim_about_this_release_follows_an_identity_check(self):
+        """Every site that records in a receipt, or says in a message or next action, that this run's release is
+        published, a draft (again), contained, or reverted is a claim. Where a read of a record's visibility comes
+        before a claim in the same function, an identity check of that record (`still_ours`, `check_release`, a
+        pass's `snapshot_problems`, or comparisons of its ID and tag name) must run first. Covered: the claims and
+        reads that each function makes itself. Not covered: a claim whose record is read for its visibility only in
+        another function, and text that carries the identity condition itself (it names the release ID, tag, and
+        target), which leaves the check to the operator."""
+        claims = sum(len(self.code.claims(function)) for function in self.code.functions.values())
+        self.assertGreaterEqual(claims, 10)
+        self.assertEqual(self.code.claim_violations(), [])
 
 
 class PublishTest(PublisherCase):
@@ -1896,6 +2459,169 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.stub.count("unpublish"), 1)
                 self.assertEqual(receipt["next_action"], self.publisher.REVERT_ANSWER_MOVED)
                 self.assertNotIn("it is a draft again", receipt["observations"]["result"])
+
+    def test_a_revert_readback_that_no_longer_shows_this_publication_escalates(self):
+        # Assets change before publication; GitHub acknowledges the revert with an answer that is still this
+        # publication, and then, before the readback, the record (now a draft) is retargeted to another tag. The
+        # readback shows a draft, but not this run's: the run ends unknown and escalates, and nothing is resent.
+        def swap(stub):
+            asset = stub.releases[self.release_id]["assets"][0]
+            stub.assets[asset].update({"data": b"swapped", "digest": None})
+        self.stub.before["publish"] = swap
+        update = self.publisher.GitHub.update_release
+
+        def reverting(instance, released, payload):
+            answer = update(instance, released, payload)
+            if payload.get("draft") is True:
+                self.stub.releases[released]["tag_name"] = "v9.9.9"  # after the answer, before the readback
+            return answer
+        with unittest.mock.patch.object(self.publisher.GitHub, "update_release", reverting):
+            receipt, _ = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+        self.assertEqual(self.stub.count("unpublish"), 1)
+        self.assertNotIn("it is a draft again", receipt["observations"]["result"])
+        self.assertIn("no longer reads as this run's publication", receipt["observations"]["result"])
+        self.assertEqual(receipt["next_action"], self.publisher.REVERT_READBACK_MOVED)
+
+    def test_a_publication_that_no_longer_shows_this_release_escalates(self):
+        # GitHub's answer to the publication, or the readback after it, shows the record retargeted to another tag or
+        # commit: it may now serve another release, so the run escalates instead of reconciling it by hand, and sends
+        # no revert. A verify-only rerun that meets such a record refuses the same way.
+        update = self.publisher.GitHub.update_release
+        cases = (("an answer with another tag", "answer", {"tag_name": "v9.9.9"}, "PUBLISH_ANSWER_MOVED"),
+                 ("an answer with another target", "answer", {"target_commitish": "e" * 40}, "PUBLISH_ANSWER_MOVED"),
+                 ("a readback with another tag", "readback", {"tag_name": "v9.9.9"}, "PUBLISH_READBACK_MOVED"),
+                 ("a readback with another target", "readback", {"target_commitish": "e" * 40},
+                  "PUBLISH_READBACK_MOVED"),
+                 ("a verify-only rerun", "already", {"target_commitish": "e" * 40}, "PUBLISH_READBACK_MOVED"))
+        for label, when, fields, action in cases:
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                if when == "already":
+                    self.publish()
+                    self.stub.releases[self.release_id].update(fields)
+                elif when == "answer":
+                    # An ordinary edit between the last pass's reads and the publication update.
+                    self.stub.before["publish"] = lambda stub, fields=fields: stub.releases[self.release_id].update(
+                        fields)
+
+                def publishing(instance, released, payload, when=when, fields=fields):
+                    answer = update(instance, released, payload)
+                    if when == "readback" and payload.get("draft") is False:
+                        self.stub.releases[released].update(fields)  # after the answer, before the readback
+                    return answer
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", publishing):
+                    receipt, _ = self.publish(expect=2 if when == "already" else 3)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.stub.count("publish"), 1)
+                reason = "names another tag" if "tag_name" in fields else "targets another commit than the candidate"
+                self.assertIn(f"release {self.release_id} {reason}", receipt["observations"]["result"])
+                self.assertNotIn("Reconcile the published release by hand", receipt["next_action"])
+                self.assertEqual(receipt["next_action"], getattr(self.publisher, action))
+
+    def test_a_failed_record_read_before_publication_does_not_hide_what_the_other_record_shows(self):
+        # The first pass reads the release's own endpoint and the releases listing. When one read fails, a
+        # contradiction that the other confirms (a second release naming the tag, or a record of another tag) decides
+        # the refusal, with the failed read beside it; nothing is written.
+        read, listing = self.publisher.GitHub.release, self.publisher.GitHub.releases_for_tag
+
+        def endpoint_fails(instance, released):
+            raise self.publisher.ApiError("GET", f"releases/{released}", 503)
+
+        def listing_fails(instance, tag):
+            raise self.publisher.ApiError("GET", "releases", 503)
+
+        def endpoint_names_another_tag(instance, released):
+            value = read(instance, released)
+            return value | {"tag_name": "v9.9.9"} if value is not None else value
+        cases = (("a second release in the listing", "release", endpoint_fails, None,
+                  "not exactly the receipted", "GET releases/"),
+                 ("another tag at the endpoint", "releases_for_tag", listing_fails, endpoint_names_another_tag,
+                  "names another tag", "GET releases returned"))
+        for label, failing, fails, shows, pattern, failed in cases:
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                if shows is None:
+                    self.stub.add_release(target=self.fixture.candidate)
+                self.stub.calls.clear()
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(unittest.mock.patch.object(self.publisher.GitHub, failing, fails))
+                    if shows is not None:
+                        stack.enter_context(unittest.mock.patch.object(self.publisher.GitHub, "release", shows))
+                    receipt, stderr = self.publish(expect=2)
+                self.assertRegex(stderr, pattern)
+                self.assertIn(f"(a read also failed: {failed}", receipt["observations"]["result"])
+                self.assertEqual(self.effects(receipt), [])
+                self.assertNotIn("publish", self.stub.calls)
+
+    def test_a_failed_release_read_after_publication_does_not_hide_a_moved_tag(self):
+        # After publication the tag moves off the candidate and every later read of the release's own endpoint fails.
+        # The moved tag is reported first, with the failed read beside it, and no revert is sent; a failed endpoint
+        # read alone leaves the run unknown, and it is never taken for a draft, not even when the listing, which may
+        # lag the write, still shows one.
+        read = self.publisher.GitHub.release
+        cases = (("an acknowledged publication", None, True, 3, False),
+                 ("an unknown publication", "drop-after", True, 4, False),
+                 ("a verify-only rerun", "already", True, 2, False),
+                 ("an acknowledged publication, the endpoint read failing alone", None, False, 4, False),
+                 ("an unknown publication, the endpoint read failing alone", "drop-after", False, 4, False),
+                 ("an acknowledged publication, the endpoint read failing beside a lagging listing", None, False, 4,
+                  True))
+        for label, publication, moves, expect, lags in cases:
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                state = {"armed": False, "skip": 0}
+
+                def armed(stub, state=state, moves=moves):
+                    if moves:
+                        stub.tags[TAG] = {"sha": "e" * 40, "type": "commit"}
+                    state["armed"] = True
+                if publication == "already":
+                    self.publish()
+                    state["skip"] = 1  # the rerun's first read of the release decides its path
+
+                    def failing(instance, released, state=state):
+                        if state["skip"]:
+                            state["skip"] -= 1
+                            return read(instance, released)
+                        armed(self.stub)  # the tag moves after the rerun's first pass
+                        raise self.publisher.ApiError("GET", f"releases/{released}", 503)
+                else:
+                    if publication:
+                        self.stub.faults["publish"] = publication
+                    self.stub.before["publish"] = armed
+
+                    def failing(instance, released, state=state):
+                        if state["armed"]:
+                            raise self.publisher.ApiError("GET", f"releases/{released}", 503)
+                        return read(instance, released)
+                with unittest.mock.patch.object(self.publisher.GitHub, "release", failing), \
+                        self.listing_shows(draft=True) if lags else contextlib.nullcontext():
+                    receipt, _ = self.publish(expect=expect)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.stub.count("publish"), 1)
+                result = receipt["observations"]["result"]
+                self.assertNotIn("still reads as a draft", result)
+                self.assertNotIn("still a draft", result)
+                if moves:
+                    self.assertIn(f"tag {TAG} peels to {'e' * 40}", result)
+                    self.assertIn(f"(a read also failed: GET releases/{self.release_id} returned HTTP 503", result)
+                    self.assertEqual(receipt["next_action"], "Reconcile the tag; promotion is withheld.")
+                elif publication:
+                    self.assertEqual(result, f"publishing release {self.release_id} has an unknown outcome, and "
+                                     f"reading it back failed: GET releases/{self.release_id} returned HTTP 503")
+                    self.assertEqual(receipt["next_action"], "Read the release back before any further write.")
+                else:
+                    self.assertEqual(result, f"GET releases/{self.release_id} returned HTTP 503")
+                    self.assertEqual(receipt["next_action"], self.publisher.readback_action("publish",
+                                                                                            "then reconcile"))
 
     def test_a_failed_release_read_after_publication_does_not_hide_a_confirmed_asset_change(self):
         # The assets change before publication, and the read of the release after it fails. The confirmed change is
@@ -4336,6 +5062,94 @@ class WorkflowTest(unittest.TestCase):
                     result = subprocess.run(["bash", str(script), mode], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(argv.read_text().splitlines(), expected)
+
+    def fake_runner(self, tmp):
+        """A fake gh that records each call and answers an earlier run's lookup with $ORIGIN, and a fake python3 that
+        writes nothing: the runner's base environment, and the file of gh calls."""
+        (tmp / "bin").mkdir()
+        calls = tmp / "gh-calls"
+        gh = tmp / "bin" / "gh"
+        gh.write_text('#!/bin/sh\n'
+                      f'echo "$*" >> "{calls}"\n'
+                      'case "$1 $2" in\n'
+                      '  "run download")\n'
+                      '    while [ "$#" -gt 0 ]; do [ "$1" = --dir ] && dir=$2; shift; done\n'
+                      '    mkdir -p "$dir"; : > "$dir/release-unit.tar" ;;\n'
+                      '  "api repos/"*) printf "%s\\n" "$ORIGIN" ;;\n'
+                      '  *) exit 1 ;;\n'
+                      'esac\n')
+        python = tmp / "bin" / "python3"
+        python.write_text('#!/bin/sh\nexit 0\n')
+        for fake in (gh, python):
+            fake.chmod(0o755)
+        base = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp), "STEP": "publish",
+                "GITHUB_REPOSITORY": OWNER_REPO, "UNIT_RUN_ID": "1", "UNIT_ARTIFACT": "unit",
+                "MANIFEST_SHA256": "a" * 64, "RECEIPT_SHA256": "b" * 64, "RECEIPT_RUNS": "",
+                "ORIGIN": ".github/workflows/fork-release-publish.yml main completed"}
+        return base, calls
+
+    def test_receipt_lists_with_a_line_break_or_a_tab_are_refused_before_any_download(self):
+        # `read` takes only the first line of its input: a list split across lines would lose its later entries. Each
+        # list holds only its entries, commas (for digests), and spaces, and is refused otherwise before any download.
+        script = ROOT / ".agents/fork-release/run-in-actions.sh"
+        digests = ("b" * 64, "c" * 64)
+        refused = [("RECEIPT_SHA256", "\n".join(digests), "receipt_sha256 must hold only digests, commas, and spaces"),
+                   ("RECEIPT_SHA256", "\t".join(digests), "receipt_sha256 must hold only digests, commas, and spaces"),
+                   ("RECEIPT_SHA256", f"{digests[0]}\n", "receipt_sha256 must hold only digests, commas, and spaces"),
+                   ("RECEIPT_RUNS", "7\n8", "receipt_runs must hold only run IDs and spaces"),
+                   ("RECEIPT_RUNS", "7\t8", "receipt_runs must hold only run IDs and spaces")]
+        accepted = [("RECEIPT_SHA256", ",".join(digests)), ("RECEIPT_SHA256", " ".join(digests)),
+                    ("RECEIPT_SHA256", f"{digests[0]}, {digests[1]}"), ("RECEIPT_RUNS", "7 8"), ("RECEIPT_RUNS", "")]
+        with tempfile.TemporaryDirectory() as tmp:
+            base, calls = self.fake_runner(Path(tmp))
+            for name, value, message in refused:
+                with self.subTest(name=name, value=value):
+                    calls.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", str(script), "run"], env=base | {name: value},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(calls.exists(), "the check must come before any download")
+            for name, value in accepted:
+                with self.subTest(name=name, value=value):
+                    calls.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", str(script), "run"], env=base | {name: value},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    lines = calls.read_text().splitlines()
+                    self.assertTrue(lines[0].startswith("run download 1 "))
+                    if name == "RECEIPT_RUNS":
+                        self.assertEqual([line.split()[2] for line in lines[1:] if line.startswith("run download")],
+                                         value.split())
+
+    def test_a_receipt_run_must_be_a_completed_publisher_run_on_main(self):
+        # GitHub may name the workflow file with a ref suffix. The bare path and an `@main` suffix are the publisher's
+        # workflow on main; any other ref, another workflow, another branch, or an unfinished run is refused before its
+        # receipts are downloaded. No suffix is stripped.
+        script = ROOT / ".agents/fork-release/run-in-actions.sh"
+        path = ".github/workflows/fork-release-publish.yml"
+        accepted = [f"{path} main completed", f"{path}@main main completed"]
+        refused = [f"{path}@other main completed", f"{path}@refs/heads/other main completed",
+                   f"{path}@refs/heads/main main completed", f"{path}@main@other main completed",
+                   ".github/workflows/ci.yml main completed", ".github/workflows/ci.yml@main main completed",
+                   f"{path} other completed", f"{path}@main other completed", f"{path} main in_progress",
+                   f"{path}@main main queued", f"{path} main completed extra", f"x{path} main completed"]
+        with tempfile.TemporaryDirectory() as tmp:
+            base, calls = self.fake_runner(Path(tmp))
+            for origin in accepted + refused:
+                with self.subTest(origin=origin):
+                    calls.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", str(script), "run"],
+                                            env=base | {"RECEIPT_RUNS": "7", "ORIGIN": origin},
+                                            capture_output=True, text=True)
+                    downloads = [line for line in calls.read_text().splitlines() if line.startswith("run download 7 ")]
+                    if origin in accepted:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(len(downloads), 1)
+                    else:
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn("run 7 is not a completed fork-release-publish run on main", result.stderr)
+                        self.assertEqual(downloads, [])
 
     def test_upstream_crate_and_npm_publishers_stay_guarded(self):
         blocks = jobs((WORKFLOWS / "ci.yml").read_text())

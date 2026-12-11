@@ -545,6 +545,8 @@ class GitHub:
         self.repository, self.token, self.timeout = repository, token, timeout
         self.api, self.uploads, self.downloads = api.rstrip("/"), uploads.rstrip("/"), downloads.rstrip("/")
         self.opener = urllib.request.build_opener(NoRedirect)
+        # Plain HTTP reaches only a loopback test stub (`check_url`): never route it, or its token, through a proxy.
+        self.direct = urllib.request.build_opener(NoRedirect, urllib.request.ProxyHandler({}))
 
     def label(self, url):
         """Name a request by its path within this repository: public-safe, and the same for any host.
@@ -568,8 +570,9 @@ class GitHub:
                 request.add_header(name, value)
             if auth and self.token and urllib.parse.urlsplit(url).netloc == origin:
                 request.add_header("Authorization", f"Bearer {self.token}")
+            opener = self.direct if urllib.parse.urlsplit(url).scheme == "http" else self.opener
             try:
-                with self.opener.open(request, timeout=self.timeout) as response:
+                with opener.open(request, timeout=self.timeout) as response:
                     return response.status, response.headers, response.read()
             except urllib.error.HTTPError as error:
                 with error:
@@ -793,8 +796,9 @@ def require_recorded_tag(tag, observed, recorded, source):
 
 
 def check_release(release, manifest, draft, release_id):
-    """Judge one record of the release the caller identified by `release_id`, a validated ID. A record may come from
-    an answer nothing has validated, so messages name only `release_id` and fixed or manifest values."""
+    """Judge one record of the release the caller identified by `release_id`, a validated ID: a draft (`draft`
+    true), published (false), or in a state the caller does not judge (None). A record may come from an answer
+    nothing has validated, so messages name only `release_id` and fixed or manifest values."""
     tag = tag_name(manifest)
     candidate = manifest["candidate_commit"]
     require(release.get("id") == release_id, f"release {release_id}'s record names another release ID")
@@ -806,7 +810,7 @@ def check_release(release, manifest, draft, release_id):
         require(release.get("target_commitish") == candidate,
                 f"draft {release_id} targets another commit than the candidate {candidate}",
                 "Reconcile the draft: it was staged for another source.")
-    else:
+    elif draft is False:
         require(release.get("draft") is False, f"release {release_id} for {tag} is still a draft")
 
 
@@ -913,6 +917,9 @@ MOVED = (f"no longer shows {THIS_RELEASE}: it may now serve another release. Rea
          f"{ESCALATE}. Promotion is withheld.")
 STAGED_RELEASE_MOVED = f"The release this run staged is published and {MOVED}"
 REVERT_ANSWER_MOVED = f"In GitHub's answer to the revert, the release {MOVED}"
+REVERT_READBACK_MOVED = f"After the revert, the release {MOVED}"
+PUBLISH_ANSWER_MOVED = f"In GitHub's answer to the publication, the release {MOVED}"
+PUBLISH_READBACK_MOVED = f"After publication, the release {MOVED}"
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
                       "docs/agents/release-unit.md).")
 DOWNLOAD_WITHHELD = ("Promotion is withheld until ordinary public download works; record a failed public-download "
@@ -958,18 +965,25 @@ def failed_reads(problems, order=None):
                         if problems.get(fact) is not None and not isinstance(problems[fact], Stop)])
 
 
-def first_contradiction(problems, order):
+def confirmed_contradiction(problems, order):
     """Take a pass's problems in `order` and return (fact, contradiction, note) for the first fact a read confirmed
     to contradict what the pass expects, so that a failed read of another fact cannot hide it; `note` names the
-    failed reads beside it. With no contradiction, raise the first failed read (unknown after a write, refused before
-    one); with no problem, return None."""
-    found = [(fact, problems[fact]) for fact in dict.fromkeys(order) if problems.get(fact) is not None]
-    for fact, problem in found:
-        if isinstance(problem, Stop):
-            return fact, problem, failed_reads(problems, order)
-    if found:
-        raise found[0][1]
+    failed reads beside it. Return None when no read confirmed a contradiction."""
+    for fact in dict.fromkeys(order):
+        if isinstance(problems.get(fact), Stop):
+            return fact, problems[fact], failed_reads(problems, order)
     return None
+
+
+def first_contradiction(problems, order):
+    """As `confirmed_contradiction`; with no contradiction, raise the first failed read (unknown after a write,
+    refused before one); with no problem, return None."""
+    found = confirmed_contradiction(problems, order)
+    if found is None:
+        for fact in dict.fromkeys(order):
+            if problems.get(fact) is not None:
+                raise problems[fact]
+    return found
 
 
 def require_same_state(release_id, endpoint, listed, operation):
@@ -1074,7 +1088,8 @@ def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipte
 
     A problem is the `ApiError` of a failed read or a `Stop` that names the contradiction. Exactly the receipted
     release names the tag, in the same state in the listing as at its own endpoint, and both records pass
-    `check_release`. The assets are every approved asset with the manifest's bytes and, given `receipted`, exactly
+    `check_release` for `draft` (None judges their identity alone). The assets are every approved asset with the
+    manifest's bytes and, given `receipted`, exactly
     those. Each download, when read, succeeds with the manifest's digest. The tag meets `tag`, a function that
     returns its problem or None, when given, peels to the candidate, and is the tag object the manifest binds. The
     facts are judged in the order listing, endpoint, assets, downloads, tag, and a pass before a write raises the first
@@ -1093,7 +1108,10 @@ def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipte
                 f"{release_id}", RECONCILE_RELEASES)
         if not isinstance(snapshot.endpoint, Failed):
             require_same_state(release_id, snapshot.endpoint, listed[0], operation)
-        check_release(listed[0], manifest, draft, release_id)
+        # With the endpoint unread, the listing alone does not show that a published release is still a draft: it may
+        # lag the write. Its identity is judged all the same.
+        check_release(listed[0], manifest, draft if draft or not isinstance(snapshot.endpoint, Failed) else None,
+                      release_id)
 
     def endpoint():
         release = read(snapshot.endpoint)
@@ -1447,17 +1465,13 @@ def publish(ctx, record, gh, args):
     ]
     observed_tag = check_tag(gh, manifest, record.observations)
     require_recorded_tag(tag, observed_tag, draft.get("tag"), "draft")
-    # The release's own endpoint and the listing decide together whether an earlier run published it: when the listing
-    # names the release in another state than its endpoint, the run refuses before any check that only a write needs.
+    # The release's own endpoint and the listing decide together whether an earlier run published it, and only while
+    # both still read as this release: when either shows another release or the two disagree on its state, the run
+    # refuses before any check that only a write needs, and a failed read of one hides no contradiction the other shows.
     first = release_snapshot(gh, manifest, release_id, records_only=True)
-    for value in (first.endpoint, first.listing):
-        if isinstance(value, Failed):
-            raise value.error
-    listed = [release for release in first.listing if release.get("id") == release_id]
-    if listed:
-        require_same_state(release_id, first.endpoint, listed[0], "publish")
+    require_snapshot(snapshot_problems(first, manifest, release_id, "publish", draft=None))
     already = release_state(first.endpoint) == "published"
-    answered = None  # what GitHub's answer to the publication update shows wrong, if anything
+    answer = None  # GitHub's answer to the publication update, which no later read can show
     if already:
         # An earlier run published this release; verify it, write nothing.
         entry = record.effect("publish", release_id=release_id, outcome="already-published")
@@ -1483,9 +1497,8 @@ def publish(ctx, record, gh, args):
                 # As for the create answer: an answer that names no release does not show the write applied.
                 raise UnknownOutcome("PATCH releases returned no valid release ID")
             entry["outcome"] = "applied"
-            # The answer is the release as GitHub stored it at the write, which no later read can show.
-            answered = problem_of(lambda: check_release(answer, manifest, False, release_id))
         except UnknownOutcome as error:
+            answer = None
             entry.update(outcome="unknown", error=str(error))
         except ApiError as error:
             entry.update(outcome="rejected", error=str(error))
@@ -1497,7 +1510,7 @@ def publish(ctx, record, gh, args):
     final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain)
     problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
                                  tag=tag_recorded(tag, draft.get("tag"), "draft"))
-    classify_publication(release_id, final, problems, entry["outcome"], answered)
+    classify_publication(manifest, release_id, final, problems, entry["outcome"], answer)
     latest = gh.latest_release_id()
     present = final.assets[0]
     # The tag observed at entry is replaced by the final pass's, which is the tag the receipt binds.
@@ -1520,8 +1533,9 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
 
     It runs before the listing and tag reads, which can wait for a lagging read, so that a changed release is returned
     to draft without that wait. A changed release is returned to draft even when its state reads are stale, since the
-    assets are read by release ID. A failed read of the assets is left to `classify_publication`, which judges it with
-    the whole pass, so that it hides no contradiction that another read confirms. `outcome` is the publication
+    assets are read by release ID. It never ends the run on a failed read, which would leave the listing and the tag
+    unread: a failed read of the assets or of the release's endpoint is left to `classify_publication`, which judges it
+    with the whole pass, so that it hides no contradiction that another read confirms. `outcome` is the publication
     write's (`already-published` on a verify-only rerun).
     """
     already = outcome == "already-published"
@@ -1531,21 +1545,16 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
         raise Stop("refused" if already else "unknown", f"after publication, the release's assets differ from the "
                    f"draft receipt: {assets}{failed_reads(problems)}", MAY_BE_PUBLIC, assets.detail)
     if isinstance(endpoint, Failed):
-        if outcome == "unknown":
-            raise Stop("unknown", f"publishing release {release_id} has an unknown outcome, and reading it back "
-                       f"failed: {endpoint.error}", "Read the release back before any further write.",
-                       getattr(endpoint.error, "detail", None))
-        raise endpoint.error  # a failed read: unknown after the write, with no revert
+        return  # the release's state is unread: no revert, and the whole pass decides
     published = release_state(endpoint) == "published"
     if outcome == "unknown" and not published:
         # The release may be published anyway, so its assets are judged as the run that published judges them; with no
-        # acknowledgement this run sends no revert, and a failed read leaves it unknown.
+        # acknowledgement this run sends no revert, and a failed read of them leaves it unknown, named beside the state.
         if isinstance(assets, Stop):
             raise Stop("unknown", f"publishing release {release_id} has an unknown outcome, it still reads as a draft, "
                        f"and its assets differ from the draft receipt: {assets}", MAY_BE_PUBLIC, assets.detail)
-        if assets is not None:
-            raise assets
-        raise Stop("unknown", f"publishing release {release_id} has an unknown outcome and it still reads as a draft",
+        raise Stop("unknown", f"publishing release {release_id} has an unknown outcome and it still reads as a draft"
+                   f"{failed_reads(problems)}",
                    "Read the release back again; publish again only once it is confirmed to be an unchanged draft.")
     if isinstance(assets, Stop):
         if already:
@@ -1556,40 +1565,78 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
                         f"differ from the draft receipt: {assets}", assets.detail)
 
 
-def classify_publication(release_id, final, problems, outcome, answered):
+def classify_publication(manifest, release_id, final, problems, outcome, answer):
     """Decide the rest of publish's readback pass, once `contain_publication` returned; return only when every fact
     holds.
 
-    The release's own endpoint decides first whether it is published, since a draft there cannot tell a stale read of
-    the draft from a real return to draft, whatever the listing shows; then every other fact. After a write, a fact
-    that contradicts it is a failure; on a verify-only rerun, a refusal.
+    Identity first: a record that no longer reads as this run's publication, in GitHub's answer to the update
+    (`answer`, None without one) or in the pass, may now serve another release, so the run escalates rather than
+    reconciling it by hand. Then the release's own endpoint decides whether it is published, since a draft there cannot
+    tell a stale read of the draft from a real return to draft, whatever the listing or the answer shows; an endpoint
+    whose read failed decides nothing, and a fact that another read, or the answer, confirmed to be wrong is reported
+    before that failed read. Then the answer's other contradictions, and every other fact. After a write, a fact that
+    contradicts it is a failure (unknown when the write's outcome is unknown); on a verify-only rerun, a refusal.
     """
     already = outcome == "already-published"
     failed = "refused" if already else "fail"
-    endpoint = final.endpoint
-    published = release_state(endpoint) == "published"
-    if not published:
+    order = ("assets", "endpoint", "listing", "tag")
+    note = failed_reads(problems, order)
+    if answer is not None and not still_ours(answer, manifest, release_id):
+        raise Stop(failed, f"after publication: GitHub's answer to the update shows that "
+                   f"{moved_reason(answer, manifest, release_id)}{note}", PUBLISH_ANSWER_MOVED)
+    moved = [read for read in release_reads(final, release_id) if read is not None
+             and not still_ours(read, manifest, release_id)]
+    if moved:
+        raise Stop("unknown" if outcome == "unknown" else failed,
+                   f"after publication, {moved_reason(moved[0], manifest, release_id)}{note}", PUBLISH_READBACK_MOVED)
+    endpoint, status = final.endpoint, failed
+    readable = not isinstance(endpoint, Failed)
+    if readable and release_state(endpoint) != "published":
         raise Stop("refused" if already else "unknown",
                    f"after publication, release {release_id} "
                    f"{'reads as absent' if endpoint is None else 'still reads as a draft'} at its own endpoint",
                    CONFIRM_PUBLICATION)
+    # With the endpoint unread, the answer's state is not judged either: only the endpoint decides it.
+    answered = None if answer is None else problem_of(lambda: check_release(answer, manifest,
+                                                                            False if readable else None, release_id))
     if answered is not None:
-        raise Stop(failed, f"after publication: GitHub's answer to the update shows that {answered}"
-                   f"{failed_reads(problems)}", "Reconcile the published release by hand; promotion is withheld.")
-    found = first_contradiction(problems, ("assets", "endpoint", "listing", "tag"))
+        raise Stop(failed, f"after publication: GitHub's answer to the update shows that {answered}{note}",
+                   "Reconcile the published release by hand; promotion is withheld.")
+    if readable:
+        found = first_contradiction(problems, order)
+    else:
+        found = confirmed_contradiction(problems, order)
+        if found is None:
+            if outcome == "unknown":
+                raise Stop("unknown", f"publishing release {release_id} has an unknown outcome, and reading it back "
+                           f"failed: {endpoint.error}", "Read the release back before any further write.",
+                           getattr(endpoint.error, "detail", None))
+            raise endpoint.error  # a failed read: unknown after the write, with no revert
+        status = "unknown" if outcome == "unknown" else failed
     if found is not None:
         fact, problem, note = found
         if fact == "tag":
-            raise Stop(failed, f"after publication, {problem}{note}", "Reconcile the tag; promotion is withheld.",
+            raise Stop(status, f"after publication, {problem}{note}", "Reconcile the tag; promotion is withheld.",
                        problem.detail)
-        raise Stop(failed, f"after publication: {problem}{note}", problem.next_action, problem.detail)
+        raise Stop(status, f"after publication: {problem}{note}", problem.next_action, problem.detail)
+
+
+def moved_reason(release, manifest, release_id):
+    """What shows that a release record no longer reads as this run's publication (its ID, the manifest's tag, and
+    the candidate as its target), or None. Messages name only `release_id` and manifest values."""
+    candidate = manifest["candidate_commit"]
+    if not isinstance(release, dict) or release.get("id") != release_id:
+        return f"release {release_id}'s record names another release ID"
+    if release.get("tag_name") != tag_name(manifest):
+        return f"release {release_id} names another tag"
+    if release.get("target_commitish") != candidate:
+        return f"release {release_id} targets another commit than the candidate {candidate}"
+    return None
 
 
 def still_ours(release, manifest, release_id):
     """Whether a release record still reads as this run's publication: its ID, the manifest's tag, and the candidate."""
-    return (isinstance(release, dict) and release.get("id") == release_id
-            and release.get("tag_name") == tag_name(manifest)
-            and release.get("target_commitish") == manifest["candidate_commit"])
+    return moved_reason(release, manifest, release_id) is None
 
 
 def withhold_revert(record, manifest, release_id, why, detail, reason=None,
@@ -1607,8 +1654,9 @@ def return_to_draft(gh, record, manifest, release_id, receipted, why, detail) ->
 
     This is the one write the publisher makes to undo another, and it is sent only for a confirmed change to a record
     that is still this run's publication. It sends only `draft: true`: it deletes nothing and sends no change to a
-    tag or asset. It ends `fail` when GitHub acknowledged the revert and a readback shows the draft, and `unknown`
-    otherwise, with the next action to make the release a draft by hand.
+    tag or asset. It ends `fail` when GitHub acknowledged the revert and a readback shows this run's release as a
+    draft, and `unknown` otherwise: with the next action to make the release a draft by hand, or to escalate when the
+    record no longer reads as this run's publication.
     """
     # A second read of the assets, judged as the pass judges them, confirms the change; one that agrees with the draft
     # receipt shows that one of the two reads was stale or faulty, and which one is unknown, so no revert is sent.
@@ -1674,6 +1722,11 @@ def return_to_draft(gh, record, manifest, release_id, receipted, why, detail) ->
     if observed is None:
         raise Stop("unknown", f"{why}; after returning it to draft, release {release_id} reads as absent",
                    MAKE_DRAFT_BY_HAND, detail)
+    if not still_ours(observed, manifest, release_id):
+        # A record that no longer reads as this run's publication may now serve another release, draft or not: this
+        # release is not shown to be a draft again, and nothing is resent.
+        raise Stop("unknown", f"{why}; after returning it to draft, release {release_id} no longer reads as this run's "
+                   "publication", REVERT_READBACK_MOVED, detail)
     if observed.get("draft") is not True:
         raise Stop("unknown", f"{why}; after returning it to draft, the release still reads as published",
                    MAKE_DRAFT_BY_HAND, detail)

@@ -26,6 +26,9 @@ esac
 [[ ${UNIT_RUN_ID:-} =~ ^[0-9]{1,20}$ ]] || refuse "unit_run_id must be a workflow run ID"
 [[ ${UNIT_ARTIFACT:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] || refuse "unit_artifact must be an artifact name"
 [[ ${MANIFEST_SHA256:-} =~ ^[0-9a-f]{64}$ ]] || refuse "manifest_sha256 must be a SHA-256 digest"
+# `read` takes one line: a list with a line break (or a tab) is refused, never cut short.
+[[ ${RECEIPT_SHA256:-} =~ ^[0-9a-f,\ ]*$ ]] || refuse "receipt_sha256 must hold only digests, commas, and spaces"
+[[ ${RECEIPT_RUNS:-} =~ ^[0-9\ ]*$ ]] || refuse "receipt_runs must hold only run IDs and spaces"
 read -r -a digests <<<"${RECEIPT_SHA256//,/ }"
 read -r -a runs <<<"${RECEIPT_RUNS:-}"
 ((${#digests[@]} >= 1 && ${#digests[@]} <= 8)) || refuse "receipt_sha256 must name one to eight digests"
@@ -48,9 +51,10 @@ mkdir -p "$work/unit-artifact" "$work/receipts" "$work/out"
 
 gh run download "$UNIT_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$UNIT_ARTIFACT" --dir "$work/unit-artifact"
 for run in "${runs[@]}"; do
-  # Only an earlier, completed publisher run on main supplies receipts.
+  # Only an earlier, completed publisher run on main supplies receipts. GitHub may name the workflow file with a ref
+  # suffix: only none or `@main` is accepted, and no suffix is stripped.
   origin=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.path, .head_branch, .status] | join(" ")')
-  [[ $origin == ".github/workflows/fork-release-publish.yml main completed" ]] ||
+  [[ $origin =~ ^\.github/workflows/fork-release-publish\.yml(@main)?\ main\ completed$ ]] ||
     refuse "run $run is not a completed fork-release-publish run on main"
   gh run download "$run" --repo "$GITHUB_REPOSITORY" --pattern 'fork-release-receipt-*' --dir "$work/receipts/$run"
 done

@@ -600,7 +600,10 @@ creates a second draft.
 
 `publish` requires that exactly the receipted release names the tag. It reads
 the release at its own endpoint and in the releases listing to decide whether
-an earlier run published it. When the listing names the release in another
+an earlier run published it. Both records must show the receipted release ID,
+the manifest's tag, and no prerelease, and when one read fails, a contradiction
+that the other shows is reported first, with the failed read beside it. When
+the listing names the release in another
 state than its endpoint (as when one of them lags), `publish` refuses before
 any check that only a write needs, and its next action is to dispatch again
 once `observe` shows the same state at both. When the release is still a draft,
@@ -611,7 +614,14 @@ are exactly the draft receipt's. GitHub's answer to the update is checked the
 same way: one that names another release, shows a prerelease, or shows another
 tag name fails the run, and so does one that shows a draft once the release's
 own endpoint shows it published; while the endpoint still shows a draft, the
-run ends `unknown`, as below. When an earlier run already published it,
+run ends `unknown`, as below. When the answer, or a record that the readback
+reads, no longer shows the release ID this run recorded, the manifest's tag,
+and the candidate as its target, the record may now serve another release: the
+run sends no revert, and its next action is to leave that record's visibility
+alone and escalate for a recorded maintainer decision, never to reconcile it by
+hand. Such a run ends `fail` after the update and `refused` on a verify-only
+rerun, or `unknown` when its assets changed too and the revert is withheld.
+When an earlier run already published it,
 `publish` writes nothing and verifies it instead; a published release that
 differs from the draft receipt refuses. Either way it reads back that the
 release is published with the receipted assets, at both records, that the tag
@@ -637,7 +647,11 @@ assets by release ID, then the release's own endpoint, and decides on
 containment before it reads the releases listing or the tag, so neither a
 listing that lags or shows another release nor a lagging tag read delays or
 hides it; it checks every asset's state, size, digest, and bytes against the
-manifest and compares the assets with the draft receipt. The run that published
+manifest and compares the assets with the draft receipt. When the read of the
+release's own endpoint fails, it sends no revert and still reads the listing
+and the tag, so a contradiction they confirm (a tag that moved, for instance)
+is reported before the failed read, and the release is never taken for a draft.
+The run that published
 then reads the assets once more, judged the same way, bytes included, since the
 first read may have found the change only in the bytes, and only on a confirmed
 change (one that the second read shows too) sets the release back to draft at
@@ -661,13 +675,16 @@ instruction to make a release a draft by hand carries this condition. The
 revert sends only `draft: true`, recorded as its own `revert-to-draft` effect
 and read back; it deletes nothing and sends no change to a tag or asset. The
 changed asset is public until the revert lands. Only a revert that GitHub
-acknowledged with an answer naming this release as a draft, then read back as a
-draft, ends `fail`; an answer that names no release or a published one leaves
+acknowledged with an answer naming this release as a draft, then read back as
+this release's draft, ends `fail`; an answer that names no release or a
+published one leaves
 the revert's outcome unknown, and the revert is not resent. An answer that no
 longer shows the release ID this run recorded, the manifest's tag, and the
 candidate as its target leaves it unknown too, and ends the run `unknown` at
 once: the record may now serve another release, so the next action is to leave
-its visibility alone and escalate for a recorded maintainer decision. If GitHub
+its visibility alone and escalate for a recorded maintainer decision. A
+readback after the revert that no longer shows them ends the run `unknown` the
+same way, draft or not, and the revert is not resent. If GitHub
 rejects the revert, its outcome is unknown (even when a read then shows a
 draft, since the release was a draft before publication too and a stale read
 looks the same), the release reads as absent, or the run is interrupted while
@@ -680,8 +697,9 @@ reads that withhold it, and a failed read of the release or its assets in the
 readback pass, each end `unknown` without a revert; an interruption while the
 publisher removes its scratch files, even after a revert, ends `unknown`. All
 three name the usual readback next action, unless the readback pass confirmed a
-contradiction: that is reported first, with the failed read named beside it,
-and when the read of the release failed while the assets differ from the draft
+contradiction: that is reported first, with the failed read named beside it (a
+run whose update GitHub acknowledged then ends `fail`), and when the read of
+the release failed while the assets differ from the draft
 receipt, the next action is the one for a release that may be public with
 changed assets, below. The fourth is an update whose answer was lost while the
 release's own endpoint still shows a draft after every readback: it ends
@@ -824,8 +842,9 @@ of the threat model above.
 | Window | Owner acceptance | What can change in it | What sees it |
 | --- | --- | --- | --- |
 | `publish`: the last read of the assets before the publication update, to the update | Accepted | An asset added, replaced, or removed is published with the release. | The readback after the update, which returns a release that is still this publication to draft on a confirmed change (a second read of the assets shows it too) and ends `fail`; when the second read agrees with the draft receipt, it sends no revert and ends `unknown`. |
-| `publish`: the last pass's reads of the tag, the release, and the listing before the publication update, to the update | Not recorded as accepted | A tag created, moved, or replaced; the release's tag name or target edited; or a second release naming the tag. | The readback after the update, which fails the run for a recorded tag that moved or a tag that no longer peels to the candidate; a tag created at the candidate, when the draft receipt records none, is recorded as the publication's tag. A retagged or second release never passes; a target edit once the tag exists changes nothing GitHub uses. |
+| `publish`: the last pass's reads of the tag, the release, and the listing before the publication update, to the update | Not recorded as accepted | A tag created, moved, or replaced; the release's tag name or target edited; or a second release naming the tag. | The readback after the update, which fails the run for a recorded tag that moved or a tag that no longer peels to the candidate, also when the read of the release's own endpoint fails; a tag created at the candidate, when the draft receipt records none, is recorded as the publication's tag. A record retagged or retargeted, in GitHub's answer to the update or in the readback, gets no revert, and the run's next action escalates; a second release never passes. |
 | `publish`: the read of the release just before a revert, to the revert | Accepted | The record is retargeted to another tag or commit. | GitHub's answer to the revert, when it shows the change: the run ends `unknown` and escalates. Otherwise nothing in the run: the revert may reach a record that is no longer this publication. |
+| `publish`: GitHub's answer to a revert, to the readback after it | Not recorded as accepted | The record is retargeted to another tag or commit. | The readback, which ends the run `unknown` and escalates when the record no longer shows the release ID this run recorded, the manifest's tag, and the candidate as its target; the revert is not resent. |
 | `stage`: the reads of the tag and the listing before the draft is created, to the creation | Not recorded as accepted | Another release naming the tag, or the tag itself, appears. | The listing read after the creation, which fails the run when it shows another release naming the tag; when the creation's answer was lost, a listing that shows one release takes it as this run's draft once it passes the draft checks. The final pass checks the tag. |
 | `stage`: the read of the draft just before an upload, to the upload | Not recorded as accepted | The draft is published, retargeted, marked prerelease, or deleted, or a competing writer uploads an asset of the same name. | The read before the next upload, or the final pass. When the release reads as published there, or in a final pass that confirms it, the run fails; its next action is to make the release a draft by hand and reconcile its assets while it still shows the release ID this run recorded, the manifest's tag, and the candidate as its target, and otherwise to leave its visibility alone and escalate. Any other difference from the manifest stops the run, `fail` after an upload of this run and `refused` before one, and a confirmed difference is reported before a failed read. When a read in the final pass fails and no fact contradicts the draft, the run ends `unknown` with the usual readback next action. |
 | `promote`: the last pass before the push, to the push | Not recorded as accepted | An asset or the tag changes, or a second release names the tag; the lease covers only the ref. | The pass after the push, which ends the run `fail` with the stable ref already naming the release. A confirmed change is reported first, naming any read of the pass that failed; with no confirmed change, a failed read ends the run `unknown`. |
@@ -922,7 +941,9 @@ python3 .agents/fork-release/publish.py observe --full-version <full-version> \
 The `stage`, `publish`, and `promote` lines are direct runs against a loopback
 test stub: the publisher runs a write operation outside the dispatched workflow
 only when the API, upload, and download URLs are all loopback addresses, and,
-for `promote`, `--git-remote` is an absolute local path. The workflow's runner
+for `promote`, `--git-remote` is an absolute local path. A stub run needs no
+real token: the publisher sends a plain-HTTP request straight to the loopback
+stub, never through a proxy. The workflow's runner
 (`run-in-actions.sh`) passes the unit as `--unit-archive` and its receipts by
 digest, with `--receipt-dir` and `--receipt-sha256`, instead. `check` validates
 the unit and an operation's receipts offline and writes nothing. `observe`
@@ -974,7 +995,9 @@ that reaches the publisher uploads its receipt, even when it fails, as the
 artifact
 `fork-release-receipt-<run-id>-<attempt>`. The script downloads the unit
 artifact and, for each run in `receipt_runs` that is a completed
-`fork-release-publish` run on `main`, its receipt artifacts. The publisher then
+`fork-release-publish` run on `main` (its workflow path bare or suffixed
+`@main`, never another ref), its receipt artifacts. It refuses a receipt list
+that holds a line break or a tab. The publisher then
 reads exactly the receipts whose digests the dispatch names and verifies each
 on read. Nothing else carries receipt content: a receipt that no artifact
 holds cannot be named. No maintained workflow produces the unit artifact or
@@ -1076,8 +1099,9 @@ reconciliation and a new identity, never a replacement.
 
 A draft-creation write that applied but was not recorded can still surface
 after the second read, as a second draft for the tag. The extra draft is
-never published: while two releases name the tag, `stage`, `publish`, and
-`promote` each refuse, and a `publish` whose write has already been sent
+never published: while the listing shows two releases naming the tag, `stage`,
+`publish`, and `promote` each refuse, and a `publish` whose write has already
+been sent
 fails. The way out is by hand:
 
 1. Run `observe`: it lists every release that names the tag, with its
