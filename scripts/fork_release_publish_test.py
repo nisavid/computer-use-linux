@@ -3095,14 +3095,35 @@ class PromoteTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("push", "rejected")])
         self.assertRegex(stderr, "was not applied; the ref still holds the preimage")
 
+    def competitor_delivers_and_the_push_is_refused(self, summary="[remote rejected] (failed to lock)"):
+        """Another writer delivers the identical promotion commit, and the remote refuses promote's own push, which
+        therefore never runs; return the list of promote's push attempts."""
+        pushing, attempts = self.publisher.GIT, []
+
+        def push(command, env):
+            if "push" not in command:
+                return pushing(command, env)
+            attempts.append(command)
+            work, refspec = command[command.index("-C") + 1], command[-1]
+            subprocess.run(["git", "-C", work, "push", "--quiet", str(self.remote), refspec], env=env, check=True,
+                           capture_output=True)
+            stdout = f"To remote\n!\t{refspec}\t{summary}\nDone\n".encode()
+            return subprocess.CompletedProcess(command, 1, stdout, b"error: failed to push some refs")
+        return unittest.mock.patch.object(self.publisher, "GIT", push), attempts
+
     def test_a_refused_push_whose_ref_reads_as_the_promotion_commit_continues(self):
-        # Another writer delivered the identical commit, so the ref is verified like an up-to-date one: nothing written.
+        # Another writer delivered the identical commit and the remote refused this push, so the ref is verified like
+        # an up-to-date one: nothing written.
         previous = self.seed_stable()
-        with self.push_reporting_failure(True, False, "[remote rejected] (failed to lock)"):
+        competing, attempts = self.competitor_delivers_and_the_push_is_refused()
+        with competing:
             receipt, _ = self.promote(preimage=previous)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.pushes, [], "the publisher's own push ran")
         self.assertEqual(receipt["status"], "pass")
         self.assertEqual(self.effects(receipt), [("push", "rejected")])
         self.assertIn("assets_after_push", receipt["observations"])
+        self.assertEqual(self.stable(), receipt["identities"]["promotion_commit"])
 
     def blind_after_push(self):
         """Fail every `git ls-remote` once a push has been sent."""
