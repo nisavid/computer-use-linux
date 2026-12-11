@@ -609,7 +609,11 @@ class GitHub:
             return None
         if status != 200:
             raise ApiError("GET", self.label(url), status, payload)
-        return self._json("GET", url, status, payload)
+        value = self._json("GET", url, status, payload)
+        if value is None:
+            # No endpoint read here answers 200 with `null`; absence is a 404, so a null body is a failed read.
+            raise ApiError("GET", self.label(url), status, reason="a null body")
+        return value
 
     def paged(self, path):
         items, page = [], 1
@@ -848,7 +852,9 @@ def receipted_release(gh, manifest, release_id, draft):
     """Require that exactly the receipted release names the tag, in the given state, with every approved asset."""
     release = receipted_listing(gh, manifest, release_id, draft)
     present, missing = verify_release_assets(gh, release_id, manifest)
-    require(not missing, f"release {release_id} lacks {missing}", "Stage the missing assets first.")
+    require(not missing, f"release {release_id} lacks {missing}", "Stage the missing assets first." if draft else
+            "Reconcile the published release's assets by hand: stage changes only a draft, and the publisher never "
+            "adds or replaces an asset of a published release; promotion is withheld.")
     return release, present
 
 
@@ -1011,6 +1017,13 @@ def stage(ctx, record, gh, args):
             if not found:
                 raise Stop("unknown", f"draft creation for {tag} has an unknown outcome, and no release is visible",
                            readback_action("stage")) from None
+            if len(found) > 1:
+                # Which one this run created is unknown, and a later listing that shows one is no proof of the other's
+                # absence.
+                raise Stop("fail", f"draft creation for {tag} has an unknown outcome, and the releases naming {tag} "
+                           f"are {[item['id'] for item in found]}: a competing writer created another",
+                           "Reconcile the competing releases (Publisher, Recover, in docs/agents/release-unit.md); "
+                           "stage refuses until exactly one draft names the tag.") from None
             created = found[0]
             record.effect("create-draft-readback", release_id=created["id"], outcome="visible")
         except ApiError as error:
@@ -1624,9 +1637,10 @@ def main(argv=None):
     message = detail = None
     previous = signal.signal(signal.SIGTERM, raise_interrupted)
     try:
-        with tempfile.TemporaryDirectory(prefix="cul-publish-") as scratch:
-            args.scratch = scratch
-            try:
+        try:
+            # Cleanup runs inside the interruption boundary: a signal during it still ends in a receipt.
+            with tempfile.TemporaryDirectory(prefix="cul-publish-") as scratch:
+                args.scratch = scratch
                 check_context(args)
                 gh = github_for(args)
                 ctx = prepare(args, args.command, scratch)
@@ -1635,24 +1649,24 @@ def main(argv=None):
                 record.identities.update(common_identities(ctx, args))
                 record.observations["workflows"] = ctx.workflows
                 status, next_action = operation.run(ctx, record, gh, args)
-            except Stop as stop:
-                status, next_action, message, detail = stop.status, stop.next_action, str(stop), stop.detail
-            except UnknownOutcome as error:
-                status, message = "unknown", str(error)
-                next_action = readback_action(args.command)
-            except ApiError as error:
-                # A failed read: before any write, a refusal; after one, the run's outcome is unresolved.
-                status, message, detail = ("unknown" if record.wrote else "refused"), str(error), error.detail
-                next_action = readback_action(args.command, "then reconcile")
-            except (KeyboardInterrupt, Interrupted):
-                status = "unknown" if record.wrote else "refused"
-                message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
-                next_action = readback_action(args.command)
-            except Exception as error:  # the receipt boundary: every other failure still ends in a receipt
-                status = "unknown" if record.wrote else "refused"
-                message = f"the run stopped on an unexpected {type(error).__name__}"
-                detail = str(error)
-                next_action = readback_action(args.command)
+        except Stop as stop:
+            status, next_action, message, detail = stop.status, stop.next_action, str(stop), stop.detail
+        except UnknownOutcome as error:
+            status, message = "unknown", str(error)
+            next_action = readback_action(args.command)
+        except ApiError as error:
+            # A failed read: before any write, a refusal; after one, the run's outcome is unresolved.
+            status, message, detail = ("unknown" if record.wrote else "refused"), str(error), error.detail
+            next_action = readback_action(args.command, "then reconcile")
+        except (KeyboardInterrupt, Interrupted):
+            status = "unknown" if record.wrote else "refused"
+            message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
+            next_action = readback_action(args.command)
+        except Exception as error:  # the receipt boundary: every other failure still ends in a receipt
+            status = "unknown" if record.wrote else "refused"
+            message = f"the run stopped on an unexpected {type(error).__name__}"
+            detail = str(error)
+            next_action = readback_action(args.command)
     finally:
         signal.signal(signal.SIGTERM, previous)
     if message:

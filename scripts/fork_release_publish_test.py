@@ -221,6 +221,8 @@ class Stub:
                     result = stub.apply("create", create)
                     return result if len(result) == 3 else (*result, "json")
                 if path == f"{repo}/releases/latest":
+                    if isinstance(stub.faults.get("latest"), tuple):
+                        return (*stub.faults["latest"], "json")
                     latest = stub.latest_override or stub.latest_id
                     if latest is None:
                         return 404, {"message": "Not Found"}, "json"
@@ -659,6 +661,30 @@ class StageTest(PublisherCase):
         self.assertRegex(stderr, "reading it back failed")
         self.assertEqual(self.effects(receipt), [("create-draft", "unknown")])
         self.assertEqual(receipt["next_action"], self.publisher.readback_action("stage"))
+
+    def test_an_unknown_create_whose_first_readback_shows_two_releases_fails_before_any_upload(self):
+        self.stub.faults["create"] = "drop-after"
+        competitor, seen = [], []
+        self.stub.before["create"] = lambda stub: competitor.append(stub.add_release(target=self.fixture.candidate))
+        original = self.publisher.GitHub.releases_for_tag
+
+        def lagging(instance, tag):
+            releases = original(instance, tag)
+            if "create" not in self.stub.calls:
+                return releases
+            if seen:  # every later listing lags behind the competing draft
+                return [release for release in releases if release["id"] not in competitor]
+            seen.append([release["id"] for release in releases])
+            return releases
+
+        with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", lagging):
+            receipt, stderr = self.stage(expect=3)
+        self.assertEqual(len(seen[0]), 2)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "unknown outcome, and the releases naming .* are .*: a competing writer created")
+        self.assertEqual(self.effects(receipt), [("create-draft", "unknown")])
+        self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
+        self.assertIn("(Publisher, Recover, in docs/agents/release-unit.md)", receipt["next_action"])
 
     def test_an_unknown_create_with_nothing_visible_stops_unknown(self):
         self.stub.faults["create"] = "drop-before"
@@ -1491,6 +1517,14 @@ class PublishTest(PublisherCase):
         self.assertRegex(stderr, "differs from the manifest")
         self.assertNotIn("publish", self.stub.calls)
 
+    def test_a_draft_missing_an_asset_names_staging(self):
+        asset = self.stub.releases[self.release_id]["assets"].pop()
+        del self.stub.assets[asset]
+        receipt, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, f"release {self.release_id} lacks")
+        self.assertEqual(receipt["next_action"], "Stage the missing assets first.")
+        self.assertNotIn("publish", self.stub.calls)
+
     def test_latest_selection_fails_and_a_rerun_resumes_without_writing(self):
         self.stub.latest_override = self.release_id
         receipt, stderr = self.publish(expect=3)
@@ -1772,6 +1806,59 @@ class PublishTest(PublisherCase):
         self.assertRegex(stderr, "differs from the manifest")
         self.assertEqual(self.stub.count("publish"), 1)
 
+    def test_a_null_latest_release_answer_is_a_failed_read_not_an_absent_release(self):
+        self.stub.faults["latest"] = (200, None)
+        receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "releases/latest returned a null body")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        # A verify-only rerun that reads the same answer writes nothing and refuses.
+        receipt, _ = self.publish(expect=2)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(self.stub.count("publish"), 1)
+        del self.stub.faults["latest"]
+        receipt, _ = self.publish()
+        self.assertIsNone(receipt["observations"]["latest_release_id"])
+
+    def interrupting_cleanup(self, interrupt):
+        """Interrupt the run once, just after the publisher's scratch directory is removed."""
+        original = tempfile.TemporaryDirectory.__exit__
+        fired = []
+
+        def exit_(instance, *exc):
+            result = original(instance, *exc)
+            if not fired and os.path.basename(instance.name).startswith("cul-publish-"):
+                fired.append(True)
+                interrupt()
+            return result
+        return unittest.mock.patch.object(tempfile.TemporaryDirectory, "__exit__", exit_)
+
+    def test_an_interruption_during_scratch_cleanup_still_leaves_a_receipt(self):
+        def terminate():
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        def interrupt():
+            raise KeyboardInterrupt()
+
+        for label, fire in (("SIGTERM", terminate), ("interrupt", interrupt)):
+            with self.subTest(label, write="sent"):
+                self.stub.releases[self.release_id]["draft"] = True  # each case starts from the staged draft
+                self.stub.tags.pop(TAG, None)
+                writes = self.stub.count("publish")
+                with self.interrupting_cleanup(fire):
+                    receipt, _ = self.publish(expect=4)
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertEqual(self.stub.count("publish"), writes + 1)
+                self.assertRegex(receipt["observations"]["result"], "interrupted after a write was sent")
+            with self.subTest(label, write="none"):
+                # The release is published now: this run only reads it back.
+                with self.interrupting_cleanup(fire):
+                    receipt, _ = self.publish(expect=2)
+                self.assertEqual(receipt["status"], "refused")
+                self.assertEqual(self.stub.count("publish"), writes + 1)
+                self.assertRegex(receipt["observations"]["result"], "interrupted before any write")
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
     def test_an_interrupted_publication_leaves_an_unknown_receipt(self):
         original = self.publisher.GitHub.update_release
 
@@ -1831,6 +1918,17 @@ class PromoteTest(PublisherCase):
                 self.pushes.append(command)
             return original(command, env)
         self.publisher.GIT = counting
+
+    def test_a_published_release_missing_an_asset_names_reconciliation_not_staging(self):
+        asset = self.stub.releases[self.release_id]["assets"].pop()
+        del self.stub.assets[asset]
+        receipt, stderr = self.promote(expect=2)
+        self.assertRegex(stderr, f"release {self.release_id} lacks")
+        self.assertNotIn("Stage the missing assets", receipt["next_action"])
+        self.assertIn("Reconcile the published release's assets by hand: stage changes only a draft",
+                      receipt["next_action"])
+        self.assertIn("promotion is withheld", receipt["next_action"])
+        self.assertEqual(self.pushes, [])
 
     def test_a_lagging_draft_after_publication_refuses_promotion_until_removed(self):
         extra = self.stub.add_release(target=self.fixture.candidate)  # a create the listing showed only now
