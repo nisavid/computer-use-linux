@@ -405,14 +405,18 @@ class PublisherCase(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(self.stub.violations, [])
 
-    def receipt(self, kind, status="pass", digest=None, route=None, directory=None, **identities):
+    def receipt(self, kind, status="pass", digest=None, route=None, directory=None, observations=None, **identities):
         self.receipt_count += 1
+        if observations is None:
+            observations = {"fixture": True}
+            if kind == "native":  # a native receipt names the runtime it qualified
+                observations["runtime_sha256"] = self.fixture.manifest["runtime"]["sha256"]
         record = {"schema": "computer-use-linux/release-receipt/v1", "kind": kind, "status": status,
                   "manifest_sha256": self.fixture.digest if digest is None else digest,
                   "procedure_revision": "fixture", "invocation": {"fixture": self.receipt_count},
                   "observed_at": "2026-12-10T00:00:00Z",
                   "evidence": [], "prerequisite_receipts": [], "identities": dict(identities),
-                  "observations": {"fixture": True}, "limitations": ["fixture"], "next_action": "none"}
+                  "observations": observations, "limitations": ["fixture"], "next_action": "none"}
         if route:
             record["identities"]["route"] = route
         path = (directory or self.tmp) / f"{kind}-{route or 'unit'}-{self.receipt_count}.json"
@@ -1479,6 +1483,52 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("publish", "applied")])
         self.promote_accepts(receipt)
 
+    def check_publish(self, receipts):
+        """`check` for publish: the shared offline prologue alone, no token and no request."""
+        before = list(self.stub.requests)
+        status, _, stderr = self.run_cli("check", "--operation", "publish", *self.common()[6:],
+                                         *sum((["--receipt", path] for path in receipts), []))
+        self.assertEqual(self.stub.requests, before)
+        return status, stderr
+
+    def test_a_qualification_receipt_with_no_observations_refuses_offline(self):
+        native, account, catalog = (dict(kind="native"), dict(kind="route", route="account_zip"),
+                                    dict(kind="route", route="catalog"))
+        for label, empty in (("native receipt", native), ("route receipt for route account_zip", account),
+                             ("route receipt for route catalog", catalog)):
+            with self.subTest(label):
+                receipts = [self.draft] + [self.receipt(**spec, observations={} if spec is empty else None)
+                                           for spec in (native, account, catalog)]
+                status, stderr = self.check_publish(receipts)
+                self.assertEqual(status, 2, stderr)
+                self.assertRegex(stderr, f"the {label} has no observations")
+        _, stderr = self.publish(expect=2, receipts=[self.draft, self.receipt("native", observations={}),
+                                                     self.receipt("route", route="account_zip"),
+                                                     self.receipt("route", route="catalog")])
+        self.assertRegex(stderr, "the native receipt has no observations")
+        self.assertNotIn("publish", self.stub.calls)
+
+    def test_a_native_receipt_must_name_the_manifest_runtime_digest(self):
+        runtime = self.fixture.manifest["runtime"]["sha256"]
+        planted = "e" * 64 if runtime != "e" * 64 else "d" * 64
+        cases = [
+            ("missing", {"fixture": True}, "lacks a well-formed observations.runtime_sha256"),
+            ("not a string", {"runtime_sha256": 7}, "lacks a well-formed observations.runtime_sha256"),
+            ("uppercase", {"runtime_sha256": runtime.upper()}, "lacks a well-formed observations.runtime_sha256"),
+            ("short", {"runtime_sha256": runtime[:63]}, "lacks a well-formed observations.runtime_sha256"),
+            ("another runtime", {"runtime_sha256": planted}, "qualified another runtime than the manifest's"),
+        ]
+        for label, observations, pattern in cases:
+            with self.subTest(label):
+                receipts = [self.draft, self.receipt("native", observations=observations),
+                            self.receipt("route", route="account_zip"), self.receipt("route", route="catalog")]
+                status, stderr = self.check_publish(receipts)
+                self.assertEqual(status, 2, stderr)
+                self.assertRegex(stderr, f"the native receipt {pattern}")
+                self.assertNotIn(planted, stderr)  # the receipt's own value is never repeated
+        status, stderr = self.check_publish(self.publish_receipts(self.draft))
+        self.assertEqual(status, 0, stderr)
+
     def test_publish_requires_every_passing_receipt(self):
         cases = [
             ("no native receipt", [self.draft, self.receipt("route", route="account_zip"),
@@ -2444,6 +2494,14 @@ class PromoteTest(PublisherCase):
         (push,) = [entry for entry in receipt["observations"]["effects"] if entry["action"] == "push"]
         self.assertEqual((push["outcome"], push["exit"]), ("applied", 0))
         self.assertEqual(receipt["observations"]["final_ref"], moved[0])
+
+    def test_a_public_download_receipt_with_no_observations_refuses(self):
+        receipts = self.promote_receipts()
+        receipts[1] = self.receipt("public-download", observations={})
+        receipt, stderr = self.promote(expect=2, receipts=receipts)
+        self.assertRegex(stderr, "the public-download receipt has no observations")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertIsNone(self.stable())
 
     def test_an_asset_lost_just_before_the_push_withholds_it(self):
         original, observations = self.publisher.remote_ref, []

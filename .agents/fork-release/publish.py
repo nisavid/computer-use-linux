@@ -67,6 +67,8 @@ tag_for = BUILDER.tag_for
 RECEIPT_KEYS = ("schema", "kind", "status", "manifest_sha256", "procedure_revision", "invocation", "observed_at",
                 "evidence", "prerequisite_receipts", "identities", "observations", "limitations", "next_action")
 STATUSES = ("pass", "fail", "refused", "unknown")
+# The receipts that qualify a release unit (as opposed to constructing it or recording the publisher's own effects).
+QUALIFICATION_KINDS = ("native", "route", "public-download")
 MANIFEST_NAME = "release-manifest.json"
 WORKFLOW_PATH = ".github/workflows/fork-release-publish.yml"
 WORKFLOW_REF = f"{REPOSITORY}/{WORKFLOW_PATH}@refs/heads/main"
@@ -459,7 +461,7 @@ def receipt_inputs(args):
     return found
 
 
-def load_receipts(blobs, operation, digest):
+def load_receipts(blobs, operation, digest, runtime_sha256):
     """Load receipts, require the operation's set, and return (by requirement, evidence list)."""
     required = OPERATIONS[operation].receipts
     found, evidence = {}, []
@@ -503,6 +505,19 @@ def load_receipts(blobs, operation, digest):
         require(receipt["status"] == "pass", f"the {what} status is {receipt['status']!r}, not 'pass'",
                 f"Resolve the {what} first: a failed or unknown result (an account partial write included) "
                 "withholds this operation until a passing receipt replaces it.")
+        # A receipt's digest identifies its bytes, not the evidence in them. The kind's field names come with its
+        # producer (#106); until then a qualification receipt must at least hold observations, and a native receipt
+        # must name the runtime it qualified. The messages are fixed: the receipt's own values are never repeated.
+        if kind in QUALIFICATION_KINDS:
+            require(receipt["observations"], f"the {what} has no observations",
+                    f"Supply a {what} that records its observations.")
+        if kind == "native":
+            named = receipt["observations"].get("runtime_sha256")
+            require(isinstance(named, str) and HEX64.fullmatch(named) is not None,
+                    f"the {what} lacks a well-formed observations.runtime_sha256",
+                    "Supply a native receipt that names the runtime digest it qualified.")
+            require(named == runtime_sha256, f"the {what} qualified another runtime than the manifest's",
+                    "Qualify this release unit's runtime; evidence for another runtime does not carry over.")
     return found, evidence
 
 
@@ -959,7 +974,7 @@ def prepare(args, operation, scratch):
     unit = unit_directory(args, scratch)
     manifest, digest = load_unit(unit, args.manifest_sha256, args.repository)
     workflows = check_workflows(manifest["candidate_commit"], revision, operation)
-    receipts, evidence = load_receipts(receipt_inputs(args), operation, digest)
+    receipts, evidence = load_receipts(receipt_inputs(args), operation, digest, manifest["runtime"]["sha256"])
     return Context(unit, manifest, digest, receipts, evidence, revision, workflows)
 
 

@@ -97,13 +97,21 @@ other than workflow inputs, logs, and artifacts.
 | --- | --- |
 | allocation | Complete inventory and preimage, chosen identity/reason, serialization, recheck, reservation or allocation result, unchanged-retry binding. |
 | construction | Source/build identities, equivalent frozen-input reproduction, runtime reported version and digest, both package inventories/permissions, independently bundled pins, review and validation evidence. |
-| native | Runtime digest, claimed behavior matrix, actual compositor/portal/toolkit/layout/targets/backend, isolated target/decoy and independent effect observations, retained failures and cleanup. |
+| native | Runtime digest (`observations.runtime_sha256`, equal to the manifest's `runtime.sha256`), claimed behavior matrix, actual compositor/portal/toolkit/layout/targets/backend, isolated target/decoy and independent effect observations, retained failures and cleanup. |
 | draft | Release ID and draft state, exact tag/source and complete asset provider identities/digests, authenticated retrieval, construction prerequisite. |
 | route | Route/client and stored full version, package/materialized inventory, launcher/downloaded runtime digest, discovery, actual execution, changed-version update and prior version, draft overrides/limits, immutable remote transport where applicable. |
 | publication | Existing release ID, public state, unchanged tag/assets/manifest, GitHub latest disabled, draft/native/route prerequisites and observed result. |
 | public-download | Ordinary launcher path with fresh caches and no override, anonymous public asset retrieval/digest, executed runtime, both routes' relevant results. |
 | promotion | Required passing receipts, authorized and observed stable-ref preimage, the promotion commit (the catalog tree on that preimage), fast-forward result and final ref, tree, and parent readback. |
 | recovery | Original operation and uncertain/partial result, observed provider/ref/account identities, intended-versus-observed classification, remaining missing steps, current authority. |
+
+Only the native runtime digest has a field name so far. The field names for the
+other observations, and for the other kinds, are set by #106 along with
+the receipts' producers. Until then, the publisher's shared offline check refuses a
+native, route, or public-download receipt whose `observations` object is empty,
+and a native receipt whose `observations.runtime_sha256` is missing, is not 64
+lowercase hex characters, or differs from the manifest's `runtime.sha256`. Its
+messages are fixed and never repeat the receipt's values.
 
 Keep construction, reproduction, review, and qualification receipt digests outside
 this immutable manifest. Receipts reference the manifest, so the manifest cannot
