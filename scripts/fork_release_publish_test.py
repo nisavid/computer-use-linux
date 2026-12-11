@@ -637,24 +637,32 @@ class StageTest(PublisherCase):
                 self.assertEqual(self.stub.count("unpublish"), 0)
 
     def test_a_draft_published_before_the_pre_upload_read_withholds_the_upload(self):
-        self.stage()
-        release_id = self.staged_release()
+        # A publication between the upload loop's asset listing and its read of the draft withholds the upload. With
+        # no asset of this run on the release, the next action is staging's own, not the make-it-a-draft repair.
         name = sorted(self.fixture.assets())[0]
-        del self.stub.assets[self.stub.releases[release_id]["assets"].pop(0)]
-        self.stub.calls.clear()
-        original, listed = self.publisher.GitHub.release_assets, []
+        for label, created in (("an existing draft", False), ("a draft this run created", True)):
+            with self.subTest(label):
+                self.reset()
+                if not created:
+                    self.stage()
+                    release_id = self.staged_release()
+                    del self.stub.assets[self.stub.releases[release_id]["assets"].pop(0)]
+                self.stub.calls.clear()
+                original, listed = self.publisher.GitHub.release_assets, []
 
-        def published_after_the_listing(instance, released):
-            listed.append(released)
-            if len(listed) == 2:  # the upload loop's listing: publication follows it, before the release read
-                self.stub.releases[release_id]["draft"] = False
-            return original(instance, released)
-        with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", published_after_the_listing):
-            receipt, stderr = self.stage(expect=2)
-        self.assertEqual(receipt["status"], "refused")
-        self.assertRegex(stderr, f"release {release_id} for {re.escape(TAG)} is already published")
-        self.assertEqual(self.effects(receipt), [])
-        self.assertEqual(self.stub.count(f"upload:{name}"), 0)
+                def published_after_the_listing(instance, released):
+                    listed.append(released)
+                    if len(listed) == 2:  # the upload loop's listing: publication follows it, before the release read
+                        self.stub.releases[released]["draft"] = False
+                    return original(instance, released)
+                with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", published_after_the_listing):
+                    receipt, stderr = self.stage(expect=3 if created else 2)
+                release_id = receipt["identities"]["release_id"]
+                self.assertRegex(stderr, f"release {release_id} for {re.escape(TAG)} is already published")
+                self.assertEqual(self.effects(receipt), [("create-draft", "applied")] if created else [])
+                self.assertEqual(receipt["status"], "fail" if created else "refused")
+                self.assertNotEqual(receipt["next_action"], self.publisher.PUBLISHED_DURING_STAGING)
+                self.assertEqual([call for call in self.stub.calls if call.startswith("upload")], [])
 
     def test_partial_upload_resumes_only_the_missing_assets(self):
         release_id = self.stub.add_release(target=self.fixture.candidate)
