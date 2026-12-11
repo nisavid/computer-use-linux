@@ -483,6 +483,29 @@ class PublisherCase(unittest.TestCase):
     def effects(self, receipt):
         return [(e["action"], e.get("outcome")) for e in receipt["observations"]["effects"]]
 
+    release_id = None  # the receipted release, in the cases that stage one
+
+    def record_shows(self, record, after=None, **fields):
+        """Make one record of the release, its own endpoint or the releases listing, show `fields` (once the stub has
+        seen the operation `after`, when given): an edit that the other record has not caught up with."""
+        method = "release" if record == "endpoint" else "releases_for_tag"
+        original = getattr(self.publisher.GitHub, method)
+
+        def edited(release):
+            if release is None or release.get("id") != self.release_id or (after and after not in self.stub.calls):
+                return release
+            return release | fields
+
+        def read(instance, key):
+            value = original(instance, key)
+            return [edited(release) for release in value] if isinstance(value, list) else edited(value)
+        return unittest.mock.patch.object(self.publisher.GitHub, method, read)
+
+    # One edit per fact that both release records carry; `check_release` names each.
+    RECORD_EDITS = (("a prerelease", dict(prerelease=True), "is a prerelease"),
+                    ("another target", dict(target_commitish="0" * 39 + "1"), "targets another commit"),
+                    ("another tag name", dict(tag_name="v0.0.0"), "names another tag"))
+
 
 # --------------------------------------------------------------------------
 # stage
@@ -515,6 +538,49 @@ class StageTest(PublisherCase):
         self.assertEqual(self.stub.calls, calls)
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(receipt["observations"]["draft"], "reconciled")
+
+    def test_a_create_answer_that_is_not_the_requested_draft_fails_before_any_upload(self):
+        original = self.publisher.GitHub.create_release
+
+        def answer_shows_a_prerelease(instance, payload):
+            return original(instance, payload) | {"prerelease": True}
+        with unittest.mock.patch.object(self.publisher.GitHub, "create_release", answer_shows_a_prerelease):
+            receipt, stderr = self.stage(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "GitHub's answer to draft creation shows that release [0-9]+ is a prerelease")
+        self.assertEqual(self.effects(receipt), [("create-draft", "applied")])
+        self.assertEqual([call for call in self.stub.calls if call.startswith("upload")], [])
+
+    def test_a_draft_published_during_the_final_pass_is_not_recorded_as_staged(self):
+        # The final pass reads the assets, the slowest step, before both release records: a competing run that
+        # publishes the draft meanwhile is seen, and the receipt never records a state from an earlier read.
+        self.stage()
+        release_id = self.staged_release()
+        original = self.publisher.verify_release_assets
+        for label, upload, status in (("a rerun that writes nothing", False, "refused"),
+                                      ("a run that uploads", True, "fail")):
+            with self.subTest(label):
+                self.stub.releases[release_id]["draft"] = True
+                if upload:
+                    del self.stub.assets[self.stub.releases[release_id]["assets"].pop()]
+                checks = []
+
+                def published_meanwhile(gh, checked, manifest):
+                    checks.append(checked)
+                    if len(checks) == 2:  # the final pass: a competing run publishes the draft
+                        self.stub.releases[release_id]["draft"] = False
+                    return original(gh, checked, manifest)
+                with unittest.mock.patch.object(self.publisher, "verify_release_assets", published_meanwhile):
+                    receipt, stderr = self.stage(expect=self.publisher.EXIT[status])
+                self.assertEqual(receipt["status"], status)
+                self.assertRegex(stderr, f"after staging, release {release_id} for {re.escape(TAG)} is already "
+                                         "published")
+                self.assertNotIn("release_state", receipt["observations"])
+                self.assertEqual(self.effects(receipt), [("upload", "applied")] if upload else [])
+        self.stub.releases[release_id]["draft"] = True
+        receipt, _ = self.stage()
+        self.assertEqual((receipt["status"], self.effects(receipt)), ("pass", []))
+        self.assertEqual(receipt["observations"]["release_state"], "draft")
 
     def test_partial_upload_resumes_only_the_missing_assets(self):
         release_id = self.stub.add_release(target=self.fixture.candidate)
@@ -2105,6 +2171,48 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 1)
 
+    def test_each_release_record_is_checked_in_full_before_the_publication_write(self):
+        # An edit that only one of the two records shows yet (the other lags) withholds the write, whichever it is.
+        for record in ("endpoint", "listing"):
+            for label, fields, pattern in self.RECORD_EDITS:
+                with self.subTest(record=record, edit=label):
+                    self.stub.releases[self.release_id]["draft"] = True  # each case starts from the staged draft
+                    self.stub.tags.pop(TAG, None)
+                    self.stub.calls.clear()
+                    with self.record_shows(record, **fields):
+                        receipt, stderr = self.publish(expect=2)
+                    self.assertRegex(stderr, f"(release|draft) {self.release_id} {pattern}")
+                    self.assertEqual(self.effects(receipt), [])
+                    self.assertEqual(self.stub.count("publish"), 0)
+                    self.assertTrue(self.stub.releases[self.release_id]["draft"])
+                    self.assertNotIn(TAG, self.stub.tags)
+
+    def test_a_release_record_that_differs_after_the_publication_write_fails_it(self):
+        original = self.publisher.GitHub.update_release
+
+        def answer_shows_a_prerelease(instance, release_id, payload):
+            return original(instance, release_id, payload) | {"prerelease": True}
+        cases = (("its own endpoint", "after publication: ", lambda: self.record_shows(
+                      "endpoint", after="publish", prerelease=True)),
+                 ("the releases listing", "after publication: ", lambda: self.record_shows(
+                      "listing", after="publish", prerelease=True)),
+                 ("the update's answer", "after publication: GitHub's answer to the update shows that ",
+                  lambda: unittest.mock.patch.object(self.publisher.GitHub, "update_release",
+                                                     answer_shows_a_prerelease)))
+        for label, prefix, shows in cases:
+            with self.subTest(label):
+                self.stub.releases[self.release_id]["draft"] = True  # each case starts from the staged draft
+                self.stub.tags.pop(TAG, None)
+                self.stub.calls.clear()
+                with shows():
+                    receipt, stderr = self.publish(expect=3)
+                self.assertEqual(receipt["status"], "fail")
+                self.assertRegex(stderr, f"{prefix}release {self.release_id} is a prerelease")
+                self.assertEqual(self.effects(receipt), [("publish", "applied")])
+                self.assertEqual(self.stub.count("publish"), 1)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertNotIn("release_state", receipt["observations"])
+
     def unresolved_publication(self, swap=True):
         """The publication update applies and its answer is lost; the release's own endpoint keeps showing a draft."""
         if swap:  # a writer in the owner-accepted window, between the last read and the update
@@ -2816,6 +2924,55 @@ class PromoteTest(PublisherCase):
         assets.remove(asset_id)
         return name, self.stub.assets.pop(asset_id)["data"]
 
+    def test_a_release_record_edited_at_one_read_only_withholds_promotion(self):
+        for record in ("endpoint", "listing"):
+            for label, fields, pattern in self.RECORD_EDITS:
+                if "target_commitish" in fields:
+                    continue  # a published release's target is not a recorded fact
+                with self.subTest(record=record, edit=label):
+                    self.set_stable(None)  # each case starts from the published release, not yet promoted
+                    self.pushes.clear()
+                    with self.record_shows(record, **fields):
+                        receipt, stderr = self.promote(expect=2)
+                    self.assertRegex(stderr, f"release {self.release_id} {pattern}")
+                    self.assertEqual(self.effects(receipt), [])
+                    self.assertEqual(self.pushes, [])
+                    self.assertIsNone(self.stable())
+
+    def test_a_ref_moved_after_the_readback_fails_the_promotion(self):
+        # The stable ref is the last read of the readback pass: a competing writer that moves it while the release
+        # and its downloads are checked after the push is seen, and the run does not pass.
+        original, moved = self.publisher.GitHub.public_bytes, []
+
+        def moved_during_the_final_checks(instance, tag, name):
+            if self.pushes and not moved:
+                moved.append(self.seed_stable("competitor during the final checks"))
+            return original(instance, tag, name)
+        with unittest.mock.patch.object(self.publisher.GitHub, "public_bytes", moved_during_the_final_checks):
+            receipt, stderr = self.promote(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "a competing writer moved it after the readback")
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+        self.assertEqual(receipt["observations"]["final_ref"], moved[0])
+        self.assertEqual(receipt["observations"]["stable_readback"]["commit"],
+                         self.fixture.manifest["catalog"]["commit"])
+        self.assertIn("assets_after_push", receipt["observations"])
+
+    def test_a_failed_last_read_of_the_ref_keeps_the_push_unresolved(self):
+        original, reads = self.publisher.remote_ref, []
+
+        def last_read_fails(remote, env):
+            reads.append(remote)
+            if len(reads) == 3:  # the observation, the read after the push, and the last read of the readback pass
+                raise self.publisher.ApiError("git ls-remote", "refs/heads/latest-stable", 128, unit="exit")
+            return original(remote, env)
+        with unittest.mock.patch.object(self.publisher, "remote_ref", last_read_fails):
+            receipt, stderr = self.promote(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+        self.assertIn("assets_after_push", receipt["observations"])
+        self.assert_stable_ref_recovery(receipt)
+
     def test_an_applied_push_moved_again_by_a_competing_writer_is_recorded_applied(self):
         previous, moved = self.seed_stable(), []
         pushing = self.publisher.GIT
@@ -3264,6 +3421,24 @@ class ObserveTest(PublisherCase):
         (release,) = observed["releases"]
         self.assertTrue(release["draft"])
         self.assertEqual(sorted(a["name"] for a in release["assets"]), sorted(self.fixture.assets()))
+
+    def test_observation_shows_each_release_s_own_endpoint_beside_the_listing(self):
+        # publish refuses while the two records disagree and names `observe` as the way to see when they agree.
+        receipt, _ = self.stage()
+        self.release_id = receipt["identities"]["release_id"]
+
+        def release():
+            observed = self.observe()
+            assert isinstance(observed, dict)
+            (listed,) = observed["releases"]
+            return listed
+        with self.record_shows("endpoint", draft=False):
+            listed = release()
+        self.assertTrue(listed["draft"])
+        self.assertEqual(listed["endpoint"], {"draft": False, "prerelease": False, "tag_name": TAG,
+                                              "target_commitish": self.fixture.candidate})
+        with unittest.mock.patch.object(self.publisher.GitHub, "release", lambda instance, release_id: None):
+            self.assertIsNone(release()["endpoint"])
 
     def test_an_ambiguous_state_refuses_a_publication_state_record(self):
         self.stub.add_release(target=self.fixture.candidate)
