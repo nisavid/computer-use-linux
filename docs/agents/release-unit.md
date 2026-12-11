@@ -471,10 +471,11 @@ records, the release state, `stage`'s and `publish`'s `tag`, and `promote`'s
 are named for: each receipt's `workflows` comparison, `stage`'s
 `releases_before` and `assets_before`, and `promote`'s `observed_preimage`,
 `tag`, `published_assets`, and `anonymous_downloads`, read before the push;
-`latest_release_id` is read after the final pass. Two gaps remain, and the
-threat model above covers both: the window between the last read before a write
-and the write itself, since GitHub offers no conditional publication, and the
-window after the final pass, which the receipt's `observed_at` dates.
+`latest_release_id` is read, for `publish`, after the final pass; for
+`promote`, before the push. Two gaps remain, and the threat model above covers
+both: the window between the last read before a write and the write itself,
+since GitHub offers no conditional publication, and the window after the final
+pass, which the receipt's `observed_at` dates.
 
 `stage`, `publish`, and `promote` run only in the dispatched
 `fork-release-publish.yml` workflow on `main`. Outside it they refuse unless
