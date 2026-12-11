@@ -837,14 +837,28 @@ RECONCILE_PUBLISHED = ("Reconcile the published release's assets by hand: stage 
                        "publisher never adds or replaces an asset of a published release; promotion is withheld.")
 CONFIRM_PUBLICATION = ("Read the release back before any further write; publish again only once it is confirmed to be "
                        "an unchanged draft.")
-MAKE_DRAFT_BY_HAND = ("Make the release a draft again by hand, outside the publisher, then reconcile its assets with "
-                      "the draft receipt; promotion is withheld.")
-REVERT_WITHHELD = ("Read the release back with `observe`: if it still reads as this run's publication, make it a draft "
-                   "by hand, outside the publisher; then reconcile its record and its assets by hand. Promotion is "
-                   "withheld.")
-MAY_BE_PUBLIC = ("The release may be public with changed assets. Read it back now: if it is published, make it a draft "
-                 "by hand, outside the publisher, then reconcile its assets with the draft receipt; if it is a draft, "
-                 "reconcile its assets before publishing again. Promotion is withheld.")
+# A release is made a draft by hand only while it still reads as this run's release, the identity the automatic revert
+# also checks: any other record may now serve another release, and its visibility is not this procedure's to change.
+THIS_RELEASE = "the release ID this run recorded, the manifest's tag, and the candidate as its target"
+NOT_THIS_RELEASE = ("If it does not, it may now serve another release: do not change its visibility, and escalate for a "
+                    "recorded maintainer decision.")
+MAKE_DRAFT_BY_HAND = (f"Read the release back with `observe`. If it still shows {THIS_RELEASE}, make it a draft again "
+                      "by hand, outside the publisher, then reconcile its assets with the draft receipt. "
+                      f"{NOT_THIS_RELEASE} Promotion is withheld.")
+REVERT_WITHHELD = (f"Read the release back with `observe`. If it still shows {THIS_RELEASE}, make it a draft by hand, "
+                   f"outside the publisher; then reconcile its record and its assets by hand. {NOT_THIS_RELEASE} "
+                   "Promotion is withheld.")
+CONFIRM_BEFORE_REVERT = ("Read the release back with `observe` and compare its assets with the draft receipt. If they "
+                         "match, dispatch publish again: it verifies the publication without a write. If they differ "
+                         f"and the release still shows {THIS_RELEASE}, make it a draft by hand, outside the publisher, "
+                         "then reconcile its assets with the draft receipt; if they differ and it does not, do not "
+                         "change its visibility, and escalate for a recorded maintainer decision. Promotion is "
+                         "withheld.")
+MAY_BE_PUBLIC = ("The release may be public with changed assets. Read it back now with `observe`. If it is published "
+                 f"and still shows {THIS_RELEASE}, make it a draft by hand, outside the publisher, then reconcile its "
+                 "assets with the draft receipt; if it is published and does not, do not change its visibility, and "
+                 "escalate for a recorded maintainer decision; if it is a draft, reconcile its assets before "
+                 "publishing again. Promotion is withheld.")
 
 
 def verify_release_assets(gh, release_id, manifest):
@@ -876,9 +890,13 @@ def state_disagrees(operation):
     """The next action when the two release reads disagree: the operation that met it runs again."""
     return STATE_DISAGREES.format(operation=operation)
 
-PUBLISHED_DURING_STAGING = ("The release was published during staging and may hold an asset this run uploaded: "
-                            "read it back with `observe`, make it a draft by hand, then reconcile its assets with the "
-                            "manifest; promotion is withheld.")
+PUBLISHED_DURING_STAGING = ("The release was published during staging and may hold an asset this run uploaded. Read it "
+                            f"back with `observe`. If it still shows {THIS_RELEASE}, make it a draft by hand, outside "
+                            f"the publisher, then reconcile its assets with the manifest. {NOT_THIS_RELEASE} "
+                            "Promotion is withheld.")
+STAGED_RELEASE_MOVED = (f"The release this run staged is published and no longer shows {THIS_RELEASE}: it may now "
+                        "serve another release. Do not change its visibility under this procedure; read it back with "
+                        "`observe` and escalate for a recorded maintainer decision. Promotion is withheld.")
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
                       "docs/agents/release-unit.md).")
 DOWNLOAD_WITHHELD = ("Promotion is withheld until ordinary public download works; record a failed public-download "
@@ -899,12 +917,39 @@ def wrote_upload(record):
                for entry in record.observations["effects"])
 
 
-def reads_published(snapshot, release_id):
-    """Whether either record of a pass shows the release published."""
+def release_reads(snapshot, release_id):
+    """The records of the release that a pass read: its own endpoint and its entry in the listing."""
     reads = [] if isinstance(snapshot.endpoint, Failed) else [snapshot.endpoint]
     if not isinstance(snapshot.listing, Failed):
         reads += [release for release in snapshot.listing if release.get("id") == release_id]
-    return any(release_state(read) == "published" for read in reads)
+    return reads
+
+
+def staging_action(reads, manifest, release_id, default):
+    """The next action when staging meets its release published after an upload of this run: make it a draft by hand
+    only while every published record still reads as this run's release (as the automatic revert requires)."""
+    published = [read for read in reads if release_state(read) == "published"]
+    if not published:
+        return default
+    if all(still_ours(read, manifest, release_id) for read in published):
+        return PUBLISHED_DURING_STAGING
+    return STAGED_RELEASE_MOVED
+
+
+def first_contradiction(problems, order):
+    """After a write, take a pass's problems in `order` and return (fact, contradiction, note) for the first fact a
+    read confirmed to contradict the write, so that a failed read of another fact cannot hide it; `note` names the
+    failed reads beside it. With no contradiction, raise the first failed read (the outcome stays unknown); with no
+    problem, return None."""
+    found = [(fact, problems[fact]) for fact in dict.fromkeys(order) if problems.get(fact) is not None]
+    failed = [problem for _, problem in found if not isinstance(problem, Stop)]
+    for fact, problem in found:
+        if isinstance(problem, Stop):
+            note = f" (a read also failed: {'; '.join(map(str, failed))})" if failed else ""
+            return fact, problem, note
+    if failed:
+        raise failed[0]
+    return None
 
 
 def require_same_state(release_id, endpoint, listed, operation):
@@ -1286,12 +1331,16 @@ def stage(ctx, record, gh, args):
         try:
             check_release(current, manifest, True, release_id)
         except Stop as stop:
-            if wrote_upload(record) and release_state(current) == "published":
-                raise Stop(stop.status, str(stop), PUBLISHED_DURING_STAGING, stop.detail) from None
-            raise
+            if wrote_upload(record):
+                stop = Stop(stop.status, str(stop), staging_action([current], manifest, release_id, stop.next_action),
+                            stop.detail)
+            raise stop from None
         entry = record.write("upload", name=name)
         try:
-            gh.upload_asset(release_id, name, data, CONTENT_TYPES[expected[name]["role"]])
+            answer = gh.upload_asset(release_id, name, data, CONTENT_TYPES[expected[name]["role"]])
+            if api_id(answer.get("id")) is None or answer.get("name") != name:
+                # An answer that names no asset, or another one, does not show this upload applied: it is read back.
+                raise UnknownOutcome(f"POST release assets for {name} returned no valid asset ID or another name")
             entry["outcome"] = "applied"
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
@@ -1320,13 +1369,15 @@ def stage(ctx, record, gh, args):
     # (`finish` makes a refusal after a write `fail`); a run that wrote nothing refuses.
     final = release_snapshot(gh, manifest, release_id)
     uploaded = wrote_upload(record)
-    for problem in snapshot_problems(final, manifest, release_id, "stage", draft=True).values():
-        if isinstance(problem, Stop):
-            # This run's upload may have landed on a release published meanwhile: staging cannot repair that.
-            published = uploaded and reads_published(final, release_id)
-            raise Stop(problem.status, f"after staging, {problem}",
-                       PUBLISHED_DURING_STAGING if published else problem.next_action, problem.detail)
-        raise problem
+    problems = snapshot_problems(final, manifest, release_id, "stage", draft=True)
+    found = first_contradiction(problems, tuple(problems))
+    if found is not None:
+        _, problem, note = found
+        # This run's upload may have landed on a release published meanwhile: staging cannot repair that.
+        action = problem.next_action
+        if uploaded:
+            action = staging_action(release_reads(final, release_id), manifest, release_id, action)
+        raise Stop(problem.status, f"after staging, {problem}{note}", action, problem.detail)
     present, _ = final.assets
     record.observations["tag"] = record.identities["tag"] = final.tag
     record.identities["assets"] = [describe_asset(present[name]) for name in sorted(present)]
@@ -1399,7 +1450,7 @@ def publish(ctx, record, gh, args):
                        "Read the release back and reconcile before publishing again.", error.detail) from None
     def contain(partial):
         contain_publication(gh, record, manifest, release_id, partial, snapshot_problems(
-            partial, manifest, release_id, "publish", draft=False, receipted=receipted), entry["outcome"])
+            partial, manifest, release_id, "publish", draft=False, receipted=receipted), entry["outcome"], receipted)
     final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain)
     problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
                                  tag=tag_recorded(tag, draft.get("tag"), "draft"))
@@ -1421,7 +1472,7 @@ def publish(ctx, record, gh, args):
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
 
 
-def contain_publication(gh, record, manifest, release_id, partial, problems, outcome):
+def contain_publication(gh, record, manifest, release_id, partial, problems, outcome, receipted):
     """Decide containment from the first part of publish's readback pass: the assets and the endpoint.
 
     It runs before the listing and tag reads, which can wait for a lagging read, so that a changed release is returned
@@ -1454,8 +1505,8 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
             # A verify-only rerun writes nothing: the containment write belongs to the run that published.
             raise Stop("refused", f"the release's assets differ from the draft receipt: {assets}", MAKE_DRAFT_BY_HAND,
                        assets.detail)
-        return_to_draft(gh, record, manifest, release_id, f"after publication, the release's assets differ from the "
-                        f"draft receipt: {assets}", assets.detail)
+        return_to_draft(gh, record, manifest, release_id, receipted, f"after publication, the release's assets "
+                        f"differ from the draft receipt: {assets}", assets.detail)
 
 
 def classify_publication(release_id, final, problems, outcome, answered):
@@ -1478,16 +1529,13 @@ def classify_publication(release_id, final, problems, outcome, answered):
     if answered is not None:
         raise Stop(failed, f"after publication: GitHub's answer to the update shows that {answered}",
                    "Reconcile the published release by hand; promotion is withheld.")
-    for fact in ("endpoint", "listing", "tag"):
-        problem = problems.get(fact)
-        if problem is None:
-            continue
-        if not isinstance(problem, Stop):
-            raise problem
+    found = first_contradiction(problems, ("endpoint", "listing", "tag"))
+    if found is not None:
+        fact, problem, note = found
         if fact == "tag":
-            raise Stop(failed, f"after publication, {problem}", "Reconcile the tag; promotion is withheld.",
+            raise Stop(failed, f"after publication, {problem}{note}", "Reconcile the tag; promotion is withheld.",
                        problem.detail)
-        raise Stop(failed, f"after publication: {problem}", problem.next_action, problem.detail)
+        raise Stop(failed, f"after publication: {problem}{note}", problem.next_action, problem.detail)
 
 
 def still_ours(release, manifest, release_id):
@@ -1497,21 +1545,39 @@ def still_ours(release, manifest, release_id):
             and release.get("target_commitish") == manifest["candidate_commit"])
 
 
-def withhold_revert(record, manifest, release_id, why, detail, reason=None) -> typing.NoReturn:
-    """Send no revert to a release that may no longer be this run's publication; the operator decides by hand."""
+def withhold_revert(record, manifest, release_id, why, detail, reason=None,
+                   next_action=REVERT_WITHHELD) -> typing.NoReturn:
+    """Send no revert to a release that may no longer be this run's publication, or whose change a second read does
+    not confirm; the operator decides by hand."""
     record.effect("revert-to-draft", release_id=release_id, outcome="withheld")
     if reason is None:
         reason = f"release {release_id} no longer reads as this run's publication of {tag_name(manifest)}"
-    raise Stop("unknown", f"{why}; {reason}, so the publisher sent no revert", REVERT_WITHHELD, detail)
+    raise Stop("unknown", f"{why}; {reason}, so the publisher sent no revert", next_action, detail)
 
 
-def return_to_draft(gh, record, manifest, release_id, why, detail) -> typing.NoReturn:
+def return_to_draft(gh, record, manifest, release_id, receipted, why, detail) -> typing.NoReturn:
     """Contain a published release whose assets differ from the draft receipt: set it back to draft, then stop.
 
-    This is the one write the publisher makes to undo another. It sends only `draft: true`: it deletes nothing and
-    sends no change to a tag or asset. It ends `fail` when GitHub acknowledged the revert and a readback shows the
-    draft, and `unknown` otherwise, with the next action to make the release a draft by hand.
+    This is the one write the publisher makes to undo another, and it is sent only for a confirmed change to a record
+    that is still this run's publication. It sends only `draft: true`: it deletes nothing and sends no change to a
+    tag or asset. It ends `fail` when GitHub acknowledged the revert and a readback shows the draft, and `unknown`
+    otherwise, with the next action to make the release a draft by hand.
     """
+    # A second read of the assets, judged as the pass judges them, confirms the change; one that agrees with the draft
+    # receipt shows that one of the two reads was stale or faulty, and which one is unknown, so no revert is sent.
+    try:
+        confirm = Snapshot(attempt(lambda: verify_release_assets(gh, release_id, manifest)), UNREAD, UNREAD, UNREAD,
+                           UNREAD)
+    except (KeyboardInterrupt, Interrupted):
+        withhold_revert(record, manifest, release_id, why, detail, "the run was interrupted while reading its assets "
+                        "again before the revert", CONFIRM_BEFORE_REVERT)
+    assets = snapshot_problems(confirm, manifest, release_id, "publish", draft=False, receipted=receipted).get("assets")
+    if assets is None:
+        withhold_revert(record, manifest, release_id, why, detail, "a second read of its assets matches the draft "
+                        "receipt", CONFIRM_BEFORE_REVERT)
+    if not isinstance(assets, Stop):
+        withhold_revert(record, manifest, release_id, why, detail, f"reading its assets again before the revert "
+                        f"failed ({assets})", CONFIRM_BEFORE_REVERT)
     # The record is read again just before the revert, which is sent only while it is still this run's publication.
     # GitHub offers no conditional update, so an edit between this read and the revert is not seen.
     try:
@@ -1526,8 +1592,17 @@ def return_to_draft(gh, record, manifest, release_id, why, detail) -> typing.NoR
         withhold_revert(record, manifest, release_id, why, detail)
     entry = record.write("revert-to-draft", release_id=release_id)
     try:
-        gh.update_release(release_id, {"draft": True})
-        entry["outcome"] = "applied"
+        answer = gh.update_release(release_id, {"draft": True})
+        # As for the publication answer: only an answer that names this release as a draft acknowledges the revert.
+        if api_id(answer.get("id")) is None:
+            raise UnknownOutcome("PATCH releases returned no valid release ID")
+        if api_id(answer.get("id")) != release_id:
+            entry.update(outcome="unknown", error=f"GitHub's answer to the revert names another release than "
+                         f"{release_id}")
+        elif answer.get("draft") is not True:
+            entry.update(outcome="unknown", error="GitHub's answer to the revert does not show a draft")
+        else:
+            entry["outcome"] = "applied"
     except (KeyboardInterrupt, Interrupted):
         raise Stop("unknown", f"{why}; the run was interrupted while returning it to draft", MAKE_DRAFT_BY_HAND,
                    detail) from None
@@ -1819,19 +1894,17 @@ def promote(ctx, record, gh, args):
     record.observations["stable_readback"] = {"commit": target, "tree": tree, "parents": parent_list}
     if observed != target:
         # And once more after the push: the lease covers only the ref, so a fact changed during the push is seen
-        # here. A failed read leaves the run unknown. A tag that changed fails the run with the tag's repair; an asset
-        # or a download that is missing or differs, with the promoted release's; any other fact keeps its own.
+        # here. A failed read leaves the run unknown unless another fact is confirmed to contradict the release. A tag
+        # that changed fails the run with the tag's repair; an asset or a download that is missing or differs, with
+        # the promoted release's; any other fact keeps its own.
         final, problems = promoted(tag_recorded(tag, observed_tag, "publication"))
         but = f"after the push, {STABLE_REF} names the promotion commit, but"
-        for fact in ("tag", *problems):
-            problem = problems.get(fact)
-            if problem is None:
-                continue
-            if not isinstance(problem, Stop):
-                raise problem
+        found = first_contradiction(problems, ("tag", *problems))
+        if found is not None:
+            fact, problem, note = found
             repair = {"tag": RESTORE_PROMOTED_TAG, "assets": REPAIR_PROMOTED_RELEASE,
                       "downloads": REPAIR_PROMOTED_RELEASE}.get(fact, problem.next_action)
-            raise Stop("fail", f"{but} {problem}", repair, problem.detail)
+            raise Stop("fail", f"{but} {problem}{note}", repair, problem.detail)
         present, _ = final.assets
         record.observations["assets_after_push"] = {
             "published_assets": [describe_asset(present[name]) for name in sorted(present)],
