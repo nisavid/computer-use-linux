@@ -671,10 +671,11 @@ class StageTest(PublisherCase):
         self.assertEqual(self.effects(receipt)[0], ("create-draft", "applied"))
 
     def test_an_upload_answer_that_does_not_name_the_asset_is_read_back(self):
-        # GitHub answers an upload with a record that names no valid asset ID, or another name: the upload is not
-        # taken as applied, it is read back, and it is never resent.
+        # GitHub answers an upload with a record that names no valid asset ID, another name, or an incomplete asset:
+        # the upload is not taken as applied, it is read back, and it is never resent.
         original, names = self.publisher.GitHub.upload_asset, sorted(self.fixture.assets())
-        for label, fields in (("another name", {"name": "other.zip"}), ("no ID", {"id": None})):
+        for label, fields in (("another name", {"name": "other.zip"}), ("no ID", {"id": None}),
+                              ("an incomplete state", {"state": "starter"})):
             with self.subTest(label):
                 self.reset()
 
@@ -1626,7 +1627,14 @@ class PublicTextTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(self.publisher.THIS_RELEASE, value)
                 self.assertIn("escalate for a recorded maintainer decision", value)
-        self.assertNotIn("draft", self.publisher.STAGED_RELEASE_MOVED.split("Do not")[1].split(".")[0])
+                self.assertIn(self.publisher.ESCALATE, value)
+        # A record that no longer reads as this run's release is never named for a manual draft, and the escalation is
+        # the shared one.
+        for name in ("STAGED_RELEASE_MOVED", "REVERT_ANSWER_MOVED"):
+            with self.subTest(name):
+                value = getattr(self.publisher, name)
+                self.assertNotRegex(value, r"draft[^.]* by hand")
+                self.assertIn(self.publisher.ESCALATE, value)
 
     def test_a_credential_inside_a_repository_url_is_not_public_safe(self):
         for url in self.REPO_URLS:
@@ -1816,8 +1824,7 @@ class PublishTest(PublisherCase):
             asset = stub.releases[self.release_id]["assets"][0]
             stub.assets[asset].update({"data": b"swapped", "digest": None})
         update, read = self.publisher.GitHub.update_release, self.publisher.GitHub.release
-        for label, fields in (("a published answer", {"draft": False}), ("another release", {"id": 999}),
-                              ("no ID", {"id": None})):
+        for label, fields in (("a published answer", {"draft": False}), ("no ID", {"id": None})):
             with self.subTest(label):
                 self.reset()
                 staged, _ = self.stage()
@@ -1862,6 +1869,140 @@ class PublishTest(PublisherCase):
         self.assertEqual(receipt["next_action"], "Reconcile the tag; promotion is withheld.")
         self.assertIn("(a read also failed: ", stderr)
         self.assertEqual(self.effects(receipt), [("publish", "applied")])
+
+    def test_a_revert_answer_that_no_longer_shows_this_publication_escalates(self):
+        # Assets change before publication, and GitHub's answer to the revert shows another release, or this one with
+        # another tag or target: the record may now serve another release, so the run ends unknown and escalates, and
+        # the revert is not resent.
+        def swap(stub):
+            asset = stub.releases[self.release_id]["assets"][0]
+            stub.assets[asset].update({"data": b"swapped", "digest": None})
+        update = self.publisher.GitHub.update_release
+        for label, fields in (("another release", {"id": 999}), ("another tag", {"tag_name": "v9.9.9"}),
+                              ("another target", {"target_commitish": "e" * 40})):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                self.stub.before["publish"] = swap
+
+                def reverting(instance, released, payload, fields=fields):
+                    answer = update(instance, released, payload)
+                    return answer | fields if payload.get("draft") is True else answer
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", reverting):
+                    receipt, _ = self.publish(expect=4)
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "unknown")])
+                self.assertEqual(self.stub.count("unpublish"), 1)
+                self.assertEqual(receipt["next_action"], self.publisher.REVERT_ANSWER_MOVED)
+                self.assertNotIn("it is a draft again", receipt["observations"]["result"])
+
+    def test_a_failed_release_read_after_publication_does_not_hide_a_confirmed_asset_change(self):
+        # The assets change before publication, and the read of the release after it fails. The confirmed change is
+        # reported first, with the failed read beside it, and no revert is sent: the release's state is unread.
+        def swap(stub):
+            asset = stub.releases[self.release_id]["assets"][0]
+            stub.assets[asset].update({"data": b"swapped", "digest": None})
+        read = self.publisher.GitHub.release
+        for label, publication, expect in (("an applied publication", None, 4), ("an unknown publication",
+                                           "drop-after", 4), ("a verify-only rerun", "already", 2)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                state = {"armed": False, "skip": 0}
+                if publication == "already":
+                    self.publish()
+                    swap(self.stub)
+                    state.update(armed=True, skip=1)  # the rerun's first read of the release decides its path
+                else:
+                    if publication:
+                        self.stub.faults["publish"] = publication
+                    self.stub.before["publish"] = lambda stub, state=state: (swap(stub), state.update(armed=True))
+
+                def failing(instance, released, state=state):
+                    if state["armed"]:
+                        if not state["skip"]:
+                            raise self.publisher.ApiError("GET", f"releases/{released}", 503)
+                        state["skip"] -= 1
+                    return read(instance, released)
+                with unittest.mock.patch.object(self.publisher.GitHub, "release", failing):
+                    receipt, _ = self.publish(expect=expect)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(receipt["next_action"], self.publisher.MAY_BE_PUBLIC)
+                result = receipt["observations"]["result"]
+                self.assertIn("assets differ from the draft receipt", result)
+                self.assertIn("(a read also failed: GET releases/", result)
+
+    def test_a_failed_asset_read_after_publication_does_not_hide_a_confirmed_release_contradiction(self):
+        # After publication the release is marked a prerelease and the read of its assets fails: the confirmed
+        # contradiction decides the run, with the failed read beside it. With no contradiction, the failed read leaves
+        # the run unknown.
+        update, listing = self.publisher.GitHub.update_release, self.publisher.GitHub.release_assets
+        for label, prerelease, expect in (("a prerelease", True, 3), ("no contradiction", False, 4)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                published = []
+
+                def publishing(instance, released, payload, prerelease=prerelease):
+                    answer = update(instance, released, payload)
+                    if payload.get("draft") is False:
+                        published.append(True)
+                        self.stub.releases[released]["prerelease"] = prerelease
+                    return answer
+
+                def failing(instance, released, published=published):
+                    if published:
+                        raise self.publisher.ApiError("GET", f"releases/{released}/assets", 503)
+                    return listing(instance, released)
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", publishing), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "release_assets", failing):
+                    receipt, _ = self.publish(expect=expect)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.effects(receipt), [("publish", "applied")])
+                result = receipt["observations"]["result"]
+                if prerelease:
+                    self.assertIn(f"release {self.release_id} is a prerelease (a read also failed: GET releases/",
+                                  result)
+                else:
+                    self.assertEqual(result, f"GET releases/{self.release_id}/assets returned HTTP 503")
+
+    def test_an_answer_contradiction_names_a_failed_read_beside_it(self):
+        # GitHub's answer to the publication update shows a prerelease, and the releases listing stops answering: the
+        # answer decides the run, and the failed read is named beside it.
+        update = self.publisher.GitHub.update_release
+
+        def answering(instance, released, payload):
+            answer = update(instance, released, payload)
+            if payload.get("draft") is False:
+                self.stub.faults["list-releases"] = (503, {"message": "injected"})
+                return answer | {"prerelease": True}
+            return answer
+        with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering):
+            receipt, _ = self.publish(expect=3)
+        self.assertIn(f"shows that release {self.release_id} is a prerelease (a read also failed: ",
+                      receipt["observations"]["result"])
+
+    def test_a_failed_listing_read_before_publication_does_not_hide_a_changed_asset(self):
+        # Before publication an asset changes and the last pass's listing read fails: the confirmed change decides the
+        # refusal, with the failed read beside it, and nothing is written.
+        asset = self.stub.releases[self.release_id]["assets"][0]
+        self.stub.assets[asset].update({"data": b"swapped", "digest": None})
+        listing, calls = self.publisher.GitHub.releases_for_tag, []
+
+        def failing(instance, tag):
+            calls.append(tag)
+            if len(calls) == 2:  # the last pass before the write; the first read decided the path
+                raise self.publisher.ApiError("GET", "releases", 503)
+            return listing(instance, tag)
+        with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", failing):
+            receipt, _ = self.publish(expect=2)
+        self.assertEqual(self.stub.count("publish"), 0)
+        result = receipt["observations"]["result"]
+        self.assertIn("differs from the manifest", result)
+        self.assertIn("(a read also failed: GET releases returned HTTP 503)", result)
 
     def test_containment_does_not_wait_for_a_lagging_listing_or_tag(self):
         # Assets change in the window before publication. The revert follows the asset and endpoint reads at once: the
@@ -3588,6 +3729,38 @@ class PromoteTest(PublisherCase):
         self.assertEqual(receipt["next_action"], self.publisher.REPAIR_PROMOTED_RELEASE)
         self.assertRegex(stderr, f"but release {self.release_id} lacks .* \\(a read also failed: ")
         self.assertEqual(self.effects(receipt), [("push", "applied")])
+
+    def test_a_failed_byte_read_after_the_push_does_not_hide_a_lost_asset(self):
+        # An asset is deleted during the push, and the read of another asset's bytes after it fails. The missing asset,
+        # which the listing confirms, decides the run with the promoted release's repair, naming the failed read.
+        pushed, read = [], self.publisher.GitHub.asset_bytes
+
+        def bytes_after_the_push(instance, asset_id):
+            if pushed:
+                raise self.publisher.ApiError("GET", "releases/assets", 503)
+            return read(instance, asset_id)
+        with self.lose_asset_during_the_push(lambda: pushed.append(self.delete_published_asset())), \
+                unittest.mock.patch.object(self.publisher.GitHub, "asset_bytes", bytes_after_the_push):
+            receipt, stderr = self.promote(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertEqual(receipt["next_action"], self.publisher.REPAIR_PROMOTED_RELEASE)
+        self.assertRegex(stderr, f"but release {self.release_id} lacks .* \\(a read also failed: GET releases/assets")
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+
+    def test_a_failed_download_after_the_push_does_not_hide_a_changed_one(self):
+        # During the push one asset's public download changes and another's stops answering. The changed download
+        # decides the run with the promoted release's repair, naming the failed read beside it.
+        first, last = sorted(self.fixture.assets())[0], sorted(self.fixture.assets())[-1]
+
+        def change():
+            self.stub.faults[f"public:{first}"] = 503
+            self.stub.faults[f"public:{last}"] = "corrupt"
+        with self.lose_asset_during_the_push(change):
+            receipt, stderr = self.promote(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertEqual(receipt["next_action"], self.publisher.REPAIR_PROMOTED_RELEASE)
+        self.assertRegex(stderr, f"anonymous download of {re.escape(last)} failed or differs \\(status 200\\) "
+                                 "\\(a read also failed: ")
 
     def test_a_download_changed_during_the_push_fails_the_promotion(self):
         name = sorted(self.fixture.assets())[0]
