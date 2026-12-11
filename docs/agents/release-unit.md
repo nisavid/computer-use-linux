@@ -482,8 +482,8 @@ When the draft receipt records no tag, the `publish` write creates it, and
 `publish` refuses to write if a tag has appeared since staging: reconcile the
 tag, then run `stage` again so that a new draft receipt records it. Just
 before its write, `publish` reads the tag once more and refuses if it differs
-from its first read, so a tag that appears or moves while the draft is
-verified stops the write. A window remains between that read and the write,
+from its first read, so a tag that appears or moves during its checks stops
+the write. A window remains between that read and the write,
 since GitHub offers no conditional publication: a tag that changes there is
 seen only by the readback after the write, which fails the run for a recorded
 tag that moved or a tag that no longer peels to the candidate. When the draft
@@ -524,12 +524,38 @@ wait until `observe` shows that draft before staging again: staging while it
 is invisible creates a second draft.
 
 `publish` requires that exactly the receipted release names the tag. When it
-is still a draft holding exactly the draft receipt's assets, `publish` sends
-one update. When an earlier run already published it, `publish` writes nothing
-and verifies it instead; a published release that differs from the draft
-receipt refuses. Either way it reads back that the release is published with
-the receipted assets, that the tag peels to the candidate, and that GitHub's
-latest release is not this one.
+is still a draft, `publish` checks the workflow files and the tag, reads the
+draft and its assets last, and sends one update only when they are exactly the
+draft receipt's. When an earlier run already published it, `publish` writes
+nothing and verifies it instead; a published release that differs from the
+draft receipt refuses. Either way it reads back that the release is published
+with the receipted assets, that the tag peels to the candidate, and that
+GitHub's latest release is not this one.
+
+An asset window remains, and the repository owner has accepted it. GitHub
+offers no conditional publication, so an asset added, replaced, or removed
+after that last read and before the update is published with the release.
+Anyone who can edit the repository's releases can do this: the owner, a
+collaborator with push access, or a token or app with contents write. The
+readback after the update detects it, since it checks every asset's state,
+size, digest, and bytes against the manifest and compares the assets with the
+draft receipt. The run that published then sets the release back to draft at
+once (`draft: true`, recorded as its own `revert-to-draft` effect and read
+back) and ends `fail`, so promotion stays withheld; the revert deletes nothing
+and changes no tag or asset. The changed asset is public until the revert
+lands. If GitHub rejects the revert, its outcome stays unknown, or the run is
+interrupted during it, the run ends `unknown`, and its next action says to make
+the release a draft by hand, then reconcile. A run interrupted between the
+update and the revert makes no revert; a verify-only rerun that finds the
+assets differing writes nothing and refuses with the same instruction.
+`promote` refuses a release that is a draft or whose assets differ from the
+manifest. The revert relies on two things: GitHub's update-release endpoint
+accepting `draft: true` for a published release, which its API reference
+implies (`true` makes the release a draft) but does not state, and immutable
+releases staying off for this repository, since an immutable release's
+documented editable fields do not include its draft state. If GitHub refuses
+the revert, the run ends `unknown` and the operator restores the draft state
+by hand.
 
 `promote` refuses unless the receipted release is published with exactly the
 manifest's assets and each asset downloads anonymously at its public URL with
@@ -586,7 +612,8 @@ public. The publisher builds every string of a receipt it writes only from
 fixed text, values it produces itself (timestamps and computed digests), and
 values it has validated: versions, digests, commit and object IDs, numeric
 release and asset IDs, the manifest's asset names, statuses, workflow run
-numbers, the expected repository and refs, and its own request paths.
+numbers, the expected repository and refs, and its own request paths. Its
+messages add HTTP status codes, exit codes, and exception type names.
 Unvalidated text from outside the publisher never reaches a receipt. That
 covers a provider's response body, reason phrase, and redirect location; a
 provider field it has not validated, such as an unapproved asset's name, a
@@ -845,8 +872,13 @@ recreate the tag at the candidate commit. Then dispatch `publish` again; it
 verifies the release without a write, and its receipt records the tag it
 reads. When the replacement must stand, the published release no longer
 matches its receipts: promotion stays withheld, and the release needs a
-recorded maintainer decision. After an
-unknown push, read the ref back with `git ls-remote` and compare it with the
+recorded maintainer decision. A `publish` that returned the release to
+draft (`fail`, with `revert-to-draft` applied or read back) leaves a draft
+whose assets differ from the draft receipt: reconcile them by hand, then run
+`stage` again and requalify, since `publish` refuses that draft until then. A
+`publish` that ended `unknown` around the revert, or a rerun that found the
+published assets differing, needs the release made a draft by hand first.
+After an unknown push, read the ref back with `git ls-remote` and compare it with the
 authorized preimage and the derived promotion commit. When it is one of the
 two and the authority for that preimage still holds, retry by dispatching
 `promote` again with the same preimage: a ref that already is the derived
