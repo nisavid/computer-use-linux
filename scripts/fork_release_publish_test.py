@@ -13,6 +13,7 @@ import hashlib
 import http.server
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -1718,14 +1719,17 @@ class PublishTest(PublisherCase):
                 self.assertEqual(events[:events.index("revert")], [])  # no poll before the revert
 
     def test_no_revert_reaches_a_record_that_no_longer_reads_as_this_publication(self):
-        # An ordinary edit retargets the published record to another tag and changes one of its assets. The publisher
-        # sends no revert to it, whether the readback pass or the read just before the revert sees the retarget.
-        def retarget(release):
-            release["tag_name"] = "v9.9.9"
-            self.stub.assets[release["assets"][0]].update({"data": b"another release's asset", "digest": None})
+        # An ordinary edit retargets the published record to another tag or commit and changes one of its assets. The
+        # publisher sends no revert to it, whether the readback pass also sees the retarget or only the read just
+        # before the revert does.
         update, read = self.publisher.GitHub.update_release, self.publisher.GitHub.release
-        for label, pass_sees_it in (("the pass sees it", True), ("only the read before the revert sees it", False)):
-            with self.subTest(label):
+        for (label, pass_sees_it), (field, value) in itertools.product(
+                (("the pass sees it", True), ("only the read before the revert sees it", False)),
+                (("tag_name", "v9.9.9"), ("target_commitish", "0" * 40))):
+            def retarget(release, field=field, value=value):
+                release[field] = value
+                self.stub.assets[release["assets"][0]].update({"data": b"another release's asset", "digest": None})
+            with self.subTest(label, field=field):
                 self.reset()
                 staged, _ = self.stage()
                 self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
@@ -1757,7 +1761,7 @@ class PublishTest(PublisherCase):
                 self.assertIn(f"release {self.release_id} no longer reads as this run's publication of {TAG}, so the "
                               "publisher sent no revert", stderr)
                 release = self.stub.releases[self.release_id]
-                self.assertEqual((release["tag_name"], release["draft"]), ("v9.9.9", False))
+                self.assertEqual((release[field], release["draft"]), (value, False))
 
     def test_publish_keeps_the_assets_and_leaves_latest_selection_off(self):
         before = list(self.stub.releases[self.release_id]["assets"])

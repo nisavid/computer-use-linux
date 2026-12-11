@@ -1454,10 +1454,8 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
             # A verify-only rerun writes nothing: the containment write belongs to the run that published.
             raise Stop("refused", f"the release's assets differ from the draft receipt: {assets}", MAKE_DRAFT_BY_HAND,
                        assets.detail)
-        why = f"after publication, the release's assets differ from the draft receipt: {assets}"
-        if not still_ours(endpoint, manifest, release_id):
-            withhold_revert(record, manifest, release_id, why, assets.detail)
-        return_to_draft(gh, record, manifest, release_id, why, assets.detail)
+        return_to_draft(gh, record, manifest, release_id, f"after publication, the release's assets differ from the "
+                        f"draft receipt: {assets}", assets.detail)
 
 
 def classify_publication(release_id, final, problems, outcome, answered):

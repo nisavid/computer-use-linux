@@ -625,21 +625,21 @@ hides it; it checks every asset's state, size, digest, and bytes against the
 manifest and compares the assets with the draft receipt. The run that published
 then sets the release back to draft at once and ends `fail`, so promotion stays
 withheld. The revert goes only to a record that still reads as this run's
-publication: the pass's endpoint read and a read of the release just before the
-revert must both show the receipted release ID, the manifest's tag, and the
-candidate as its target. A record whose tag or target changed gets no revert;
-the run records a `revert-to-draft` effect `withheld`, ends `unknown`, and its
-next action is to read the release back, make it a draft by hand if it is still
-this run's publication, and reconcile its record and assets by hand. The revert
-sends only `draft: true`, recorded as its own `revert-to-draft` effect and read
-back; it deletes nothing and sends no change to a tag or asset. The changed
-asset is public until the revert lands. Only a revert that GitHub acknowledged,
-then read back as a draft, ends `fail`. If GitHub rejects the revert, its
-outcome is unknown (even when a read then shows a draft, since the release was
-a draft before publication too and a stale read looks the same), the release
-reads as absent, or the run is interrupted while sending it or reading it back,
-the run ends `unknown`, and its next action says to make the release a draft by
-hand, then reconcile. Four exits make no revert, or lose its next action: an
+publication: a read of the release just before the revert must show the
+receipted release ID, the manifest's tag, and the candidate as its target. A
+record whose tag or target changed gets no revert; the run records a
+`revert-to-draft` effect `withheld`, ends `unknown`, and its next action is to
+read the release back, make it a draft by hand if it is still this run's
+publication, and reconcile its record and assets by hand. The revert sends only
+`draft: true`, recorded as its own `revert-to-draft` effect and read back; it
+deletes nothing and sends no change to a tag or asset. The changed asset is
+public until the revert lands. Only a revert that GitHub acknowledged, then
+read back as a draft, ends `fail`. If GitHub rejects the revert, its outcome is
+unknown (even when a read then shows a draft, since the release was a draft
+before publication too and a stale read looks the same), the release reads as
+absent, or the run is interrupted while sending it or reading it back, the run
+ends `unknown`, and its next action says to make the release a draft by hand,
+then reconcile. Four exits make no revert, or lose its next action: an
 interruption between the update and the revert, and a failed read of the
 release or its assets before the revert, each end `unknown` without a revert;
 an interruption while the publisher removes its scratch files, even after a
