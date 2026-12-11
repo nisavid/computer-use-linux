@@ -707,8 +707,9 @@ none. A `validate` job with `contents: read` runs `check`; only the `effect`
 job that follows it has `contents: write`. Both have `actions: read` to
 download artifacts, check out full history without persisting credentials,
 and pass every input through the environment to
-`.agents/fork-release/run-in-actions.sh`, which checks each input's shape
-before use. Every operation shares the `fork-release-publication` concurrency
+`.agents/fork-release/run-in-actions.sh`, which checks every input's shape
+before its first download, in both jobs, so a malformed input stops the
+read-only `validate` job before the write-capable job starts. Every operation shares the `fork-release-publication` concurrency
 group, which never cancels a running publication. GitHub keeps one pending run
 per group: a third dispatch queued behind a running one and a pending one
 cancels the pending one, which has written nothing. The publisher's own state
@@ -725,7 +726,7 @@ repository, digests, and a commit ID.
 | `manifest_sha256` | The reviewed manifest digest. |
 | `receipt_sha256` | The step's prerequisite receipt digests, separated by spaces. |
 | `receipt_runs` | Earlier `fork-release-publish` runs whose receipt artifacts hold named receipts, separated by spaces. |
-| `stable_preimage` | `promote` only: the authorized preimage, or `absent`. |
+| `stable_preimage` | `promote` only: the authorized preimage, or `absent`. Other steps ignore it, but refuse a value of another shape. |
 
 The unit artifact holds `release-unit.tar`, a tar of the construction
 directory's files (an artifact does not keep file modes), and may hold the

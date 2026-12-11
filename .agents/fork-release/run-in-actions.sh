@@ -36,6 +36,10 @@ done
 for run in "${runs[@]}"; do
   [[ $run =~ ^[0-9]{1,20}$ ]] || refuse "each receipt_runs entry must be a workflow run ID"
 done
+# promote requires the destination preimage; stage and publish ignore it, but a value given must have the same shape.
+if [[ $STEP == promote || -n ${STABLE_PREIMAGE:-} ]]; then
+  [[ ${STABLE_PREIMAGE:-} =~ ^([0-9a-f]{40}|absent)$ ]] || refuse "stable_preimage must be a commit ID or absent"
+fi
 
 publisher="$(dirname "$0")/publish.py"
 work="$RUNNER_TEMP/fork-release"
@@ -61,7 +65,6 @@ if [[ $mode == check ]]; then
   exec python3 "$publisher" check --operation "$STEP" "${args[@]}"
 fi
 if [[ $STEP == promote ]]; then
-  [[ ${STABLE_PREIMAGE:-} =~ ^([0-9a-f]{40}|absent)$ ]] || refuse "stable_preimage must be a commit ID or absent"
   args+=(--stable-preimage "$STABLE_PREIMAGE")
 fi
 exec python3 "$publisher" "$STEP" "${args[@]}" --receipt-out "$work/out/$STEP-receipt.json"

@@ -75,6 +75,7 @@ jobs:
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           RECEIPT_SHA256: ${{ inputs.receipt_sha256 }}
           RECEIPT_RUNS: ${{ inputs.receipt_runs }}
+          STABLE_PREIMAGE: ${{ inputs.stable_preimage }}
         run: bash .agents/fork-release/run-in-actions.sh check
 
   effect:

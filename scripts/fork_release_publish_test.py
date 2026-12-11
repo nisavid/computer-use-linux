@@ -2370,6 +2370,39 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(f"{work}/{out}/", upload, "the effect job must upload the directory the script writes to")
         self.assertNotIn("eval", script)
 
+    def test_the_stable_preimage_is_checked_before_any_download_in_both_modes(self):
+        self.assertIn("STABLE_PREIMAGE: ${{ inputs.stable_preimage }}", jobs(self.text())["validate"])
+        script = ROOT / ".agents/fork-release/run-in-actions.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "bin").mkdir()
+            calls = tmp / "gh-calls"
+            fake = tmp / "bin" / "gh"
+            # The fake gh records that a download began, then fails it, which ends the script.
+            fake.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\nexit 1\n')
+            fake.chmod(0o755)
+            base = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp),
+                    "GITHUB_REPOSITORY": OWNER_REPO, "UNIT_RUN_ID": "1", "UNIT_ARTIFACT": "unit",
+                    "MANIFEST_SHA256": "a" * 64, "RECEIPT_SHA256": "b" * 64, "RECEIPT_RUNS": ""}
+            refused = [("promote", None), ("promote", ""), ("promote", "c" * 39), ("promote", "Absent"),
+                       ("stage", "c" * 39), ("publish", "latest")]
+            accepted = [("promote", "absent"), ("promote", "c" * 40), ("stage", None), ("stage", ""),
+                        ("publish", "absent"), ("publish", "c" * 40)]
+            for mode in ("check", "run"):
+                for (step, preimage), refuses in [(case, True) for case in refused] + [
+                        (case, False) for case in accepted]:
+                    with self.subTest(mode=mode, step=step, preimage=preimage):
+                        calls.unlink(missing_ok=True)
+                        env = base | {"STEP": step} | ({} if preimage is None else {"STABLE_PREIMAGE": preimage})
+                        result = subprocess.run(["bash", str(script), mode], env=env, capture_output=True, text=True)
+                        if refuses:
+                            self.assertEqual(result.returncode, 2, result.stderr)
+                            self.assertIn("stable_preimage must be a commit ID or absent", result.stderr)
+                            self.assertFalse(calls.exists(), "the check must come before any download")
+                        else:
+                            self.assertEqual(result.returncode, 1, result.stderr)
+                            self.assertTrue(calls.read_text().startswith("run download 1 "))
+
     def test_upstream_crate_and_npm_publishers_stay_guarded(self):
         blocks = jobs((WORKFLOWS / "ci.yml").read_text())
         upstream = "github.repository == 'agent-sh/computer-use-linux'"
