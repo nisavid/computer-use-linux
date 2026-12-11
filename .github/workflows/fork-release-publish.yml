@@ -111,4 +111,4 @@ jobs:
         with:
           name: fork-release-receipt-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fork-release/out/
-          if-no-files-found: warn
+          if-no-files-found: error

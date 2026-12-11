@@ -492,20 +492,21 @@ candidate during publication fails the run and is not recorded as passing.
 `promote` reads the tag again as its last read before the push, beside the
 assets, and refuses (nothing written) if it differs from its first read in any
 way: replaced, moved, or deleted. It reads the tag once more after the push; a
-tag that differs there ends the run `fail` with `refs/heads/latest-stable`
-already naming the release, and Recover gives the repair.
+tag that differs there, or no longer peels to a commit, ends the run `fail`
+with `refs/heads/latest-stable` already naming the release, and Recover gives
+the repair.
 When the draft receipt records no tag, the `publish` write creates it, and
 `publish` refuses to write if a tag has appeared since staging: reconcile the
-tag, then run `stage` again so that a new draft receipt records it. After its
-check of the workflow files and before it reads the draft, `publish` reads the
-tag once more and refuses if it differs from its first read, so a tag that
-appears or moves before that read stops the write. A window remains between
-that read and the write, and it includes the reads of the draft and its assets,
-since GitHub offers no conditional publication: a tag that changes there is
-seen only by the readback after the write, which fails the run for a recorded
-tag that moved or a tag that no longer peels to the candidate. When the draft
-receipt records no tag, a tag created in that window at the candidate is
-recorded as the publication's tag. A verify-only `publish` rerun cannot tell
+tag, then run `stage` again so that a new draft receipt records it. After it
+reads the draft and its assets, `publish` reads the tag once more, as its last
+read before the write, and refuses if it differs from its first read, so a tag
+that appears or moves during those reads stops the write. A short window
+remains between that read and the write, since GitHub offers no conditional
+publication: a tag that changes there is seen only by the readback after the
+write, which fails the run for a recorded tag that moved, or for a tag that no
+longer peels to the candidate or to any commit. When the draft receipt records
+no tag, a tag created in that window at the candidate is recorded as the
+publication's tag. A verify-only `publish` rerun cannot tell
 its own earlier creation from a replacement, so it records the tag it reads.
 Binding a manifest release ID in `publish` and `promote` waits for the builder
 to bind existing identities (#69).
@@ -546,7 +547,7 @@ an earlier run published it. When the listing names the release in another
 state than its endpoint (as when one of them lags), `publish` refuses before
 any check that only a write needs, and its next action is to dispatch again
 once the two agree. When the release is still a draft, `publish` checks the
-workflow files and the tag, reads the draft at both places and its assets last,
+workflow files, reads the draft at both places, then its assets, then the tag,
 and sends the publication update only when they are exactly the draft
 receipt's. When an earlier run already published it, `publish` writes nothing
 and verifies it instead; a published release that differs from the draft
@@ -557,15 +558,18 @@ whether it is published: when it still shows a draft (or reads as absent) after
 every readback, the run that published ends `unknown` (a stale read of the draft
 and a real return to draft look the same), and a verify-only rerun refuses;
 neither passes, whatever the releases listing shows. That check follows the
-asset check, so a changed release is still returned to draft first. A listing
-that then disagrees with the endpoint also stops the run, named as such.
+asset check, so a changed release is still returned to draft first. The
+listing is then read back, as the endpoint is, until it shows the release in
+the endpoint's state; one that still disagrees after every readback stops the
+run, named as such.
 When both reads lag together and show a draft as published, no read can tell;
 the public-download receipt and `promote`'s anonymous downloads still fail for
 a draft.
 
 An asset window remains, and the repository owner has accepted it. GitHub
 offers no conditional publication, so an asset added, replaced, or removed
-after that last read and before the update is published with the release.
+after the last read of the assets and before the update is published with the
+release.
 Anyone who can edit the repository's releases can do this: the owner, a
 collaborator with push access, or a token or app with contents write. The
 readback after the update detects it. It reads the assets by release ID before
@@ -632,8 +636,11 @@ remote already held the promotion commit (another writer delivered the same
 commit first), so the push is recorded as the no-write `already-promoted`; a
 fast-forward, forced, or new-ref flag records `applied`; `!` with the summary
 `[rejected]` or `[remote rejected]` records a refusal. A refused push ends
-`fail`. When the ref then reads as anything but the observed preimage, the
-result is "ref moved". When it still holds the preimage, as when a branch rule
+`fail` when the ref then reads as anything but the promotion commit. When it
+reads as the promotion commit, another writer delivered that commit, and the
+run goes on to the readback as after an up-to-date push, with nothing written.
+When the ref reads as anything but the observed preimage, the result is "ref
+moved". When it still holds the preimage, as when a branch rule
 or a hook refused the update, the result says that the push was not applied,
 and `promote` may be dispatched again once the cause is resolved. A push that
 exits non-zero without such a line (with another `!` summary, such as
@@ -642,7 +649,10 @@ none), while the ref reads as anything but the promotion commit, ends
 `unknown`: its answer may have been lost after the remote applied the update.
 A push that Git reports as applied or up to date ends `fail` when the ref then
 reads as another commit, because a competing writer moved it; one that Git
-acknowledged is still recorded as `applied`. This is the publisher's only
+acknowledged is still recorded as `applied`. When the read of the ref after the
+push fails, the porcelain line still decides the recorded effect: after a push
+that Git reports as up to date or refused, nothing was written and the run
+refuses; after any other, it ends `unknown`. This is the publisher's only
 lease, and it never forces an unleased update. When the ref already is the
 promotion commit derived from the authorized preimage, `promote` writes nothing.
 It reads back the ref, its tree, and its parents, and the receipt binds
@@ -658,13 +668,15 @@ differs, or a tag that differs, after the push ends the run `fail`, never
 `pass`, with `refs/heads/latest-stable` already naming the release, and names
 the repair in Recover. A download that gets a 404 counts as a
 missing asset. A failed read there (no answer, or an HTTP 408, 429, or 5xx) ends
-it `unknown`. Another contradiction found after the push, such as a second
-release naming the tag, also ends `fail`, with its own next action. None of
-these sends another write. A run that finds the ref already promoted checks the
-assets once, before its verification. A window remains after the last check: an
-asset deleted later breaks fresh installs through the stable catalog, and
-nothing in the publisher sees it until a `promote` rerun for this release or an
-ordinary download fails, or an `observe` shows it. Recover gives the repair.
+it `unknown` after a push this run applied, and `refused` after one that Git
+reported up to date, since nothing was written. Another contradiction found
+after the push, such as a second release naming the tag, also ends `fail`,
+with its own next action. None of these sends another write. A run that finds
+the ref already promoted checks the assets once, before its verification. A
+window remains after the last check: an asset deleted later breaks fresh
+installs through the stable catalog, and nothing in the publisher sees it until
+a `promote` rerun for this release or an ordinary download fails, or an
+`observe` shows it. Recover gives the repair.
 
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
 429 response, a 2xx response with an unreadable body, or a draft creation
@@ -674,13 +686,17 @@ visible it continues; otherwise, or when the readback itself fails, it stops
 with status `unknown`. A failed or unreadable read after a write also ends
 `unknown`; `fail` is kept for a readback that contradicts the intent. Any other
 unexpected error still ends with a receipt (`unknown` once a write has been
-sent, `refused` before) and a message that names only the error's type. SIGTERM (an Actions cancellation or timeout) and an
-interrupt also stop the run with a receipt: `unknown` once a write has been
-sent, `refused` before. Once the run has its outcome, it ignores both signals
-until its receipt is written and reported, so a signal then changes nothing it
-records. A receipt that cannot be written (a full disk, for example) is named
-by the error's type, and the run still exits with its status. SIGKILL leaves no
-receipt; the destination itself is then the only record. `observe` reads the
+sent, `refused` before) and a message that names only the error's type.
+SIGTERM (an Actions cancellation or timeout) and an interrupt also stop the run
+with a receipt, even when one arrives while the run records its outcome:
+`unknown` once a write has been sent, `refused` before. Once the outcome is
+recorded, the run blocks both signals and then ignores them until its receipt
+is written and reported, so a signal then changes nothing it records. A receipt
+that cannot be written (a full disk, for example) is named by the error's type.
+A run that would pass then exits 3, as a failed run does, since its record is
+missing; any other run exits with its status. In the workflow, the upload of a
+missing receipt fails the job. SIGKILL leaves no receipt; the destination
+itself is then the only record. `observe` reads the
 release, tag, and assets; it does not read `refs/heads/latest-stable`.
 
 Each run writes one receipt of kind `draft`, `publication`, or `promotion` to

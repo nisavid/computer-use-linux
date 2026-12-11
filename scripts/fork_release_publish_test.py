@@ -429,6 +429,12 @@ class PublisherCase(unittest.TestCase):
         return unittest.mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true",
                                                      "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF})
 
+    def annotate(self, sha, target=None, kind="commit"):
+        """Point the version's tag at an annotated tag object `sha` that peels to `target` (the candidate), an object
+        of type `kind`."""
+        self.stub.tags[TAG] = {"sha": sha, "type": "tag"}
+        self.stub.annotated[sha] = {"sha": target or self.fixture.candidate, "type": kind}
+
     def run_cli(self, *args):
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -1630,11 +1636,6 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
-    def annotate(self, sha):
-        """Point the version's tag at an annotated tag object `sha` that peels to the candidate."""
-        self.stub.tags[TAG] = {"sha": sha, "type": "tag"}
-        self.stub.annotated[sha] = {"sha": self.fixture.candidate, "type": "commit"}
-
     def test_a_tag_replaced_after_staging_refuses_publication(self):
         self.annotate("a" * 40)
         staged, _ = self.stage()  # a rerun of the complete stage records the existing tag, writing nothing
@@ -1743,21 +1744,48 @@ class PublishTest(PublisherCase):
             self.assertRegex(stderr, "no longer holds the receipted assets; it is a draft again")
             self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
 
-    def test_the_draft_assets_are_the_last_read_before_the_publication_write(self):
-        original, reads = self.publisher.GitHub.tag, []
+    def test_an_asset_changed_during_publish_s_checks_refuses_the_write(self):
+        # The assets are read again just before the write: a change after the decision read is refused.
+        original, reads = self.publisher.GitHub.release, []
 
-        def tag_then_swap(instance, tag):
-            result = original(instance, tag)
-            reads.append(tag)
-            if len(reads) == 2:  # the tag read just before the write: a change after it is still caught
+        def release_then_swap(instance, release_id):
+            result = original(instance, release_id)
+            reads.append(release_id)
+            if len(reads) == 1:  # the read that decides whether an earlier run published
                 self.swap_asset()
             return result
-        with unittest.mock.patch.object(self.publisher.GitHub, "tag", tag_then_swap):
+        with unittest.mock.patch.object(self.publisher.GitHub, "release", release_then_swap):
             receipt, stderr = self.publish(expect=2)
         self.assertRegex(stderr, "differs from the manifest")
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
+    def test_the_tag_is_the_last_read_before_the_publication_write(self):
+        # A tag that appears or changes while the draft's assets are read is refused before the write: an asset
+        # changed after its read is contained by the revert after publication, but nothing contains a tag.
+        self.stub.commits.add("c" * 40)
+        cases = [("a tag appears at the candidate", None, lambda: self.annotate("d" * 40)),
+                 ("a tag appears at another commit", None,
+                  lambda: self.stub.tags.__setitem__(TAG, {"sha": "c" * 40, "type": "commit"})),
+                 ("the recorded tag is replaced at the candidate", "tagged", lambda: self.annotate("b" * 40))]
+        for label, draft, change in cases:
+            with self.subTest(label):
+                receipts = self.publish_receipts(self.tagged_draft() if draft else self.draft)
+                original, done = self.publisher.GitHub.release_assets, []
+
+                def assets_then_change(instance, release_id):
+                    result = original(instance, release_id)
+                    if not done:  # the write path's asset read: the tag read follows it
+                        done.append(change())
+                    return result
+                with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", assets_then_change):
+                    receipt, stderr = self.publish(expect=2, receipts=receipts)
+                self.assertRegex(stderr, f"tag {re.escape(TAG)} changed during publish's checks")
+                self.assertEqual(self.effects(receipt), [])
+                self.assertEqual(self.stub.count("publish"), 0)
+                self.assertTrue(self.stub.releases[self.release_id]["draft"])
+                self.stub.tags.pop(TAG, None)
 
     def test_assets_changed_during_publication_return_the_release_to_draft(self):
         self.stub.before["publish"] = lambda stub: self.swap_asset()
@@ -1981,6 +2009,30 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("publish", "already-published")])
         self.assertEqual(self.stub.count("publish"), 1)
 
+    def test_a_tag_that_no_longer_peels_after_publication_keeps_the_tag_next_action(self):
+        self.stub.before["publish"] = lambda stub: self.annotate("b" * 40, "f" * 40, kind="tree")
+        receipt, stderr = self.publish(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, f"after publication, tag {re.escape(TAG)} does not peel to a commit")
+        self.assertEqual(receipt["next_action"], "Reconcile the tag; promotion is withheld.")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+
+    def test_a_listing_that_lags_once_after_publication_is_read_again(self):
+        # As every readback is: a listing that still shows the draft right after the write is read until it agrees.
+        original, lagged = self.publisher.GitHub.releases_for_tag, []
+
+        def lags_once(instance, tag):
+            releases = original(instance, tag)
+            if "publish" in self.stub.calls and not lagged:
+                lagged.append(tag)
+                return [release | {"draft": True} for release in releases]
+            return releases
+        with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", lags_once):
+            receipt, _ = self.publish()
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(lagged, [TAG])
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+
     def test_a_listing_that_lags_after_publication_is_named_as_disagreeing(self):
         with self.listing_shows(draft=True):
             receipt, stderr = self.publish(expect=3)
@@ -2108,26 +2160,98 @@ class PublishTest(PublisherCase):
                     args = ["publish", *self.common(), "--receipt-out", out]
                     for path in self.publish_receipts(self.draft):
                         args += ["--receipt", path]
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", DeprecationWarning)  # the stub serves from a thread
-                        pid = os.fork()
-                    if pid == 0:
-                        code = 99
-                        try:
-                            self.signal_in_child(signum, where)
-                            code = self.publisher.main([str(arg) for arg in args])
-                        finally:
-                            os._exit(code)
-                    _, status = os.waitpid(pid, 0)
-                    self.assertFalse(os.WIFSIGNALED(status), "the signal ended the run before its receipt")
-                    self.assertEqual(os.WEXITSTATUS(status), 0)
+                    self.assertEqual(self.run_in_child(args, lambda: self.signal_at_receipt(signum, where)), 0)
                     self.assertEqual(json.loads(out.read_text())["status"], "pass")
 
-    def signal_in_child(self, signum, where):
+    def run_in_child(self, args, inject):
+        """Run main in a forked child after `inject()`; return its exit status, failing if a signal ended it."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # the stub serves from a thread
+            pid = os.fork()
+        if pid == 0:
+            code = 99
+            try:
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, 1)
+                os.dup2(null, 2)
+                inject()
+                code = self.publisher.main([str(arg) for arg in args])
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        self.assertFalse(os.WIFSIGNALED(status), "the signal ended the run before its receipt")
+        return os.WEXITSTATUS(status)
+
+    def test_a_signal_as_finalization_begins_still_leaves_the_receipt(self):
+        # The signal arrives just as the run starts to ignore the signals, after its outcome is decided.
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name):
+                self.stub.releases[self.release_id]["draft"] = True
+                self.stub.tags.pop(TAG, None)
+                out = self.tmp / f"publish-receipt-begin-{signum.name}.json"
+                args = ["publish", *self.common(), "--receipt-out", out]
+                for path in self.publish_receipts(self.draft):
+                    args += ["--receipt", path]
+
+                def inject(signum=signum):
+                    original = signal.signal
+
+                    def first_ignore_signals(number, handler):
+                        if handler is signal.SIG_IGN and original is not None:
+                            os.kill(os.getpid(), signum)
+                        return original(number, handler)
+                    signal.signal = first_ignore_signals
+                self.assertEqual(self.run_in_child(args, inject), 0)
+                self.assertEqual(json.loads(out.read_text())["status"], "pass")
+
+    def test_a_signal_due_as_finalization_blocks_the_signals_is_absorbed(self):
+        # The signal's handler runs just before the block takes effect: the outcome is decided, so the run keeps it.
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name):
+                self.stub.releases[self.release_id]["draft"] = True
+                self.stub.tags.pop(TAG, None)
+                out = self.tmp / f"publish-receipt-due-{signum.name}.json"
+                args = ["publish", *self.common(), "--receipt-out", out]
+                for path in self.publish_receipts(self.draft):
+                    args += ["--receipt", path]
+
+                def inject(signum=signum):
+                    original, sent = signal.pthread_sigmask, []
+
+                    def signal_first(how, signals):
+                        if how == signal.SIG_BLOCK and set(signals) == {signal.SIGTERM, signal.SIGINT} and not sent:
+                            sent.append(signum)
+                            os.kill(os.getpid(), signum)
+                        return original(how, signals)
+                    signal.pthread_sigmask = signal_first
+                self.assertEqual(self.run_in_child(args, inject), 0)
+                self.assertEqual(json.loads(out.read_text())["status"], "pass")
+
+    def test_a_signal_while_main_records_the_outcome_still_leaves_a_receipt(self):
+        # The signal arrives inside main's handling of a failed read, before the outcome is complete: the run ends
+        # interrupted, with a receipt.
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name):
+                self.stub.faults["get-release"] = True  # the stub serves from this process: each child spends it
+                out = self.tmp / f"publish-receipt-recording-{signum.name}.json"
+                args = ["publish", *self.common(), "--receipt-out", out]
+                for path in self.publish_receipts(self.draft):
+                    args += ["--receipt", path]
+
+                def inject(signum=signum):
+                    original = self.publisher.readback_action
+
+                    def signalling(*arguments):
+                        os.kill(os.getpid(), signum)
+                        return original(*arguments)
+                    self.publisher.readback_action = signalling
+                self.assertEqual(self.run_in_child(args, inject), 2)
+                receipt = json.loads(out.read_text())
+                self.assertEqual(receipt["status"], "refused")
+                self.assertRegex(receipt["observations"]["result"], "interrupted before any write")
+
+    def signal_at_receipt(self, signum, where):
         """In a forked child: send `signum` to this process while main serializes or writes the receipt."""
-        null = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(null, 1)
-        os.dup2(null, 2)
         if where == "serializing":
             original = self.publisher.Record.receipt
 
@@ -2156,7 +2280,7 @@ class PublishTest(PublisherCase):
             args += ["--receipt", path]
         with unittest.mock.patch.object(Path, "write_text", full), self.actions():
             status, stdout, stderr = self.run_cli(*args)
-        self.assertEqual(status, 0)
+        self.assertEqual(status, self.publisher.EXIT["fail"], "a pass without its receipt is not a success")
         self.assertIn("fork-release publish: the receipt could not be written: OSError", stderr)
         self.assertNotIn("Traceback", stderr)
         self.assertNotIn("No space left", stderr + stdout)
@@ -2164,6 +2288,7 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.stub.count("publish"), 1)
         self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        self.assertFalse({signal.SIGTERM, signal.SIGINT} & signal.pthread_sigmask(signal.SIG_BLOCK, []))
 
     def test_changed_assets_are_contained_first_whatever_the_direct_read_shows(self):
         self.stub.before["publish"] = lambda stub: self.swap_asset()
@@ -2682,7 +2807,8 @@ class PromoteTest(PublisherCase):
         self.publisher.GIT = blind_after_push
         receipt, _ = self.promote(preimage=previous, expect=4)
         self.assertEqual(receipt["status"], "unknown")
-        self.assertEqual(self.effects(receipt), [("push", "unknown")])
+        # Git reported the update applied; the failed readback leaves the run's outcome unresolved.
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
         self.assertEqual(len(self.pushes), 1)
         self.assert_stable_ref_recovery(receipt)
 
@@ -2816,11 +2942,6 @@ class PromoteTest(PublisherCase):
         self.assertRegex(stderr, "after the push, .* but the releases naming")
         self.assertRegex(receipt["next_action"], "^Reconcile the releases for this tag")
 
-    def annotate(self, sha, commit=None):
-        """Point the version's tag at an annotated tag object `sha` that peels to `commit` (the candidate)."""
-        self.stub.tags[TAG] = {"sha": sha, "type": "tag"}
-        self.stub.annotated[sha] = {"sha": commit or self.fixture.candidate, "type": "commit"}
-
     def tag_changes(self):
         """Ways a writer with contents write could change the version's tag: none is the tag the receipts record."""
         self.stub.commits.add("c" * 40)
@@ -2873,6 +2994,31 @@ class PromoteTest(PublisherCase):
         receipt, _ = self.promote(preimage=previous)
         self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
         self.assertEqual(len(self.pushes), 1)
+
+    def test_a_tag_that_no_longer_peels_after_the_push_keeps_the_tag_recovery(self):
+        previous = self.seed_stable()
+        with self.lose_asset_during_the_push(lambda: self.annotate("b" * 40, "f" * 40, kind="tree")):
+            receipt, stderr = self.promote(preimage=previous, expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, f"after the push, {re.escape(self.publisher.STABLE_REF)} names the promotion commit, "
+                                 f"but tag {re.escape(TAG)} does not peel to a commit")
+        self.assertEqual(receipt["next_action"], self.publisher.RESTORE_PROMOTED_TAG)
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+
+    def test_a_failed_tag_read_after_an_up_to_date_push_refuses(self):
+        # Git reported the ref up to date, so this run wrote nothing: a failed read after it is a refusal.
+        previous = self.seed_stable()
+        original = self.publisher.GitHub.tag
+
+        def failing(instance, tag):
+            if self.pushes:
+                raise self.publisher.ApiError("GET", "git/ref/tags/x", 502)
+            return original(instance, tag)
+        with self.competitor_pushes_the_same_commit(), \
+                unittest.mock.patch.object(self.publisher.GitHub, "tag", failing):
+            receipt, _ = self.promote(preimage=previous, expect=2)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
 
     def test_a_failed_tag_read_after_the_push_is_unknown(self):
         previous = self.seed_stable()
@@ -2965,6 +3111,41 @@ class PromoteTest(PublisherCase):
         self.assertEqual(receipt["status"], "fail")
         self.assertEqual(self.effects(receipt), [("push", "rejected")])
         self.assertRegex(stderr, "was not applied; the ref still holds the preimage")
+
+    def test_a_refused_push_whose_ref_reads_as_the_promotion_commit_continues(self):
+        # Another writer delivered the identical commit, so the ref is verified like an up-to-date one: nothing written.
+        previous = self.seed_stable()
+        with self.push_reporting_failure(True, False, "[remote rejected] (failed to lock)"):
+            receipt, _ = self.promote(preimage=previous)
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(self.effects(receipt), [("push", "rejected")])
+        self.assertIn("assets_after_push", receipt["observations"])
+
+    def blind_after_push(self):
+        """Fail every `git ls-remote` once a push has been sent."""
+        inner, pushed = self.publisher.GIT, []
+
+        def blind(command, env):
+            if "ls-remote" in command and pushed:
+                return subprocess.CompletedProcess(command, 128, b"", b"fatal: injected")
+            if "push" in command:
+                pushed.append(command)
+            return inner(command, env)
+        return unittest.mock.patch.object(self.publisher, "GIT", blind)
+
+    def test_a_failed_readback_keeps_a_push_that_git_reported_as_no_write(self):
+        # The porcelain line decides the effect; the failed readback decides only the status.
+        cases = (("up to date", "already-promoted", self.competitor_pushes_the_same_commit),
+                 ("rejected", "rejected",
+                  lambda: self.push_reporting_failure(False, False, "[rejected] (stale info)")))
+        for label, outcome, push in cases:
+            with self.subTest(label):
+                previous = self.seed_stable(f"preimage {label}")
+                self.pushes.clear()
+                with push(), self.blind_after_push():
+                    receipt, _ = self.promote(preimage=previous, expect=2)
+                self.assertEqual(receipt["status"], "refused")
+                self.assertEqual(self.effects(receipt), [("push", outcome)])
 
     def test_a_failed_push_without_a_refusal_line_is_unknown(self):
         for label, apply, move in (("applied, then moved", True, True), ("not applied", False, False)):
@@ -3119,6 +3300,9 @@ class WorkflowTest(unittest.TestCase):
                 self.assertRegex(block, r"\n    needs: validate\n", job)
                 # exec, here and in the script: the publisher is the step's process and receives its signals.
                 self.assertIn("run: exec bash .agents/fork-release/run-in-actions.sh run", block)
+                # A run whose receipt is missing fails its job rather than passing without the record.
+                self.assertRegex(block, r"(?m)path: \$\{\{ runner\.temp \}\}/fork-release/out/\n"
+                                        r" +if-no-files-found: error$")
             else:
                 self.assertIn("run-in-actions.sh check", block)
                 self.assertNotIn("GITHUB_TOKEN:", block, "only the effect job holds the write token for the publisher")

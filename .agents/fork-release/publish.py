@@ -138,6 +138,9 @@ def raise_interrupted(signum, frame):
     raise Interrupted()
 
 
+FINAL_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
 def now():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -890,13 +893,19 @@ def require_same_state(release_id, endpoint, listed):
                "the releases listing", STATE_DISAGREES)
 
 
-def receipted_listing(gh, manifest, release_id, draft, endpoint=UNREAD):
+def receipted_listing(gh, manifest, release_id, draft, endpoint=UNREAD, settle=False):
     """Require that exactly the receipted release names the tag, in the given state; return it.
 
-    Given `endpoint`, the release as its own endpoint shows it, the listing must show the same state.
+    Given `endpoint`, the release as its own endpoint shows it, the listing must show the same state. With `settle`,
+    after a write, the listing is read back until it shows the release in that state, since it can lag the endpoint.
     """
     tag = tag_name(manifest)
-    releases = gh.releases_for_tag(tag)
+    if settle:
+        releases = readback(lambda: gh.releases_for_tag(tag), lambda listed: any(
+            release.get("id") == release_id and release_state(release) == release_state(endpoint)
+            for release in listed))
+    else:
+        releases = gh.releases_for_tag(tag)
     ids = [release.get("id") for release in releases]
     require(ids == [release_id], f"the releases naming {tag} are {ids}, not exactly the receipted {release_id}",
             "Reconcile the releases for this tag before continuing (Publisher, Recover, in "
@@ -1194,7 +1203,12 @@ def publish(ctx, record, gh, args):
         record.effect("publish", release_id=release_id, outcome="already-published")
     else:
         require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
-        # Read the tag again: one that appeared or moved during these checks is not the tag they allowed.
+        # The draft, as its own endpoint and the listing show it, then its assets, then the tag: the last reads before
+        # the write. The provider offers no conditional publication. An asset changed after its read is contained by
+        # the readback below, which returns the release to draft; nothing contains a tag, so the tag is read last.
+        receipted_listing(gh, manifest, release_id, draft=True, endpoint=gh.release(release_id))
+        receipted_assets(gh, manifest, release_id, draft=True, receipted=receipted)
+        # A tag that appeared or moved during these checks is not the tag they allowed.
         require_unchanged_tag(gh, tag, observed_tag, "publish",
                               "Read the tag back with `observe` and reconcile it before publishing again. When the "
                               "draft receipt records no tag, keeping the new tag means running stage again so that a "
@@ -1204,11 +1218,6 @@ def publish(ctx, record, gh, args):
         if draft.get("tag") is None and observed_tag is not None:
             refuse(f"the draft receipt records no tag, but tag {tag} now exists as {describe_tag(observed_tag)}",
                    "Reconcile the tag, then run stage again so that a new draft receipt records it.")
-        # The draft, as its own endpoint and the listing show it, and its assets are the last read before the write.
-        # The provider offers no conditional publication, so a change after this read and before the write is seen
-        # only by the readback below, which returns the release to draft when its assets differ.
-        receipted_listing(gh, manifest, release_id, draft=True, endpoint=gh.release(release_id))
-        receipted_assets(gh, manifest, release_id, draft=True, receipted=receipted)
         entry = record.write("publish", release_id=release_id)
         try:
             gh.update_release(release_id, {"draft": False, "make_latest": "false"})
@@ -1256,10 +1265,15 @@ def publish(ctx, record, gh, args):
                    f"{'reads as absent' if observed is None else 'still reads as a draft'} at its own endpoint",
                    CONFIRM_PUBLICATION)
     try:
-        receipted_listing(gh, manifest, release_id, draft=False, endpoint=observed)
+        receipted_listing(gh, manifest, release_id, draft=False, endpoint=observed, settle=True)
     except Stop as stop:
         raise Stop(failed, f"after publication: {stop}", stop.next_action) from None
-    observed_tag = readback(lambda: gh.tag(tag), lambda value: value is not None)
+    # A tag that no longer peels to a commit is a tag to reconcile, as one at another commit is.
+    try:
+        observed_tag = readback(lambda: gh.tag(tag), lambda value: value is not None)
+    except Stop as stop:
+        raise Stop(failed, f"after publication, {stop}", "Reconcile the tag; promotion is withheld.",
+                   stop.detail) from None
     if observed_tag is None or observed_tag["commit"] != candidate:
         raise Stop(failed, f"after publication, tag {tag} reads as {observed_tag}, not the candidate {candidate}",
                    "Reconcile the tag; promotion is withheld.")
@@ -1528,14 +1542,17 @@ def promote(ctx, record, gh, args):
         result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", lease, remote,
                       f"{target}:{STABLE_REF}"], env)
         entry["exit"] = result.returncode
+        reported = push_report(result, target)
         try:
             final = remote_ref(remote, env)
         except ApiError as error:
-            entry["outcome"] = "unknown"
+            entry["outcome"] = reported or ("applied" if result.returncode == 0 else "unknown")
+            if entry["outcome"] not in Record.WROTE:
+                raise  # Git reported that this push wrote nothing: a failed read before any write
             raise Stop("unknown", f"cannot read {STABLE_REF} back after the push: {error}",
                        readback_action("promote"), error.detail) from None
         record.observations["final_ref"] = final
-        entry["outcome"] = outcome = push_outcome(result, target, final)
+        entry["outcome"] = outcome = reported or ("applied" if result.returncode == 0 or final == target else "unknown")
         if final != target:
             if outcome == "unknown":
                 raise Stop("unknown", f"the push to {STABLE_REF} exited {result.returncode} without a refusal, and the "
@@ -1575,7 +1592,11 @@ def promote(ctx, record, gh, args):
         # And once more after the push: the lease covers only the ref, so a tag or an asset changed during the push is
         # seen here. A failed read leaves the run unknown; a tag that changed, or an asset that is missing or
         # differs, fails it.
-        current_tag = gh.tag(tag)
+        try:
+            current_tag = gh.tag(tag)
+        except Stop as stop:
+            raise Stop("fail", f"after the push, {STABLE_REF} names the promotion commit, but {stop}",
+                       RESTORE_PROMOTED_TAG, stop.detail) from None
         if current_tag != observed_tag:
             raise Stop("fail", f"after the push, {STABLE_REF} names the promotion commit, but tag {tag} reads as "
                        f"{describe_tag(current_tag)}, not the tag object {describe_tag(observed_tag)} that the "
@@ -1600,14 +1621,14 @@ PUSH_REFUSED = ("[rejected]", "[remote rejected]")
 PUSH_APPLIED = (" ", "+", "*")  # Git's porcelain flags for a fast-forward, a forced update, and a new ref
 
 
-def push_outcome(result, target, final):
-    """Classify a promotion push from its porcelain line for `<target>:refs/heads/latest-stable`.
+def push_report(result, target):
+    """Classify a promotion push from its porcelain line for `<target>:refs/heads/latest-stable`, or return None.
 
     `=` means the remote already held the target, so this push moved nothing (`already-promoted`); ` `, `+`, or `*` an
     update the remote applied; `!` with a [rejected] or [remote rejected] summary a refusal. Any other `!` line
     ([remote failure] means the remote did not report the update), or none, may hide an update the remote applied
-    before its answer was lost: the exit status decides only then, and a non-zero exit is unknown unless the ref reads
-    back as the target.
+    before its answer was lost: the caller decides that from the exit status, and a non-zero exit is unknown unless
+    the ref reads back as the target.
     """
     line = None
     for fields in (text.split("\t") for text in result.stdout.decode("utf-8", "replace").splitlines()):
@@ -1619,7 +1640,7 @@ def push_outcome(result, target, final):
         return "applied"
     if line is not None and line[0] == "!" and line[2].startswith(PUSH_REFUSED):
         return "rejected"
-    return "applied" if result.returncode == 0 or final == target else "unknown"
+    return None
 
 
 REPAIR_PROMOTED_RELEASE = (
@@ -1806,6 +1827,8 @@ def main(argv=None):
     operation = OPERATIONS[args.command]
     record = Record(args.command, operation.kind, args)
     message = detail = None
+    status, next_action, interrupted = "unknown", None, False  # every path below sets the outcome
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])  # the signal mask to restore once the receipt is reported
     handlers = {signal.SIGTERM: signal.signal(signal.SIGTERM, raise_interrupted)}
     try:
         try:
@@ -1830,22 +1853,35 @@ def main(argv=None):
             status, message, detail = ("unknown" if record.wrote else "refused"), str(error), error.detail
             next_action = readback_action(args.command, "then reconcile")
         except (KeyboardInterrupt, Interrupted):
-            status = "unknown" if record.wrote else "refused"
-            message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
-            next_action = readback_action(args.command)
+            interrupted = True
         except Exception as error:  # the receipt boundary: every other failure still ends in a receipt
             status = "unknown" if record.wrote else "refused"
             message = f"the run stopped on an unexpected {type(error).__name__}"
             detail = str(error)
             next_action = readback_action(args.command)
+    except (KeyboardInterrupt, Interrupted):
+        # An interruption while one of the handlers above recorded the outcome: the run ends interrupted.
+        interrupted = True
     finally:
-        # The run's outcome is decided: from here until its receipt is written and reported, SIGTERM and SIGINT are
-        # ignored, so a cancellation cannot end the run without a receipt or change the outcome it records.
-        handlers[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # From here until the receipt is written and reported, SIGTERM and SIGINT are blocked, then ignored, so a
+        # cancellation cannot end the run without a receipt or change the outcome it records. A signal whose handler
+        # was already due when the block took effect raises here, and is absorbed: the outcome is decided.
+        while True:
+            try:
+                signal.pthread_sigmask(signal.SIG_BLOCK, FINAL_SIGNALS)
+                break
+            except (KeyboardInterrupt, Interrupted):
+                pass
+        handlers[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)  # discards a pending signal
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if interrupted:
+        status = "unknown" if record.wrote else "refused"
+        message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
+        next_action, detail = readback_action(args.command), None
     try:
         return finish(args, record, status, next_action, message, detail)
     finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
 
@@ -1859,10 +1895,13 @@ def finish(args, record, status, next_action, message, detail):
             status = "fail"
     receipt = record.receipt(status, next_action)
     text = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+    code = EXIT[status]
     if args.receipt_out:
         try:
             Path(args.receipt_out).write_text(text, encoding="utf-8")
         except OSError as error:  # no traceback: name the type; the text reaches only a local terminal
+            # The receipt is the run's record: a run that would pass without it exits as failed.
+            code = code or EXIT["fail"]
             print(f"fork-release publish: the receipt could not be written: {type(error).__name__}", file=sys.stderr)
             if not in_actions():
                 print(str(error), file=sys.stderr)
@@ -1876,7 +1915,7 @@ def finish(args, record, status, next_action, message, detail):
             print(f"fork-release publish: {status}: {message}", file=sys.stderr)
         if detail:
             print(detail, file=sys.stderr)
-    return EXIT[status]
+    return code
 
 
 if __name__ == "__main__":
