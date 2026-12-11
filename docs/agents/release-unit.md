@@ -549,7 +549,7 @@ to bind existing identities (#69).
 | Operation | Requires | Emits | Effect |
 | --- | --- | --- | --- |
 | `stage` | construction | draft | Create one draft for `v<full-version>` at the candidate, or reconcile the existing one, and upload only the missing approved assets. |
-| `publish` | draft, native, route (both) | publication | Publish the receipted draft unchanged with `make_latest: "false"`, or verify an earlier run's publication without writing. When a second read confirms that the assets changed during publication, set the release back to draft. |
+| `publish` | draft, native, route (both) | publication | Publish the receipted draft unchanged with `make_latest: "false"`, or verify an earlier run's publication without writing. On a confirmed change to the assets during publication, set the release back to draft. |
 | `promote` | publication, public-download, route (both) | promotion | Fast-forward `refs/heads/latest-stable` from the authorized preimage to the promotion commit with a leased push, or verify an earlier run's promotion without writing. |
 
 `stage` refuses a published release, a prerelease, a draft for another source,
@@ -633,24 +633,24 @@ containment before it reads the releases listing or the tag, so neither a
 listing that lags or shows another release nor a lagging tag read delays or
 hides it; it checks every asset's state, size, digest, and bytes against the
 manifest and compares the assets with the draft receipt. The run that published
-then reads the assets once more, judged the same way, and only when that second
-read confirms the change sets the release back to draft at once and ends
-`fail`, so promotion stays withheld. When the second read agrees with the draft
-receipt, one of the two reads was stale or faulty and which one is unknown: the
-run sends no revert, records a `revert-to-draft` effect `withheld`, ends
-`unknown`, and its next action is to read the release back and compare its
-assets with the draft receipt, then dispatch `publish` again to verify it when
-they match. When the second read fails or is interrupted, the revert is
-withheld the same way. The revert goes only to a record that still reads as
-this run's publication: a read of the release just before the revert must show
-the receipted release ID, the manifest's tag, and the candidate as its target.
-A record whose tag or target changed, or that reads as absent or whose read
-fails or is interrupted just before the revert, gets no revert; the run records
-a `revert-to-draft` effect `withheld`, ends `unknown`, and its next action is
-to read the release back, make it a draft by hand if it still shows that
-release ID, tag, and target, and reconcile its record and assets by hand. A
-record that does not may now serve another release, so the operator leaves its
-visibility alone and escalates for a recorded maintainer decision; every
+then reads the assets once more, judged the same way, and only on a confirmed
+change (one that the second read shows too) sets the release back to draft at
+once and ends `fail`, so promotion stays withheld. When the second read agrees
+with the draft receipt, one of the two reads was stale or faulty and which one
+is unknown: the run sends no revert, records a `revert-to-draft` effect
+`withheld`, ends `unknown`, and its next action is to read the release back and
+compare its assets with the draft receipt, then dispatch `publish` again to
+verify it when they match. When the second read fails or is interrupted, the
+revert is withheld the same way. The revert goes only to a record that still
+reads as this run's publication: a read of the release just before the revert
+must show the receipted release ID, the manifest's tag, and the candidate as
+its target. A record whose tag or target changed, or that reads as absent or
+whose read fails or is interrupted just before the revert, gets no revert; the
+run records a `revert-to-draft` effect `withheld`, ends `unknown`, and its next
+action is to read the release back, make it a draft by hand if it still shows
+that release ID, tag, and target, and reconcile its record and assets by hand.
+A record that does not may now serve another release, so the operator leaves
+its visibility alone and escalates for a recorded maintainer decision; every
 instruction to make a release a draft by hand carries this condition. The
 revert sends only `draft: true`, recorded as its own `revert-to-draft` effect
 and read back; it deletes nothing and sends no change to a tag or asset. The
@@ -808,7 +808,7 @@ of the threat model above.
 
 | Window | Owner acceptance | What can change in it | What sees it |
 | --- | --- | --- | --- |
-| `publish`: the last read of the assets before the publication update, to the update | Accepted | An asset added, replaced, or removed is published with the release. | The readback after the update, which, once a second read of the assets confirms the change, returns a release that is still this publication to draft and ends `fail`; when the second read agrees with the draft receipt, it sends no revert and ends `unknown`. |
+| `publish`: the last read of the assets before the publication update, to the update | Accepted | An asset added, replaced, or removed is published with the release. | The readback after the update, which returns a release that is still this publication to draft on a confirmed change (a second read of the assets shows it too) and ends `fail`; when the second read agrees with the draft receipt, it sends no revert and ends `unknown`. |
 | `publish`: the last pass's reads of the tag, the release, and the listing before the publication update, to the update | Not recorded as accepted | A tag created, moved, or replaced; the release's tag name or target edited; or a second release naming the tag. | The readback after the update, which fails the run for a recorded tag that moved or a tag that no longer peels to the candidate; a tag created at the candidate, when the draft receipt records none, is recorded as the publication's tag. A retagged or second release never passes; a target edit once the tag exists changes nothing GitHub uses. |
 | `publish`: the read of the release just before a revert, to the revert | Accepted | The record is retargeted to another tag or commit. | Nothing in the run: the revert may reach a record that is no longer this publication. |
 | `stage`: the reads of the tag and the listing before the draft is created, to the creation | Not recorded as accepted | Another release naming the tag, or the tag itself, appears. | The listing read after the creation, which fails the run when it shows another release naming the tag; when the creation's answer was lost, a listing that shows one release takes it as this run's draft once it passes the draft checks. The final pass checks the tag. |

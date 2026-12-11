@@ -840,8 +840,8 @@ CONFIRM_PUBLICATION = ("Read the release back before any further write; publish 
 # A release is made a draft by hand only while it still reads as this run's release, the identity the automatic revert
 # also checks: any other record may now serve another release, and its visibility is not this procedure's to change.
 THIS_RELEASE = "the release ID this run recorded, the manifest's tag, and the candidate as its target"
-NOT_THIS_RELEASE = ("If it does not, it may now serve another release: do not change its visibility, and escalate for a "
-                    "recorded maintainer decision.")
+NOT_THIS_RELEASE = ("If it does not, it may now serve another release: do not change its visibility, and escalate "
+                    "for a recorded maintainer decision.")
 MAKE_DRAFT_BY_HAND = (f"Read the release back with `observe`. If it still shows {THIS_RELEASE}, make it a draft again "
                       "by hand, outside the publisher, then reconcile its assets with the draft receipt. "
                       f"{NOT_THIS_RELEASE} Promotion is withheld.")
