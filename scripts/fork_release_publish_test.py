@@ -3151,6 +3151,36 @@ class PromoteTest(PublisherCase):
                 self.assertEqual(receipt["status"], "refused")
                 self.assertEqual(self.effects(receipt), [("push", outcome)])
 
+    def blind_readback_fetch(self):
+        """Fail promote's readback fetch of the stable ref."""
+        inner = self.publisher.GIT
+
+        def blind(command, env):
+            if "fetch" in command and command[-1].endswith(":refs/heads/readback"):
+                return subprocess.CompletedProcess(command, 128, b"", b"fatal: injected")
+            return inner(command, env)
+        return unittest.mock.patch.object(self.publisher, "GIT", blind)
+
+    def test_a_failed_readback_fetch_without_a_write_refuses(self):
+        # A run that sent no write refuses on a failed read; the ref's recovery read stays its next action.
+        def competing_refusal():
+            competing, _ = self.competitor_delivers_and_the_push_is_refused()
+            return competing
+        cases = (("already promoted", "already-promoted", None),
+                 ("up to date", "already-promoted", self.competitor_pushes_the_same_commit),
+                 ("refused, ref at the target", "rejected", competing_refusal))
+        for label, outcome, push in cases:
+            with self.subTest(label):
+                previous = self.seed_stable(f"preimage {label}")
+                if push is None:
+                    self.promote(preimage=previous)
+                with push() if push else contextlib.nullcontext(), self.blind_readback_fetch():
+                    receipt, stderr = self.promote(preimage=previous, expect=2)
+                self.assertEqual(receipt["status"], "refused")
+                self.assertEqual(self.effects(receipt), [("push", outcome)])
+                self.assertRegex(stderr, "could not be read back")
+                self.assert_stable_ref_recovery(receipt)
+
     def test_a_failed_push_without_a_refusal_line_is_unknown(self):
         for label, apply, move in (("applied, then moved", True, True), ("not applied", False, False)):
             with self.subTest(label):

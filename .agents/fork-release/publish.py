@@ -1576,9 +1576,10 @@ def promote(ctx, record, gh, args):
                              "reading back", env=env), "reading back")
         parent_list = parents(readback_repo, env, fetched)
     except Stop as stop:
-        # A failed read is not a contradiction: the outcome stays unknown until a readback resolves it.
-        raise Stop("unknown", f"{STABLE_REF} could not be read back: {stop}", readback_action("promote"),
-                   stop.detail) from None
+        # A failed read is not a contradiction: after a write the outcome stays unknown until a readback resolves it,
+        # and a run that wrote nothing refuses.
+        raise Stop("unknown" if record.wrote else "refused", f"{STABLE_REF} could not be read back: {stop}",
+                   readback_action("promote"), stop.detail) from None
     if (fetched, tree, parent_list) != (target, catalog["tree"], [expected_pre] if expected_pre else []):
         raise Stop("fail", f"{STABLE_REF} reads back as {fetched} with tree {tree} and parents {parent_list}",
                    "Reconcile the stable ref.")

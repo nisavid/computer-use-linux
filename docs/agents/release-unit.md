@@ -658,12 +658,14 @@ none), while the ref reads as anything but the promotion commit, ends
 `unknown`: its answer may have been lost after the remote applied the update.
 A push that Git reports as applied or up to date ends `fail` when the ref then
 reads as another commit, because a competing writer moved it; one that Git
-acknowledged is still recorded as `applied`. When the read of the ref after the
-push fails, the porcelain line still decides the recorded effect: after a push
-that Git reports as up to date or refused, nothing was written and the run
-refuses; after any other, it ends `unknown`. This is the publisher's only
-lease, and it never forces an unleased update. When the ref already is the
-promotion commit derived from the authorized preimage, `promote` writes nothing.
+acknowledged is still recorded as `applied`. When a read of the ref back fails
+(its listing after the push, or the fetch that reads back its commit, tree, and
+parents), the porcelain line still decides the recorded effect: after a push
+that Git reports as up to date or refused, or with the ref already promoted,
+nothing was written and the run refuses; after any other, it ends `unknown`.
+This is the publisher's only lease, and it never forces an unleased update.
+When the ref already is the promotion commit derived from the authorized
+preimage, `promote` writes nothing.
 It reads back the ref, its tree, and its parents, and the receipt binds
 `promotion_commit` with the authorized and observed preimages.
 
