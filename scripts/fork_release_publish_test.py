@@ -582,6 +582,28 @@ class StageTest(PublisherCase):
         self.assertEqual((receipt["status"], self.effects(receipt)), ("pass", []))
         self.assertEqual(receipt["observations"]["release_state"], "draft")
 
+    def test_a_listing_that_lags_in_the_final_pass_names_stage_as_the_step_to_run_again(self):
+        # A competing run publishes the draft during the final pass while the listing still shows it as a draft: the
+        # two records disagree, and the refusal names stage, the step that met it, never publish.
+        self.stage()
+        self.release_id = release_id = self.staged_release()
+        original, checks = self.publisher.verify_release_assets, []
+
+        def published_meanwhile(gh, checked, manifest):
+            checks.append(checked)
+            if len(checks) == 2:  # the final pass
+                self.stub.releases[release_id]["draft"] = False
+            return original(gh, checked, manifest)
+        with unittest.mock.patch.object(self.publisher, "verify_release_assets", published_meanwhile), \
+                self.record_shows("listing", draft=True):
+            receipt, stderr = self.stage(expect=2)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertRegex(stderr, f"after staging, release {release_id} is published at its own endpoint but a draft "
+                                 "in the releases listing")
+        self.assertRegex(receipt["next_action"], "read the release back with `observe`, and dispatch stage "
+                                                 "again once it shows the same state at both")
+        self.assertEqual(self.effects(receipt), [])
+
     def test_partial_upload_resumes_only_the_missing_assets(self):
         release_id = self.stub.add_release(target=self.fixture.candidate)
         first = sorted(self.fixture.assets())[0]
@@ -2057,7 +2079,7 @@ class PublishTest(PublisherCase):
             receipt, stderr = self.publish(expect=2)
         self.assertEqual(receipt["status"], "refused")
         self.assertRegex(stderr, "release [0-9]+ is a draft at its own endpoint but published in the releases listing")
-        self.assertEqual(receipt["next_action"], self.publisher.STATE_DISAGREES)
+        self.assertEqual(receipt["next_action"], self.publisher.state_disagrees("publish"))
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 1)
         # Both reads agree that it is published when the rerun decides; its own endpoint then shows a draft (a
@@ -2105,7 +2127,7 @@ class PublishTest(PublisherCase):
         self.assertEqual(receipt["status"], "fail")
         self.assertRegex(stderr, "after publication: release [0-9]+ is published at its own endpoint but a draft in "
                                  "the releases listing")
-        self.assertEqual(receipt["next_action"], self.publisher.STATE_DISAGREES)
+        self.assertEqual(receipt["next_action"], self.publisher.state_disagrees("publish"))
         self.assertEqual(self.effects(receipt), [("publish", "applied")])
 
     def listing_shows(self, draft):
@@ -2140,7 +2162,7 @@ class PublishTest(PublisherCase):
                 self.assertRegex(stderr, "release [0-9]+ is published at its own endpoint but a draft in the releases "
                                          "listing")
                 self.assertNotRegex(stderr, "records no tag|carries other")
-                self.assertEqual(receipt["next_action"], self.publisher.STATE_DISAGREES)
+                self.assertEqual(receipt["next_action"], self.publisher.state_disagrees("publish"))
                 self.assertEqual(self.effects(receipt), [])
                 self.assertEqual(self.stub.count("publish"), writes)
 
@@ -2167,7 +2189,7 @@ class PublishTest(PublisherCase):
                 unittest.mock.patch.object(self.publisher.GitHub, "release", first_read_lags):
             receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(tagged))
         self.assertRegex(stderr, "release [0-9]+ is published at its own endpoint but a draft in the releases listing")
-        self.assertEqual(receipt["next_action"], self.publisher.STATE_DISAGREES)
+        self.assertEqual(receipt["next_action"], self.publisher.state_disagrees("publish"))
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 1)
 
@@ -2212,6 +2234,42 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.stub.count("publish"), 1)
                 self.assertEqual(self.stub.count("unpublish"), 0)
                 self.assertNotIn("release_state", receipt["observations"])
+
+    def test_the_publication_receipt_records_the_tag_its_final_pass_read(self):
+        # The draft receipt records no tag, so the write creates it: the receipt's tag observation is the final
+        # pass's read, the tag it binds, not the absent tag read at entry.
+        self.assertIsNone(json.loads(Path(self.draft).read_text())["identities"].get("tag"))
+        receipt, _ = self.publish()
+        observed = receipt["observations"]["tag"]
+        self.assertIsNotNone(observed)
+        self.assertEqual((observed["tag_object"], observed["tag_object_type"]),
+                         (receipt["identities"]["tag_object"], receipt["identities"]["tag_object_type"]))
+
+    def test_an_update_answer_that_shows_a_draft_leaves_the_decision_to_the_endpoint(self):
+        original = self.publisher.GitHub.update_release
+
+        def nothing_stored(instance, release_id, payload):
+            return dict(self.stub.release_json(release_id))  # GitHub answers with the draft, unchanged
+
+        def answer_shows_a_draft(instance, release_id, payload):
+            return original(instance, release_id, payload) | {"draft": True}
+        # While the endpoint still shows a draft, a stale read and a real draft look the same: unknown, no revert.
+        # Once it shows the release published, the answer contradicts the write: fail.
+        for label, answer, status, pattern in (
+                ("the endpoint still shows a draft", nothing_stored, "unknown",
+                 f"release {self.release_id} still reads as a draft at its own endpoint"),
+                ("the endpoint shows it published", answer_shows_a_draft, "fail",
+                 f"after publication: GitHub's answer to the update shows that release {self.release_id} ")):
+            with self.subTest(label):
+                self.stub.releases[self.release_id]["draft"] = True
+                self.stub.tags.pop(TAG, None)
+                self.stub.calls.clear()
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answer):
+                    receipt, stderr = self.publish(expect=self.publisher.EXIT[status])
+                self.assertEqual(receipt["status"], status)
+                self.assertRegex(stderr, pattern)
+                self.assertEqual(self.effects(receipt), [("publish", "applied")])
+                self.assertEqual(self.stub.count("unpublish"), 0)
 
     def unresolved_publication(self, swap=True):
         """The publication update applies and its answer is lost; the release's own endpoint keeps showing a draft."""
@@ -2938,6 +2996,16 @@ class PromoteTest(PublisherCase):
                     self.assertEqual(self.effects(receipt), [])
                     self.assertEqual(self.pushes, [])
                     self.assertIsNone(self.stable())
+
+    def test_a_lagging_listing_names_promote_as_the_step_to_run_again(self):
+        with self.record_shows("listing", draft=True):
+            receipt, stderr = self.promote(expect=2)
+        self.assertRegex(stderr, f"release {self.release_id} is published at its own endpoint but a draft in the "
+                                 "releases listing")
+        self.assertRegex(receipt["next_action"], "read the release back with `observe`, and dispatch promote "
+                                                 "again once it shows the same state at both")
+        self.assertEqual((self.effects(receipt), self.pushes), ([], []))
+        self.assertIsNone(self.stable())
 
     def test_a_ref_moved_after_the_readback_fails_the_promotion(self):
         # The stable ref is the last read of the readback pass: a competing writer that moves it while the release

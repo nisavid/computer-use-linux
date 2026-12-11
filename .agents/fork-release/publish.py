@@ -862,8 +862,14 @@ def verify_release_assets(gh, release_id, manifest):
 
 
 STATE_DISAGREES = ("The release's own endpoint and the releases listing disagree on its state, as when one of them "
-                   "lags: read the release back with `observe`, and dispatch publish again once it shows the same "
+                   "lags: read the release back with `observe`, and dispatch {operation} again once it shows the same "
                    "state at both.")
+
+
+def state_disagrees(operation):
+    """The next action when the two release reads disagree: the operation that met it runs again."""
+    return STATE_DISAGREES.format(operation=operation)
+
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
                       "docs/agents/release-unit.md).")
 DOWNLOAD_WITHHELD = ("Promotion is withheld until ordinary public download works; record a failed public-download "
@@ -878,12 +884,12 @@ def release_state(release):
     return {True: "a draft", False: "published"}.get(release.get("draft"), "in no known state")
 
 
-def require_same_state(release_id, endpoint, listed):
+def require_same_state(release_id, endpoint, listed, operation):
     """Refuse when the release's own endpoint and the releases listing disagree on its state: neither read alone
     decides whether a release is published."""
     if release_state(endpoint) != release_state(listed):
         refuse(f"release {release_id} is {release_state(endpoint)} at its own endpoint but {release_state(listed)} in "
-               "the releases listing", STATE_DISAGREES)
+               "the releases listing", state_disagrees(operation))
 
 
 class Failed(typing.NamedTuple):
@@ -966,7 +972,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     return Snapshot(assets, public, endpoint, listing, current)
 
 
-def snapshot_problems(snapshot, manifest, release_id, draft, receipted=None, tag=None):
+def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipted=None, tag=None):
     """Judge a pass against the expected release; return {fact: problem} for each fact that fails.
 
     A problem is the `ApiError` of a failed read or a `Stop` that names the contradiction. Exactly the receipted
@@ -975,7 +981,7 @@ def snapshot_problems(snapshot, manifest, release_id, draft, receipted=None, tag
     those. Each download, when read, succeeds with the manifest's digest. The tag meets `tag`, a function that
     returns its problem or None, when given, peels to the candidate, and is the tag object the manifest binds. The
     facts are judged, and a pass before a write raises the first problem, in the order listing, endpoint, assets,
-    downloads, tag.
+    downloads, tag. A disagreement between the two records names `operation` as the step to run again.
     """
     def read(value):
         if isinstance(value, Failed):
@@ -988,7 +994,7 @@ def snapshot_problems(snapshot, manifest, release_id, draft, receipted=None, tag
         require(ids == [release_id], f"the releases naming {tag_name(manifest)} are {ids}, not exactly the receipted "
                 f"{release_id}", RECONCILE_RELEASES)
         if not isinstance(snapshot.endpoint, Failed):
-            require_same_state(release_id, snapshot.endpoint, listed[0])
+            require_same_state(release_id, snapshot.endpoint, listed[0], operation)
         check_release(listed[0], manifest, draft=draft)
 
     def endpoint():
@@ -1278,10 +1284,10 @@ def stage(ctx, record, gh, args):
             # A rejected upload (for example a name a competing writer took) wrote nothing; the readback decides.
             entry.update(outcome="rejected", error=str(error))
 
-    # The final pass: every fact the draft receipt records comes from it. A problem after an upload is a failure
+    # The final pass: the draft receipt's identities and state come from it. A problem after an upload is a failure
     # (`finish` makes a refusal after a write `fail`); a run that wrote nothing refuses.
     final = release_snapshot(gh, manifest, release_id)
-    for problem in snapshot_problems(final, manifest, release_id, draft=True).values():
+    for problem in snapshot_problems(final, manifest, release_id, "stage", draft=True).values():
         if isinstance(problem, Stop):
             raise Stop(problem.status, f"after staging, {problem}", problem.next_action, problem.detail)
         raise problem
@@ -1319,7 +1325,7 @@ def publish(ctx, record, gh, args):
             raise value.error
     listed = [release for release in first.listing if release.get("id") == release_id]
     if listed:
-        require_same_state(release_id, first.endpoint, listed[0])
+        require_same_state(release_id, first.endpoint, listed[0], "publish")
     already = release_state(first.endpoint) == "published"
     answered = None  # what GitHub's answer to the publication update shows wrong, if anything
     if already:
@@ -1330,11 +1336,11 @@ def publish(ctx, record, gh, args):
         # The last pass before the write: the provider offers no conditional publication. An asset changed after its
         # read is contained by the readback below, which returns the release to draft; nothing contains a tag, so the
         # pass reads it last, and one that appeared or moved during the run's checks is not the tag they allowed.
-        require_snapshot(snapshot_problems(
-            release_snapshot(gh, manifest, release_id), manifest, release_id, draft=True, receipted=receipted,
-            tag=tag_unchanged(tag, observed_tag, "publish", "Read the tag back with `observe` and reconcile it before "
-                              "publishing again. When the draft receipt records no tag, keeping the new tag means "
-                              "running stage again so that a new draft receipt records it.")))
+        moved_tag = tag_unchanged(tag, observed_tag, "publish", "Read the tag back with `observe` and reconcile it "
+                                  "before publishing again. When the draft receipt records no tag, keeping the new tag "
+                                  "means running stage again so that a new draft receipt records it.")
+        require_snapshot(snapshot_problems(release_snapshot(gh, manifest, release_id), manifest, release_id, "publish",
+                                           draft=True, receipted=receipted, tag=moved_tag))
         # The write creates the tag only when none exists; it must not adopt one that appeared after staging.
         # (A verify-only rerun cannot tell its own earlier creation from a replacement, so it does not check this.)
         if draft.get("tag") is None and observed_tag is not None:
@@ -1353,12 +1359,14 @@ def publish(ctx, record, gh, args):
             raise Stop("refused", f"the provider rejected publication: {error}",
                        "Read the release back and reconcile before publishing again.", error.detail) from None
     final = release_snapshot(gh, manifest, release_id, settle=True)
-    problems = snapshot_problems(final, manifest, release_id, draft=False, receipted=receipted,
+    problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
                                  tag=tag_recorded(tag, draft.get("tag"), "draft"))
     classify_publication(gh, record, release_id, final, problems, entry["outcome"], answered)
     latest = gh.latest_release_id()
     present, _ = final.assets
-    record.observations.update({"release_state": "published", "latest_release_id": latest, "assets_unchanged": True})
+    # The tag observed at entry is replaced by the final pass's, which is the tag the receipt binds.
+    record.observations.update({"release_state": "published", "tag": final.tag, "latest_release_id": latest,
+                                "assets_unchanged": True})
     record.identities.update({"tag_object": final.tag["tag_object"], "tag_object_type": final.tag["tag_object_type"],
                               "assets": [describe_asset(present[name]) for name in sorted(present)]})
     if latest == release_id:
@@ -1616,7 +1624,7 @@ def promote(ctx, record, gh, args):
     def promoted(problem_tag):
         """One pass over the published release: both records, its assets and their anonymous downloads, and the tag."""
         snapshot = release_snapshot(gh, manifest, release_id, downloads=True)
-        return snapshot, snapshot_problems(snapshot, manifest, release_id, draft=False, tag=problem_tag)
+        return snapshot, snapshot_problems(snapshot, manifest, release_id, "promote", draft=False, tag=problem_tag)
 
     first, problems = promoted(tag_unchanged(tag, observed_tag, "promote", reconcile_tag))
     require_snapshot(problems)

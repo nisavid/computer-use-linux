@@ -453,17 +453,28 @@ releases and refs directly, without the publisher. On that basis, the
 repository owner has accepted the asset window before publication and the
 window after promotion, both described below.
 
-Each write ends with one final verification pass, and every fact its receipt
-records comes from that pass: the release's assets, verified by their bytes
-(with, for `promote`, their anonymous downloads); then the release at its own
-endpoint and in the releases listing, each checked in full; then the tag; and,
-for `promote`, `refs/heads/latest-stable` last. The same pass, run as the last
-read before the write, decides whether the write is sent. A receipt claims
-only that each recorded fact was observed in the run's final verification
-pass. Two gaps remain, and the threat model above covers both: the window
-between the last pass before a write and the write itself, since GitHub offers
-no conditional publication, and the window after the final pass, which the
-receipt's `observed_at` dates.
+Each write is checked by one verification pass: it reads the release's assets,
+verified by their bytes (with, for `promote`, their anonymous downloads); then
+the release at its own endpoint and in the releases listing, each checked in
+full; then the tag. For `publish` and `promote`, that pass, run as the last
+read before the write, decides whether the write is sent. `stage` decides its
+writes on narrower reads: before it creates the draft it reads the tag and the
+releases listing, and before each upload it reads the draft at its own endpoint
+and the names of its assets. After the writes, the pass runs once more as the
+run's final verification pass; for `promote` it follows the readback of the
+ref's commit, tree, and parents, and `refs/heads/latest-stable` is read once
+more, last (a run that finds the ref already promoted ends with that readback).
+A receipt claims only that each fact that binds the write's result was observed
+in the run's final verification pass: the release, tag, and asset identities it
+records, the release state, `stage`'s and `publish`'s `tag`, and `promote`'s
+`assets_after_push` and `final_ref`. Other fields record the earlier read they
+are named for: each receipt's `workflows` comparison, `stage`'s
+`releases_before` and `assets_before`, and `promote`'s `observed_preimage`,
+`tag`, `published_assets`, and `anonymous_downloads`, read before the push;
+`latest_release_id` is read after the final pass. Two gaps remain, and the
+threat model above covers both: the window between the last read before a write
+and the write itself, since GitHub offers no conditional publication, and the
+window after the final pass, which the receipt's `observed_at` dates.
 
 `stage`, `publish`, and `promote` run only in the dispatched
 `fork-release-publish.yml` workflow on `main`. Outside it they refuse unless
@@ -546,54 +557,51 @@ an asset a competing writer uploaded meanwhile is left alone and judged by the
 final pass. That pass reads the assets before both release records, so a draft
 published while its bytes are verified is not recorded as staged: the run
 refuses, or fails after an upload it made. A rerun of a complete stage writes
-nothing. After a `stage`
-run whose outcome is unknown, read the draft and its assets back with
-`observe`, run locally, which writes nothing and is not blocked by a workflow
-change on `main`. Run `stage` again when `observe` shows the draft with assets
-missing, or the complete draft, which still needs the passing draft receipt
-that only `stage` issues, and only once `main`'s workflow files match the
-candidate's again; the rerun verifies the assets that already match without
-uploading them. When `observe` shows no release for the tag and the receipt
-records no draft-creation write, run `stage` again, likewise once the workflow
-files match: it creates the draft. A draft-creation write without a release ID
-(`sent` or `unknown`) may have applied while the listing lags, so one empty
-`observe` does not prove that no draft exists. A run that left no receipt at
-all (SIGKILL) may have sent that write too, so treat it the same way. Recover
-gives the wait, the second read, and the way out when a second draft names
-the tag. When the receipt
-reports a created draft (with a release ID) that the listing did not show,
-wait until `observe` shows that draft before staging again: staging while it
-is invisible creates a second draft.
+nothing. After a `stage` run whose outcome is unknown, read the draft and its
+assets back with `observe`, run locally, which writes nothing and is not
+blocked by a workflow change on `main`. Run `stage` again when `observe` shows
+the draft with assets missing, or the complete draft, which still needs the
+passing draft receipt that only `stage` issues, and only once `main`'s workflow
+files match the candidate's again; the rerun verifies the assets that already
+match without uploading them. When `observe` shows no release for the tag and
+the receipt records no draft-creation write, run `stage` again, likewise once
+the workflow files match: it creates the draft. A draft-creation write without
+a release ID (`sent` or `unknown`) may have applied while the listing lags, so
+one empty `observe` does not prove that no draft exists. A run that left no
+receipt at all (SIGKILL) may have sent that write too, so treat it the same
+way. Recover gives the wait, the second read, and the way out when a second
+draft names the tag. When the receipt reports a created draft (with a release
+ID) that the listing did not show, wait until `observe` shows that draft before
+staging again: staging while it is invisible creates a second draft.
 
 `publish` requires that exactly the receipted release names the tag. It reads
 the release at its own endpoint and in the releases listing to decide whether
 an earlier run published it. When the listing names the release in another
 state than its endpoint (as when one of them lags), `publish` refuses before
 any check that only a write needs, and its next action is to dispatch again
-once `observe` shows the same state at both. When the release is still a
-draft, `publish` checks the workflow files, then reads its assets, the draft at
-both places (each record checked in full: its tag name, that it is no
-prerelease, and its target), then the tag, and sends the publication update
-only when they are exactly the draft receipt's. GitHub's answer to the update
-is checked the same way: one that shows a draft, a prerelease, or another tag
-name fails the run. When an earlier run already published it, `publish` writes
-nothing
-and verifies it instead; a published release that differs from the draft
-receipt refuses. Either way it reads back that the release is published
-with the receipted assets, at both records, that the tag peels to the
-candidate, and that
-GitHub's latest release is not this one. The release's own endpoint decides
-whether it is published: when it still shows a draft (or reads as absent) after
-every readback, the run that published ends `unknown` (a stale read of the draft
-and a real return to draft look the same), and a verify-only rerun refuses;
-neither passes, whatever the releases listing shows. That check follows the
-asset check, so a changed release is still returned to draft first. The
-listing is then read back, as the endpoint is, until it shows the release in
-the endpoint's state; one that still disagrees after every readback stops the
-run, named as such.
-When both reads lag together and show a draft as published, no read can tell;
-the public-download receipt and `promote`'s anonymous downloads still fail for
-a draft.
+once `observe` shows the same state at both. When the release is still a draft,
+`publish` checks the workflow files, then reads its assets, the draft at both
+places (each record checked in full: its tag name, that it is no prerelease,
+and its target), then the tag, and sends the publication update only when they
+are exactly the draft receipt's. GitHub's answer to the update is checked the
+same way: one that shows a prerelease or another tag name fails the run, and so
+does one that shows a draft once the release's own endpoint shows it published;
+while the endpoint still shows a draft, the run ends `unknown`, as below. When
+an earlier run already published it, `publish` writes nothing and verifies it
+instead; a published release that differs from the draft receipt refuses.
+Either way it reads back that the release is published with the receipted
+assets, at both records, that the tag peels to the candidate, and that GitHub's
+latest release is not this one. The release's own endpoint decides whether it
+is published: when it still shows a draft (or reads as absent) after every
+readback, the run that published ends `unknown` (a stale read of the draft and
+a real return to draft look the same), and a verify-only rerun refuses; neither
+passes, whatever the releases listing shows. That check follows the asset
+check, so a changed release is still returned to draft first. The listing is
+then read back, as the endpoint is, until it shows the release in the
+endpoint's state; one that still disagrees after every readback stops the run,
+named as such. When both reads lag together and show a draft as published, no
+read can tell; the public-download receipt and `promote`'s anonymous downloads
+still fail for a draft.
 
 An asset window remains, and the repository owner has accepted it on the
 basis of the threat model above. GitHub offers no conditional publication, so
@@ -698,21 +706,20 @@ ref reads back. It then reads the ref once more, last; one that a competing
 writer moved during those checks ends the run `fail`, and a failed read of it
 ends `unknown` after a push this run applied, `refused` otherwise. An asset
 lost or a tag changed before the push withholds it (`refused`, nothing
-written). An asset that is missing or
-differs, or a tag that differs, after the push ends the run `fail`, never
-`pass`, with `refs/heads/latest-stable` already naming the release, and names
-the repair in Recover. A download that gets a 404 counts as a
-missing asset. A failed read there (no answer, or an HTTP 408, 429, or 5xx) ends
-it `unknown` after a push this run applied, and `refused` after one that Git
-reported up to date, since nothing was written. Another contradiction found
-after the push, such as a second release naming the tag, also ends `fail`,
-with its own next action. None of these sends another write. A run that finds
-the ref already promoted checks the assets once, before its verification. A
-window remains after the last check, and the repository owner has accepted it
-on the basis of the threat model above: an asset deleted later breaks fresh
-installs through the stable catalog, and nothing in the publisher sees it until
-a `promote` rerun for this release or an ordinary download fails, or an
-`observe` shows it. Recover gives the repair.
+written). An asset that is missing or differs, or a tag that differs, after the
+push ends the run `fail`, never `pass`, with `refs/heads/latest-stable` already
+naming the release, and names the repair in Recover. A download that gets a 404
+counts as a missing asset. A failed read there (no answer, or an HTTP 408, 429,
+or 5xx) ends it `unknown` after a push this run applied, and `refused` after
+one that Git reported up to date, since nothing was written. Another
+contradiction found after the push, such as a second release naming the tag,
+also ends `fail`, with its own next action. None of these sends another write.
+A run that finds the ref already promoted checks the assets once, before its
+verification. A window remains after the last check, and the repository owner
+has accepted it on the basis of the threat model above: an asset deleted later
+breaks fresh installs through the stable catalog, and nothing in the publisher
+sees it until a `promote` rerun for this release or an ordinary download fails,
+or an `observe` shows it. Recover gives the repair.
 
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
 429 response, a 2xx response with an unreadable body, or a draft creation
@@ -834,13 +841,12 @@ release of the version's tag (drafts included) with its assets and, as
 `endpoint`, the same release read at its own endpoint (`null` when it reads as
 absent there), the tag, and GitHub's latest release, and writes nothing. With
 `--publication-state` it prints the builder's publication-state record, and
-refuses when more than one
-release names the tag. That record is what a real `construct` consumes: the
-release-run holder runs `observe --publication-state` locally, under the
-repository's own account, immediately before construction; no workflow runs
-it. After `stage` creates a draft, the record shows its release ID, so a
-renewed construction refuses until the builder can bind existing identities
-(#69).
+refuses when more than one release names the tag. That record is what a real
+`construct` consumes: the release-run holder runs `observe --publication-state`
+locally, under the repository's own account, immediately before construction;
+no workflow runs it. After `stage` creates a draft, the record shows its
+release ID, so a renewed construction refuses until the builder can bind
+existing identities (#69).
 
 ### Workflow
 
