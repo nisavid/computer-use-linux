@@ -241,7 +241,9 @@ class Stub:
                     def update(fault):
                         release = stub.releases[release_id]
                         stub.last_update = request
-                        if request.get("draft") is False and release["draft"]:
+                        if request.get("draft") is True:
+                            release["draft"] = True  # a published release goes back to draft; its tag stays
+                        elif request.get("draft") is False and release["draft"]:
                             release["draft"] = False
                             if release["tag_name"] not in stub.tags:
                                 stub.tags[release["tag_name"]] = {"sha": release["target_commitish"],
@@ -249,7 +251,7 @@ class Stub:
                             if request.get("make_latest", "true") == "true":
                                 stub.latest_id = release_id
                         return 200, stub.release_json(release_id), "json"
-                    result = stub.apply("publish", update)
+                    result = stub.apply("unpublish" if request.get("draft") is True else "publish", update)
                     return result if len(result) == 3 else (*result, "json")
                 match = re.fullmatch(rf"{repo}/releases/(\d+)/assets", path)
                 if match:
@@ -1581,20 +1583,18 @@ class PublishTest(PublisherCase):
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
     def tag_changing_while_publish_verifies(self, change):
-        """Run `change` once publish has verified the draft's assets, before its write."""
-        original = self.publisher.receipted_release
+        """Run `change` during publish's checks, after its first read of the tag and before it reads the tag again."""
+        original = self.publisher.require_workflows_match
 
-        def verified_then_changed(gh, manifest, release_id, draft):
-            result = original(gh, manifest, release_id, draft=draft)
-            if draft:
-                change()
-            return result
-        return unittest.mock.patch.object(self.publisher, "receipted_release", verified_then_changed)
+        def checked_then_changed(workflows, candidate):
+            original(workflows, candidate)
+            change()
+        return unittest.mock.patch.object(self.publisher, "require_workflows_match", checked_then_changed)
 
     def test_a_tag_that_appears_while_publish_verifies_a_tagless_draft_refuses_the_write(self):
         with self.tag_changing_while_publish_verifies(lambda: self.annotate("d" * 40)):
             receipt, stderr = self.publish(expect=2)
-        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed while publish verified the draft: "
+        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed during publish's checks: "
                                  "it reads as d{40} \\(tag\\), not None")
         self.assertIn("keeping the new tag means running stage again", receipt["next_action"])
         self.assertEqual(self.effects(receipt), [])
@@ -1607,11 +1607,107 @@ class PublishTest(PublisherCase):
         draft = self.save(staged, "draft-tagged.json")
         with self.tag_changing_while_publish_verifies(lambda: self.annotate("b" * 40)):
             receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(draft))
-        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed while publish verified the draft: "
+        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed during publish's checks: "
                                  "it reads as b{40} \\(tag\\), not a{40} \\(tag\\)")
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
+    def swap_asset(self):
+        """Replace the bytes of one of the draft's assets, as a writer with access could."""
+        name = sorted(self.fixture.assets())[0]
+        (asset_id,) = [a for a in self.stub.releases[self.release_id]["assets"] if self.stub.assets[a]["name"] == name]
+        self.stub.assets[asset_id]["data"] = b"swapped"
+        self.stub.assets[asset_id]["digest"] = None
+
+    def test_the_draft_assets_are_the_last_read_before_the_publication_write(self):
+        original, reads = self.publisher.GitHub.tag, []
+
+        def tag_then_swap(instance, tag):
+            result = original(instance, tag)
+            reads.append(tag)
+            if len(reads) == 2:  # the tag read just before the write: a change after it is still caught
+                self.swap_asset()
+            return result
+        with unittest.mock.patch.object(self.publisher.GitHub, "tag", tag_then_swap):
+            receipt, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, "differs from the manifest")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
+    def test_assets_changed_during_publication_return_the_release_to_draft(self):
+        self.stub.before["publish"] = lambda stub: self.swap_asset()
+        receipt, stderr = self.publish(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "after publication, the release's assets differ from the draft receipt")
+        self.assertRegex(stderr, "it is a draft again")
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+        self.assertEqual(self.stub.count("unpublish"), 1)
+        self.assertIs(self.stub.last_update.get("draft"), True)
+        self.assertEqual(set(self.stub.last_update), {"draft"})
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+        self.assertIn("promotion is withheld", receipt["next_action"])
+        self.assertNotIn("tag_object", receipt["identities"])
+
+    def test_a_rejected_revert_ends_unknown_and_names_the_manual_draft(self):
+        self.stub.before["publish"] = lambda stub: self.swap_asset()
+        self.stub.faults["unpublish"] = (422, {"message": "rejected"})
+        receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "returning it to draft was rejected")
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "rejected")])
+        self.assertFalse(self.stub.releases[self.release_id]["draft"])
+        self.assertIn("Make the release a draft again by hand", receipt["next_action"])
+        self.assertIn("promotion is withheld", receipt["next_action"])
+
+    def test_a_revert_with_an_unknown_outcome_is_read_back(self):
+        self.stub.before["publish"] = lambda stub: self.swap_asset()
+        self.stub.faults["unpublish"] = "drop-before"  # not applied, and no answer
+        receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "still reads as published")
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "unknown")])
+        self.assertEqual(self.stub.count("unpublish"), 1)
+        self.assertIn("Make the release a draft again by hand", receipt["next_action"])
+        self.assertFalse(self.stub.releases[self.release_id]["draft"])
+
+    def test_an_applied_revert_whose_answer_is_lost_is_contained(self):
+        self.stub.before["publish"] = lambda stub: self.swap_asset()
+        self.stub.faults["unpublish"] = "drop-after"  # applied, but no answer
+        receipt, stderr = self.publish(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "it is a draft again")
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "unknown"),
+                                                 ("revert-to-draft-readback", "visible")])
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+        self.assertEqual(self.stub.count("unpublish"), 1)
+
+    def test_an_interrupted_revert_ends_unknown_and_names_the_manual_draft(self):
+        self.stub.before["publish"] = lambda stub: self.swap_asset()
+        original = self.publisher.GitHub.update_release
+
+        def interrupted_revert(instance, release_id, payload):
+            if payload.get("draft") is True:
+                raise KeyboardInterrupt()
+            return original(instance, release_id, payload)
+        with unittest.mock.patch.object(self.publisher.GitHub, "update_release", interrupted_revert):
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "interrupted while returning it to draft")
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "sent")])
+        self.assertIn("Make the release a draft again by hand", receipt["next_action"])
+
+    def test_a_verify_only_rerun_that_finds_other_assets_writes_nothing_and_names_the_manual_draft(self):
+        receipt, _ = self.publish()
+        self.swap_asset()
+        receipt, stderr = self.publish(expect=2)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertRegex(stderr, "the release's assets differ from the draft receipt")
+        self.assertEqual(self.effects(receipt), [("publish", "already-published")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+        self.assertFalse(self.stub.releases[self.release_id]["draft"])
+        self.assertIn("Make the release a draft again by hand", receipt["next_action"])
 
     def test_the_tag_staging_recorded_is_the_tag_publication_records(self):
         self.annotate("a" * 40)

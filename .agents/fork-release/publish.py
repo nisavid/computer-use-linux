@@ -831,8 +831,8 @@ def verify_release_assets(gh, release_id, manifest):
     return present, sorted(set(expected) - set(present))
 
 
-def receipted_release(gh, manifest, release_id, draft):
-    """Require that exactly the receipted release names the tag, in the given state, with every approved asset."""
+def receipted_listing(gh, manifest, release_id, draft):
+    """Require that exactly the receipted release names the tag, in the given state; return it."""
     tag = tag_name(manifest)
     releases = gh.releases_for_tag(tag)
     ids = [release.get("id") for release in releases]
@@ -841,9 +841,28 @@ def receipted_release(gh, manifest, release_id, draft):
             "docs/agents/release-unit.md).")
     release = releases[0]
     check_release(release, manifest, draft=draft)
+    return release
+
+
+def receipted_release(gh, manifest, release_id, draft):
+    """Require that exactly the receipted release names the tag, in the given state, with every approved asset."""
+    release = receipted_listing(gh, manifest, release_id, draft)
     present, missing = verify_release_assets(gh, release_id, manifest)
     require(not missing, f"release {release_id} lacks {missing}", "Stage the missing assets first.")
     return release, present
+
+
+def receipted_assets_differ(gh, manifest, release_id, receipted):
+    """Return None when the release holds exactly the receipted assets, else (why, local detail)."""
+    try:
+        present, missing = verify_release_assets(gh, release_id, manifest)
+    except Stop as stop:
+        return str(stop), stop.detail
+    if missing:
+        return f"it lacks {missing}", None
+    if [describe_asset(present[name]) for name in sorted(present)] != receipted:
+        return "its assets are not the ones the draft receipt records", None
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -1101,16 +1120,11 @@ def publish(ctx, record, gh, args):
         # An earlier run published this release; verify it, write nothing.
         record.effect("publish", release_id=release_id, outcome="already-published")
     else:
-        _, before = receipted_release(gh, manifest, release_id, draft=True)
-        require([describe_asset(before[name]) for name in sorted(before)] == receipted,
-                f"draft {release_id} no longer holds the receipted assets", "Stage again and requalify the draft.")
         require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
-        # Read the tag again just before the write: one that appeared or moved while the draft was verified is not the
-        # tag the checks above allowed. A tag that changes after this read and before the write is not seen until the
-        # readback below, since the provider offers no conditional publication.
+        # Read the tag again: one that appeared or moved during these checks is not the tag they allowed.
         current_tag = gh.tag(tag)
         if current_tag != observed_tag:
-            refuse(f"tag {tag} changed while publish verified the draft: it reads as {describe_tag(current_tag)}, "
+            refuse(f"tag {tag} changed during publish's checks: it reads as {describe_tag(current_tag)}, "
                    f"not {describe_tag(observed_tag)}",
                    "Read the tag back with `observe` and reconcile it before publishing again. When the draft "
                    "receipt records no tag, keeping the new tag means running stage again so that a new draft "
@@ -1120,6 +1134,12 @@ def publish(ctx, record, gh, args):
         if draft.get("tag") is None and observed_tag is not None:
             refuse(f"the draft receipt records no tag, but tag {tag} now exists as {describe_tag(observed_tag)}",
                    "Reconcile the tag, then run stage again so that a new draft receipt records it.")
+        # The draft and its assets are the last read before the write. The provider offers no conditional publication,
+        # so a change after this read and before the write is seen only by the readback below, which returns the
+        # release to draft when its assets differ.
+        _, before = receipted_release(gh, manifest, release_id, draft=True)
+        require([describe_asset(before[name]) for name in sorted(before)] == receipted,
+                f"draft {release_id} no longer holds the receipted assets", "Stage again and requalify the draft.")
         entry = record.write("publish", release_id=release_id)
         try:
             gh.update_release(release_id, {"draft": False, "make_latest": "false"})
@@ -1141,12 +1161,18 @@ def publish(ctx, record, gh, args):
     failed = "refused" if already else "fail"
     readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is False)
     try:
-        _, after = receipted_release(gh, manifest, release_id, draft=False)
+        receipted_listing(gh, manifest, release_id, draft=False)
     except Stop as stop:
         raise Stop(failed, f"after publication: {stop}", stop.next_action) from None
-    if [describe_asset(after[name]) for name in sorted(after)] != receipted:
-        raise Stop(failed, "the published release's assets are not the receipted draft's assets",
-                   "Reconcile the exposed assets; publication must keep the draft's assets unchanged.")
+    difference = receipted_assets_differ(gh, manifest, release_id, receipted)
+    if difference is not None:
+        why, detail = difference
+        if already:
+            # A verify-only rerun writes nothing: the containment write belongs to the run that published.
+            raise Stop("refused", f"the release's assets differ from the draft receipt: {why}", MAKE_DRAFT_BY_HAND,
+                       detail)
+        return_to_draft(gh, record, release_id, f"after publication, the release's assets differ from the draft "
+                        f"receipt: {why}", detail)
     observed_tag = readback(lambda: gh.tag(tag), lambda value: value is not None)
     if observed_tag is None or observed_tag["commit"] != candidate:
         raise Stop(failed, f"after publication, tag {tag} reads as {observed_tag}, not the candidate {candidate}",
@@ -1169,6 +1195,43 @@ def publish(ctx, record, gh, args):
                    "receipt, whatever workflow changes main has taken meanwhile. If no other release exists, "
                    "escalate for a recorded maintainer decision; promotion is withheld until then.")
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
+
+
+MAKE_DRAFT_BY_HAND = ("Make the release a draft again by hand, outside the publisher, then reconcile its assets with "
+                      "the draft receipt; promotion is withheld.")
+
+
+def return_to_draft(gh, record, release_id, why, detail):
+    """Contain a published release whose assets differ from the draft receipt: set it back to draft, then stop.
+
+    This is the one write the publisher makes to undo another. It changes only the release's draft state: it deletes
+    nothing and touches no tag or asset. It ends `fail` once a readback shows the draft, and `unknown` otherwise.
+    """
+    entry = record.write("revert-to-draft", release_id=release_id)
+    try:
+        gh.update_release(release_id, {"draft": True})
+        entry["outcome"] = "applied"
+    except (KeyboardInterrupt, Interrupted):
+        raise Stop("unknown", f"{why}; the run was interrupted while returning it to draft", MAKE_DRAFT_BY_HAND,
+                   detail) from None
+    except UnknownOutcome as error:
+        entry.update(outcome="unknown", error=str(error))
+    except ApiError as error:
+        entry.update(outcome="rejected", error=str(error))
+        raise Stop("unknown", f"{why}; returning it to draft was rejected", MAKE_DRAFT_BY_HAND, detail) from None
+    try:
+        observed = readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is True)
+    except ApiError as error:
+        raise Stop("unknown", f"{why}; reading the release back after returning it to draft failed: {error}",
+                   MAKE_DRAFT_BY_HAND, detail) from None
+    if not observed or observed.get("draft") is not True:
+        raise Stop("unknown", f"{why}; after returning it to draft, the release still reads as published",
+                   MAKE_DRAFT_BY_HAND, detail)
+    if entry["outcome"] == "unknown":
+        record.effect("revert-to-draft-readback", release_id=release_id, outcome="visible")
+    raise Stop("fail", f"{why}; it is a draft again", "Reconcile the draft's assets with the draft receipt (the "
+               "publisher never deletes or replaces an asset), then stage again and requalify before publishing; "
+               "promotion is withheld.", detail)
 
 
 # --------------------------------------------------------------------------
