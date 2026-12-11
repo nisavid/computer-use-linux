@@ -773,6 +773,17 @@ def describe_tag(observed):
     return f"{observed['tag_object']} ({observed['tag_object_type']})" if observed else None
 
 
+def require_unchanged_tag(gh, tag, observed, operation, next_action):
+    """Read the tag again as the last read before a write; refuse one that appeared, moved, or changed since `observed`.
+
+    Every identity a receipt binds is read at entry, again just before the write, and once more after it.
+    """
+    current = gh.tag(tag)
+    if current != observed:
+        refuse(f"tag {tag} changed during {operation}'s checks: it reads as {describe_tag(current)}, not "
+               f"{describe_tag(observed)}", next_action)
+
+
 def require_recorded_tag(tag, observed, recorded, source):
     """Refuse a tag whose object or type differs from what an earlier step's receipt recorded.
 
@@ -834,6 +845,9 @@ CONFIRM_PUBLICATION = ("Read the release back before any further write; publish 
                        "an unchanged draft.")
 MAKE_DRAFT_BY_HAND = ("Make the release a draft again by hand, outside the publisher, then reconcile its assets with "
                       "the draft receipt; promotion is withheld.")
+MAY_BE_PUBLIC = ("The release may be public with changed assets. Read it back now: if it is published, make it a draft "
+                 "by hand, outside the publisher, then reconcile its assets with the draft receipt; if it is a draft, "
+                 "reconcile its assets before publishing again. Promotion is withheld.")
 
 
 def verify_release_assets(gh, release_id, manifest):
@@ -856,8 +870,31 @@ def verify_release_assets(gh, release_id, manifest):
     return present, sorted(set(expected) - set(present))
 
 
-def receipted_listing(gh, manifest, release_id, draft):
-    """Require that exactly the receipted release names the tag, in the given state; return it."""
+STATE_DISAGREES = ("The release's own endpoint and the releases listing disagree on its state, as when one of them "
+                   "lags: read the release back with `observe`, and dispatch publish again once they agree.")
+UNREAD = object()  # no read of the release's own endpoint accompanies the listing
+
+
+def release_state(release):
+    """How one read shows the release: absent, a draft, or published."""
+    if release is None:
+        return "absent"
+    return {True: "a draft", False: "published"}.get(release.get("draft"), "in no known state")
+
+
+def require_same_state(release_id, endpoint, listed):
+    """Refuse when the release's own endpoint and the releases listing disagree on its state: neither read alone
+    decides whether a release is published."""
+    if release_state(endpoint) != release_state(listed):
+        refuse(f"release {release_id} is {release_state(endpoint)} at its own endpoint but {release_state(listed)} in "
+               "the releases listing", STATE_DISAGREES)
+
+
+def receipted_listing(gh, manifest, release_id, draft, endpoint=UNREAD):
+    """Require that exactly the receipted release names the tag, in the given state; return it.
+
+    Given `endpoint`, the release as its own endpoint shows it, the listing must show the same state.
+    """
     tag = tag_name(manifest)
     releases = gh.releases_for_tag(tag)
     ids = [release.get("id") for release in releases]
@@ -865,6 +902,8 @@ def receipted_listing(gh, manifest, release_id, draft):
             "Reconcile the releases for this tag before continuing (Publisher, Recover, in "
             "docs/agents/release-unit.md).")
     release = releases[0]
+    if endpoint is not UNREAD:
+        require_same_state(release_id, endpoint, release)
     check_release(release, manifest, draft=draft)
     return release
 
@@ -1143,30 +1182,32 @@ def publish(ctx, record, gh, args):
     ]
     observed_tag = check_tag(gh, manifest, record.observations)
     require_recorded_tag(tag, observed_tag, draft.get("tag"), "draft")
-    releases = gh.releases_for_tag(tag)
-    already = len(releases) == 1 and releases[0].get("id") == release_id and releases[0].get("draft") is False
+    # The release's own endpoint and the listing decide together whether an earlier run published it: when the listing
+    # names the release in another state than its endpoint, the run refuses before any check that only a write needs.
+    current = gh.release(release_id)
+    listed = [release for release in gh.releases_for_tag(tag) if release.get("id") == release_id]
+    if listed:
+        require_same_state(release_id, current, listed[0])
+    already = release_state(current) == "published"
     if already:
         # An earlier run published this release; verify it, write nothing.
         record.effect("publish", release_id=release_id, outcome="already-published")
     else:
         require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
         # Read the tag again: one that appeared or moved during these checks is not the tag they allowed.
-        current_tag = gh.tag(tag)
-        if current_tag != observed_tag:
-            refuse(f"tag {tag} changed during publish's checks: it reads as {describe_tag(current_tag)}, "
-                   f"not {describe_tag(observed_tag)}",
-                   "Read the tag back with `observe` and reconcile it before publishing again. When the draft "
-                   "receipt records no tag, keeping the new tag means running stage again so that a new draft "
-                   "receipt records it.")
+        require_unchanged_tag(gh, tag, observed_tag, "publish",
+                              "Read the tag back with `observe` and reconcile it before publishing again. When the "
+                              "draft receipt records no tag, keeping the new tag means running stage again so that a "
+                              "new draft receipt records it.")
         # The write creates the tag only when none exists; it must not adopt one that appeared after staging.
         # (A verify-only rerun cannot tell its own earlier creation from a replacement, so it does not check this.)
         if draft.get("tag") is None and observed_tag is not None:
             refuse(f"the draft receipt records no tag, but tag {tag} now exists as {describe_tag(observed_tag)}",
                    "Reconcile the tag, then run stage again so that a new draft receipt records it.")
-        # The draft and its assets are the last read before the write. The provider offers no conditional publication,
-        # so a change after this read and before the write is seen only by the readback below, which returns the
-        # release to draft when its assets differ.
-        receipted_listing(gh, manifest, release_id, draft=True)
+        # The draft, as its own endpoint and the listing show it, and its assets are the last read before the write.
+        # The provider offers no conditional publication, so a change after this read and before the write is seen
+        # only by the readback below, which returns the release to draft when its assets differ.
+        receipted_listing(gh, manifest, release_id, draft=True, endpoint=gh.release(release_id))
         receipted_assets(gh, manifest, release_id, draft=True, receipted=receipted)
         entry = record.write("publish", release_id=release_id)
         try:
@@ -1178,6 +1219,14 @@ def publish(ctx, record, gh, args):
                                f"publishing release {release_id} has an unknown outcome",
                                "Read the release back before any further write.")
             if not observed or observed.get("draft") is not False:
+                # The release may be published anyway, so the assets are checked as the run that published checks
+                # them; with no acknowledgement this run sends no revert, and a failed read leaves it unknown.
+                try:
+                    receipted_assets(gh, manifest, release_id, draft=True, receipted=receipted)
+                except Stop as stop:
+                    raise Stop("unknown", f"publishing release {release_id} has an unknown outcome, it still reads "
+                               f"as a draft, and its assets differ from the draft receipt: {stop}", MAY_BE_PUBLIC,
+                               stop.detail) from None
                 raise Stop("unknown", f"publishing release {release_id} has an unknown outcome and it still reads "
                            "as a draft", "Read the release back again; publish again only once it is confirmed to "
                            "be an unchanged draft.") from None
@@ -1207,7 +1256,7 @@ def publish(ctx, record, gh, args):
                    f"{'reads as absent' if observed is None else 'still reads as a draft'} at its own endpoint",
                    CONFIRM_PUBLICATION)
     try:
-        receipted_listing(gh, manifest, release_id, draft=False)
+        receipted_listing(gh, manifest, release_id, draft=False, endpoint=observed)
     except Stop as stop:
         raise Stop(failed, f"after publication: {stop}", stop.next_action) from None
     observed_tag = readback(lambda: gh.tag(tag), lambda value: value is not None)
@@ -1467,11 +1516,14 @@ def promote(ctx, record, gh, args):
         # A fast-forward from the observed preimage, leased on that preimage (or, for an absent ref, on its absence):
         # the remote refuses the update if the ref moved, was rewound, was deleted, or appeared since the observation.
         lease = f"--force-with-lease={STABLE_REF}:{observed or ''}"
-        # The assets again, as the last read before the push: one lost since the first check withholds it.
+        # The assets and the tag again, as the last read before the push: one lost or changed since the first check
+        # withholds it.
         try:
             promoted_release_assets(gh, manifest, release_id, tag)
         except Stop as stop:
             raise Stop(stop.status, f"just before the push: {stop}", stop.next_action, stop.detail) from None
+        require_unchanged_tag(gh, tag, observed_tag, "promote",
+                              "Reconcile the tag with the receipts; the publisher never moves or replaces a tag.")
         entry = record.write("push", ref=STABLE_REF, commit=target, preimage=expected_pre)
         result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", lease, remote,
                       f"{target}:{STABLE_REF}"], env)
@@ -1483,21 +1535,13 @@ def promote(ctx, record, gh, args):
             raise Stop("unknown", f"cannot read {STABLE_REF} back after the push: {error}",
                        readback_action("promote"), error.detail) from None
         record.observations["final_ref"] = final
+        entry["outcome"] = outcome = push_outcome(result, target, final)
         if final != target:
-            # Git exits 0 only when the remote took the update: the push applied, and a competing writer moved the ref
-            # after it. A non-zero exit is a refusal only when the porcelain output marks the ref `!` with a
-            # [rejected] or [remote rejected] summary. Any other line ([remote failure] means the remote did not report
-            # the update), or none, may hide an update the remote applied before its answer was lost: unknown.
-            refused = any(fields[0] == "!" and fields[1:2] == [f"{target}:{STABLE_REF}"]
-                          and fields[2:3] and fields[2].startswith(("[rejected]", "[remote rejected]"))
-                          for fields in (line.split("\t") for line in
-                                         result.stdout.decode("utf-8", "replace").splitlines()))
-            entry["outcome"] = "applied" if result.returncode == 0 else "rejected" if refused else "unknown"
-            if result.returncode != 0 and not refused:
+            if outcome == "unknown":
                 raise Stop("unknown", f"the push to {STABLE_REF} exited {result.returncode} without a refusal, and the "
                            f"ref reads {final or 'absent'}", readback_action("promote"),
                            result.stderr.decode("utf-8", "replace"))
-            if result.returncode == 0:
+            if outcome != "rejected":
                 raise Stop("fail", f"{STABLE_REF} reads {final or 'absent'} after the push, not {target}: a "
                            "competing writer", "Reconcile the stable ref; promotion is withheld.")
             if final == expected_pre:
@@ -1508,7 +1552,6 @@ def promote(ctx, record, gh, args):
                        f"{final or 'absent'}, not the observed preimage {observed or 'absent'}",
                        "Observe the ref and obtain authority for its current preimage; the push is not retried.",
                        result.stderr.decode("utf-8", "replace"))
-        entry["outcome"] = "applied"
 
     readback_repo = scratch / "readback.git"
     try:
@@ -1529,8 +1572,14 @@ def promote(ctx, record, gh, args):
                    "Reconcile the stable ref.")
     record.observations["stable_readback"] = {"commit": target, "tree": tree, "parents": parent_list}
     if observed != target:
-        # And once more after the push: the lease covers only the ref, so an asset lost during the push is seen here.
-        # A failed read leaves the run unknown; an asset that is missing or differs fails it.
+        # And once more after the push: the lease covers only the ref, so a tag or an asset changed during the push is
+        # seen here. A failed read leaves the run unknown; a tag that changed, or an asset that is missing or
+        # differs, fails it.
+        current_tag = gh.tag(tag)
+        if current_tag != observed_tag:
+            raise Stop("fail", f"after the push, {STABLE_REF} names the promotion commit, but tag {tag} reads as "
+                       f"{describe_tag(current_tag)}, not the tag object {describe_tag(observed_tag)} that the "
+                       "publication receipt records", RESTORE_PROMOTED_TAG)
         try:
             present, public = promoted_release_assets(gh, manifest, release_id, tag, after_push=True)
         except Stop as stop:
@@ -1540,6 +1589,37 @@ def promote(ctx, record, gh, args):
             "published_assets": [describe_asset(present[name]) for name in sorted(present)],
             "anonymous_downloads": public}
     return "pass", "Record the promotion receipt; the release unit is the stable catalog."
+
+
+RESTORE_PROMOTED_TAG = (
+    f"{STABLE_REF} now names this release, but its tag no longer is the tag object that the publication receipt "
+    "records; promotion is not recorded as passing. Restore that tag object by hand, outside the publisher, then "
+    f"dispatch promote again with the same preimage: it verifies {STABLE_REF} without a write and checks the tag and "
+    f"the assets again. The publisher does not move {STABLE_REF} back.")
+PUSH_REFUSED = ("[rejected]", "[remote rejected]")
+PUSH_APPLIED = (" ", "+", "*")  # Git's porcelain flags for a fast-forward, a forced update, and a new ref
+
+
+def push_outcome(result, target, final):
+    """Classify a promotion push from its porcelain line for `<target>:refs/heads/latest-stable`.
+
+    `=` means the remote already held the target, so this push moved nothing (`already-promoted`); ` `, `+`, or `*` an
+    update the remote applied; `!` with a [rejected] or [remote rejected] summary a refusal. Any other `!` line
+    ([remote failure] means the remote did not report the update), or none, may hide an update the remote applied
+    before its answer was lost: the exit status decides only then, and a non-zero exit is unknown unless the ref reads
+    back as the target.
+    """
+    line = None
+    for fields in (text.split("\t") for text in result.stdout.decode("utf-8", "replace").splitlines()):
+        if len(fields) >= 3 and fields[1] == f"{target}:{STABLE_REF}":
+            line = fields
+    if line is not None and line[0] == "=":
+        return "already-promoted"
+    if line is not None and line[0] in PUSH_APPLIED:
+        return "applied"
+    if line is not None and line[0] == "!" and line[2].startswith(PUSH_REFUSED):
+        return "rejected"
+    return "applied" if result.returncode == 0 or final == target else "unknown"
 
 
 REPAIR_PROMOTED_RELEASE = (
@@ -1726,7 +1806,7 @@ def main(argv=None):
     operation = OPERATIONS[args.command]
     record = Record(args.command, operation.kind, args)
     message = detail = None
-    previous = signal.signal(signal.SIGTERM, raise_interrupted)
+    handlers = {signal.SIGTERM: signal.signal(signal.SIGTERM, raise_interrupted)}
     try:
         try:
             # Cleanup runs inside the interruption boundary: a signal during it still ends in a receipt.
@@ -1759,7 +1839,19 @@ def main(argv=None):
             detail = str(error)
             next_action = readback_action(args.command)
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        # The run's outcome is decided: from here until its receipt is written and reported, SIGTERM and SIGINT are
+        # ignored, so a cancellation cannot end the run without a receipt or change the outcome it records.
+        handlers[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        return finish(args, record, status, next_action, message, detail)
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
+def finish(args, record, status, next_action, message, detail):
+    """Write the run's receipt and report it; return the exit code for its status."""
     if message:
         record.observations["result"] = message
         # A refusal after this run's first write is a failed operation, not a clean refusal.
@@ -1768,7 +1860,12 @@ def main(argv=None):
     receipt = record.receipt(status, next_action)
     text = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if args.receipt_out:
-        Path(args.receipt_out).write_text(text, encoding="utf-8")
+        try:
+            Path(args.receipt_out).write_text(text, encoding="utf-8")
+        except OSError as error:  # no traceback: name the type; the text reaches only a local terminal
+            print(f"fork-release publish: the receipt could not be written: {type(error).__name__}", file=sys.stderr)
+            if not in_actions():
+                print(str(error), file=sys.stderr)
     if in_actions():
         print(json.dumps(public_summary(receipt, text), indent=2, sort_keys=True))
         result = receipt["observations"].get("result")  # the redacted message: public-safe by construction

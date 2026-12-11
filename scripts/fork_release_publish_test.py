@@ -26,6 +26,7 @@ import threading
 import unittest
 import unittest.mock
 import urllib.parse
+import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -422,6 +423,11 @@ class PublisherCase(unittest.TestCase):
         path = (directory or self.tmp) / f"{kind}-{route or 'unit'}-{self.receipt_count}.json"
         path.write_text(json.dumps(record))
         return path
+
+    def actions(self):
+        """Run as the dispatched workflow would."""
+        return unittest.mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true",
+                                                     "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF})
 
     def run_cli(self, *args):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -943,10 +949,6 @@ class PublicLogTest(PublisherCase):
     """In Actions, the log and the receipt hold no provider body, command stderr, or host path."""
 
     MARKER = "PRIVATE-MARKER"
-
-    def actions(self):
-        return unittest.mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true",
-                                                     "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF})
 
     def assert_public(self, output):
         for where in ("stdout", "stderr", "text"):
@@ -1960,8 +1962,208 @@ class PublishTest(PublisherCase):
         with self.direct_read_shows_a_draft(always=True):
             receipt, stderr = self.publish(expect=2)
         self.assertEqual(receipt["status"], "refused")
+        self.assertRegex(stderr, "release [0-9]+ is a draft at its own endpoint but published in the releases listing")
+        self.assertEqual(receipt["next_action"], self.publisher.STATE_DISAGREES)
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 1)
+        # Both reads agree that it is published when the rerun decides; its own endpoint then shows a draft (a
+        # competing return to draft that the listing has not caught up with) through every readback.
+        original, reads = self.publisher.GitHub.release, []
+
+        def published_then_draft(instance, release_id):
+            reads.append(release_id)
+            value = original(instance, release_id)
+            return value | {"draft": True} if len(reads) > 1 and value is not None else value
+        with unittest.mock.patch.object(self.publisher.GitHub, "release", published_then_draft):
+            receipt, stderr = self.publish(expect=2)
+        self.assertEqual(receipt["status"], "refused")
         self.assertRegex(stderr, self.DIRECT_DRAFT)
         self.assertEqual(self.effects(receipt), [("publish", "already-published")])
+        self.assertEqual(self.stub.count("publish"), 1)
+
+    def test_a_listing_that_lags_after_publication_is_named_as_disagreeing(self):
+        with self.listing_shows(draft=True):
+            receipt, stderr = self.publish(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "after publication: release [0-9]+ is published at its own endpoint but a draft in "
+                                 "the releases listing")
+        self.assertEqual(receipt["next_action"], self.publisher.STATE_DISAGREES)
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+
+    def listing_shows(self, draft):
+        """Make the releases listing show the receipted release with `draft`, whatever its own endpoint shows."""
+        original = self.publisher.GitHub.releases_for_tag
+
+        def lagging(instance, tag):
+            return [release | {"draft": draft} for release in original(instance, tag)]
+        return unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", lagging)
+
+    def tagged_draft(self):
+        """Stage again once the tag exists, so that the draft receipt records it."""
+        self.annotate("a" * 40)
+        staged, _ = self.stage()
+        return self.save(staged, "draft-tagged.json")
+
+    def test_a_rerun_whose_listing_still_shows_a_draft_refuses_on_the_release_state(self):
+        # The release's own endpoint and the listing decide together: a listing that lags behind an earlier
+        # publication neither sends the publication write again nor refuses for a pending write's reasons.
+        tagged = self.tagged_draft()
+        self.publish(receipts=self.publish_receipts(tagged))
+        writes = self.stub.count("publish")
+        for label, draft, workflows in (("a tagged draft receipt", tagged, False),
+                                        ("a tagless draft receipt", self.draft, False),
+                                        ("a workflow change on main", tagged, True)):
+            with self.subTest(label):
+                if workflows:
+                    change_workflows(self, self.fixture.repo)
+                with self.listing_shows(draft=True):
+                    receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(draft))
+                self.assertEqual(receipt["status"], "refused")
+                self.assertRegex(stderr, "release [0-9]+ is published at its own endpoint but a draft in the releases "
+                                         "listing")
+                self.assertNotRegex(stderr, "records no tag|carries other")
+                self.assertEqual(receipt["next_action"], self.publisher.STATE_DISAGREES)
+                self.assertEqual(self.effects(receipt), [])
+                self.assertEqual(self.stub.count("publish"), writes)
+
+    def test_a_draft_that_the_listing_shows_as_published_refuses_before_the_write(self):
+        with self.listing_shows(draft=False):
+            receipt, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, "release [0-9]+ is a draft at its own endpoint but published in the releases listing")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
+    def test_the_release_s_own_endpoint_is_part_of_the_last_read_before_the_write(self):
+        # Both reads show the draft when the run decides to write; an earlier run publishes it before the last read,
+        # and the listing keeps lagging. The endpoint, read again, withholds a second publication write.
+        tagged = self.tagged_draft()
+        self.publish(receipts=self.publish_receipts(tagged))
+        original, reads = self.publisher.GitHub.release, []
+
+        def first_read_lags(instance, release_id):
+            reads.append(release_id)
+            value = original(instance, release_id)
+            return value | {"draft": True} if len(reads) == 1 and value is not None else value
+        with self.listing_shows(draft=True), \
+                unittest.mock.patch.object(self.publisher.GitHub, "release", first_read_lags):
+            receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(tagged))
+        self.assertRegex(stderr, "release [0-9]+ is published at its own endpoint but a draft in the releases listing")
+        self.assertEqual(receipt["next_action"], self.publisher.STATE_DISAGREES)
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 1)
+
+    def unresolved_publication(self, swap=True):
+        """The publication update applies and its answer is lost; the release's own endpoint keeps showing a draft."""
+        if swap:  # a writer in the owner-accepted window, between the last read and the update
+            self.stub.before["publish"] = lambda stub: self.swap_asset()
+        self.stub.faults["publish"] = "drop-after"
+        return self.direct_read_shows_a_draft()
+
+    def test_an_unresolved_publication_with_changed_assets_says_it_may_be_public(self):
+        with self.unresolved_publication():
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "has an unknown outcome, it still reads as a draft, and its assets differ from the "
+                                 "draft receipt")
+        self.assertEqual(receipt["next_action"], self.publisher.MAY_BE_PUBLIC)
+        self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+        self.assertFalse(self.stub.releases[self.release_id]["draft"])  # published, with the changed asset
+
+    def test_an_unresolved_publication_with_its_receipted_assets_keeps_its_next_action(self):
+        with self.unresolved_publication(swap=False):
+            receipt, stderr = self.publish(expect=4)
+        self.assertRegex(stderr, "has an unknown outcome and it still reads as a draft")
+        self.assertEqual(receipt["next_action"], "Read the release back again; publish again only once it is "
+                                                 "confirmed to be an unchanged draft.")
+        self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_an_unresolved_publication_whose_asset_read_fails_stays_unknown(self):
+        original = self.publisher.GitHub.release_assets
+
+        def failing(instance, release_id):
+            if "publish" in self.stub.calls:
+                raise self.publisher.ApiError("GET", f"releases/{release_id}/assets", 502)
+            return original(instance, release_id)
+        with self.unresolved_publication(), \
+                unittest.mock.patch.object(self.publisher.GitHub, "release_assets", failing):
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "returned HTTP 502")
+        self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_a_signal_while_the_receipt_is_written_still_leaves_it(self):
+        # Once the run has its outcome, SIGTERM and SIGINT are ignored until the receipt is written: the run exits by
+        # its status, never by the signal, and the receipt records that status. Each case runs in a child process,
+        # since a signal that is not ignored would end this one.
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            for where in ("serializing", "writing"):
+                with self.subTest(signal=signum.name, where=where):
+                    self.stub.releases[self.release_id]["draft"] = True  # each case publishes the staged draft
+                    self.stub.tags.pop(TAG, None)
+                    out = self.tmp / f"publish-receipt-{signum.name}-{where}.json"
+                    args = ["publish", *self.common(), "--receipt-out", out]
+                    for path in self.publish_receipts(self.draft):
+                        args += ["--receipt", path]
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", DeprecationWarning)  # the stub serves from a thread
+                        pid = os.fork()
+                    if pid == 0:
+                        code = 99
+                        try:
+                            self.signal_in_child(signum, where)
+                            code = self.publisher.main([str(arg) for arg in args])
+                        finally:
+                            os._exit(code)
+                    _, status = os.waitpid(pid, 0)
+                    self.assertFalse(os.WIFSIGNALED(status), "the signal ended the run before its receipt")
+                    self.assertEqual(os.WEXITSTATUS(status), 0)
+                    self.assertEqual(json.loads(out.read_text())["status"], "pass")
+
+    def signal_in_child(self, signum, where):
+        """In a forked child: send `signum` to this process while main serializes or writes the receipt."""
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        if where == "serializing":
+            original = self.publisher.Record.receipt
+
+            def receipt(record, *args, **kwargs):
+                os.kill(os.getpid(), signum)
+                return original(record, *args, **kwargs)
+            self.publisher.Record.receipt = receipt
+        else:
+            original_write = Path.write_text
+
+            def write_text(path, *args, **kwargs):
+                if path.name.startswith("publish-receipt-"):
+                    os.kill(os.getpid(), signum)
+                return original_write(path, *args, **kwargs)
+            Path.write_text = write_text
+
+    def test_a_receipt_that_cannot_be_written_ends_without_a_traceback(self):
+        original = Path.write_text
+
+        def full(path, *args, **kwargs):
+            if path.name == "publish-receipt-full.json":
+                raise OSError(28, "No space left on device")
+            return original(path, *args, **kwargs)
+        args = ["publish", *self.common(), "--receipt-out", self.tmp / "publish-receipt-full.json"]
+        for path in self.publish_receipts(self.draft):
+            args += ["--receipt", path]
+        with unittest.mock.patch.object(Path, "write_text", full), self.actions():
+            status, stdout, stderr = self.run_cli(*args)
+        self.assertEqual(status, 0)
+        self.assertIn("fork-release publish: the receipt could not be written: OSError", stderr)
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("No space left", stderr + stdout)
+        self.assertEqual(json.loads(stdout)["status"], "pass")
+        self.assertEqual(self.stub.count("publish"), 1)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
     def test_changed_assets_are_contained_first_whatever_the_direct_read_shows(self):
         self.stub.before["publish"] = lambda stub: self.swap_asset()
@@ -2033,7 +2235,8 @@ class PublishTest(PublisherCase):
 
     def test_an_unknown_publication_whose_readback_fails_stays_unknown(self):
         self.stub.faults["publish"] = "drop-after"
-        self.stub.faults["get-release"] = True
+        # Reads of the release fail from the write on; the run read it before the write to decide its path.
+        self.stub.before["publish"] = lambda stub: stub.faults.__setitem__("get-release", True)
         receipt, stderr = self.publish(expect=4)
         self.assertEqual(receipt["status"], "unknown")
         self.assertRegex(stderr, "reading it back failed")
@@ -2613,6 +2816,117 @@ class PromoteTest(PublisherCase):
         self.assertRegex(stderr, "after the push, .* but the releases naming")
         self.assertRegex(receipt["next_action"], "^Reconcile the releases for this tag")
 
+    def annotate(self, sha, commit=None):
+        """Point the version's tag at an annotated tag object `sha` that peels to `commit` (the candidate)."""
+        self.stub.tags[TAG] = {"sha": sha, "type": "tag"}
+        self.stub.annotated[sha] = {"sha": commit or self.fixture.candidate, "type": "commit"}
+
+    def tag_changes(self):
+        """Ways a writer with contents write could change the version's tag: none is the tag the receipts record."""
+        self.stub.commits.add("c" * 40)
+        return (("replaced at the same commit", lambda: self.annotate("b" * 40)),
+                ("moved to another commit", lambda: self.stub.tags.__setitem__(TAG, {"sha": "c" * 40,
+                                                                                     "type": "commit"})),
+                ("deleted", lambda: self.stub.tags.pop(TAG)))
+
+    def test_a_tag_changed_during_promote_s_checks_withholds_the_push(self):
+        recorded = dict(self.stub.tags[TAG])
+        for label, change in self.tag_changes():
+            with self.subTest(label):
+                previous = self.seed_stable(f"preimage {label}")
+                original = self.publisher.GitHub.latest_release_id
+
+                def change_after_entry(instance):  # after the entry checks, before the last read
+                    change()
+                    return original(instance)
+                try:
+                    with unittest.mock.patch.object(self.publisher.GitHub, "latest_release_id", change_after_entry):
+                        receipt, stderr = self.promote(preimage=previous, expect=2)
+                finally:
+                    self.stub.tags[TAG] = dict(recorded)
+                self.assertEqual(receipt["status"], "refused")
+                self.assertRegex(stderr, f"tag {re.escape(TAG)} changed during promote's checks")
+                self.assertEqual(receipt["next_action"], "Reconcile the tag with the receipts; the publisher never "
+                                                         "moves or replaces a tag.")
+                self.assertEqual(self.effects(receipt), [])
+                self.assertEqual(self.pushes, [])
+                self.assertEqual(self.stable(), previous)
+
+    def test_a_tag_changed_during_the_push_fails_the_promotion(self):
+        recorded = dict(self.stub.tags[TAG])
+        for label, change in self.tag_changes():
+            with self.subTest(label):
+                previous = self.seed_stable(f"preimage {label}")
+                self.pushes.clear()
+                try:
+                    with self.lose_asset_during_the_push(change):
+                        receipt, stderr = self.promote(preimage=previous, expect=3)
+                finally:
+                    self.stub.tags[TAG] = dict(recorded)
+                self.assertEqual(receipt["status"], "fail")
+                self.assertRegex(stderr, f"after the push, {re.escape(self.publisher.STABLE_REF)} names the promotion "
+                                         f"commit, but tag {re.escape(TAG)} reads as")
+                self.assertEqual(receipt["next_action"], self.publisher.RESTORE_PROMOTED_TAG)
+                self.assertEqual(self.effects(receipt), [("push", "applied")])
+                self.assertEqual(len(self.pushes), 1)
+        # Once the tag object is restored by hand, a rerun with the same preimage verifies without a write.
+        receipt, _ = self.promote(preimage=previous)
+        self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_a_failed_tag_read_after_the_push_is_unknown(self):
+        previous = self.seed_stable()
+        original = self.publisher.GitHub.tag
+
+        def failing(instance, tag):
+            if self.pushes:
+                raise self.publisher.ApiError("GET", "git/ref/tags/x", 502)
+            return original(instance, tag)
+        with unittest.mock.patch.object(self.publisher.GitHub, "tag", failing):
+            receipt, stderr = self.promote(preimage=previous, expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+
+    def competitor_pushes_the_same_commit(self, then=None):
+        """Another writer delivers the identical promotion commit with an ordinary fast-forward just before
+        promote's push; with `then`, it moves the ref again after that push."""
+        pushing = self.publisher.GIT
+
+        def push(command, env):
+            if "push" not in command:
+                return pushing(command, env)
+            work, refspec = command[command.index("-C") + 1], command[-1]
+            subprocess.run(["git", "-C", work, "push", "--quiet", str(self.remote), refspec], env=env, check=True,
+                           capture_output=True)
+            result = pushing(command, env)
+            if then:
+                then()
+            return result
+        return unittest.mock.patch.object(self.publisher, "GIT", push)
+
+    def push_entry(self, receipt):
+        (entry,) = [entry for entry in receipt["observations"]["effects"] if entry["action"] == "push"]
+        return entry
+
+    def test_a_push_that_git_reports_up_to_date_records_no_write(self):
+        previous = self.seed_stable()
+        with self.competitor_pushes_the_same_commit():
+            receipt, _ = self.promote(preimage=previous)
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
+        self.assertEqual(self.push_entry(receipt)["exit"], 0)
+        self.assertIn("stable_readback", receipt["observations"])
+        self.assertIn("assets_after_push", receipt["observations"])
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_an_up_to_date_push_then_moved_by_a_competitor_fails_without_a_write(self):
+        previous = self.seed_stable()
+        with self.competitor_pushes_the_same_commit(lambda: self.seed_stable("competitor after the push")):
+            receipt, stderr = self.promote(preimage=previous, expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "a competing writer")
+        self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
+
     def push_reporting_failure(self, apply, move=False, summary=None):
         """A push that exits non-zero without a refusal: it may apply first (a lost answer), then a competitor moves.
 
@@ -2868,6 +3182,50 @@ class WorkflowTest(unittest.TestCase):
                         else:
                             self.assertEqual(result.returncode, 1, result.stderr)
                             self.assertTrue(calls.read_text().startswith("run download 1 "))
+
+    def test_the_runner_hands_every_input_to_the_publisher(self):
+        script = ROOT / ".agents/fork-release/run-in-actions.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "bin").mkdir()
+            argv = tmp / "publisher-argv"
+            # A fake gh: the unit download writes the archive, an earlier run's lookup names a completed publisher run
+            # on main, and its receipt download writes one file. Nothing reaches GitHub.
+            gh = tmp / "bin" / "gh"
+            gh.write_text('#!/bin/sh\n'
+                          'case "$1 $2" in\n'
+                          '  "run download")\n'
+                          '    while [ "$#" -gt 0 ]; do [ "$1" = --dir ] && dir=$2; shift; done\n'
+                          '    mkdir -p "$dir"; : > "$dir/release-unit.tar"; : > "$dir/receipt.json" ;;\n'
+                          '  "api repos/"*) echo ".github/workflows/fork-release-publish.yml main completed" ;;\n'
+                          '  *) exit 1 ;;\n'
+                          'esac\n')
+            # A fake python3 records the publisher's argv, one argument per line, and writes nothing.
+            python = tmp / "bin" / "python3"
+            python.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{argv}"\n')
+            for fake in (gh, python):
+                fake.chmod(0o755)
+            digests = ["d" * 64, "e" * 64]
+            base = {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": str(tmp),
+                    "GITHUB_REPOSITORY": OWNER_REPO, "UNIT_RUN_ID": "1", "UNIT_ARTIFACT": "unit",
+                    "MANIFEST_SHA256": "a" * 64, "RECEIPT_SHA256": ",".join(digests), "RECEIPT_RUNS": "7 8"}
+            work = tmp / "fork-release"
+            common = ["--unit-archive", f"{work}/unit-artifact/release-unit.tar", "--manifest-sha256", "a" * 64,
+                      "--receipt-dir", f"{work}/unit-artifact", "--receipt-dir", f"{work}/receipts",
+                      "--receipt-sha256", digests[0], "--receipt-sha256", digests[1]]
+            publisher = str(script.parent / "publish.py")
+            cases = [("check", "promote", [publisher, "check", "--operation", "promote", *common]),
+                     ("run", "promote", [publisher, "promote", *common, "--stable-preimage", "f" * 40,
+                                         "--receipt-out", f"{work}/out/promote-receipt.json"]),
+                     ("run", "publish", [publisher, "publish", *common,
+                                         "--receipt-out", f"{work}/out/publish-receipt.json"])]
+            for mode, step, expected in cases:
+                with self.subTest(mode=mode, step=step):
+                    argv.unlink(missing_ok=True)
+                    env = base | {"STEP": step} | ({"STABLE_PREIMAGE": "f" * 40} if step == "promote" else {})
+                    result = subprocess.run(["bash", str(script), mode], env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(argv.read_text().splitlines(), expected)
 
     def test_upstream_crate_and_npm_publishers_stay_guarded(self):
         blocks = jobs((WORKFLOWS / "ci.yml").read_text())

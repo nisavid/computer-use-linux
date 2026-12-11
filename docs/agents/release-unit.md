@@ -489,6 +489,11 @@ They also refuse a tag whose object or type differs from the one the draft
 receipt (for `publish`) or the publication receipt (for `promote`) records;
 `publish` checks this again after its write, so a tag replaced at the same
 candidate during publication fails the run and is not recorded as passing.
+`promote` reads the tag again as its last read before the push, beside the
+assets, and refuses (nothing written) if it differs from its first read in any
+way: replaced, moved, or deleted. It reads the tag once more after the push; a
+tag that differs there ends the run `fail` with `refs/heads/latest-stable`
+already naming the release, and Recover gives the repair.
 When the draft receipt records no tag, the `publish` write creates it, and
 `publish` refuses to write if a tag has appeared since staging: reconcile the
 tag, then run `stage` again so that a new draft receipt records it. After its
@@ -535,22 +540,28 @@ reports a created draft (with a release ID) that the listing did not show,
 wait until `observe` shows that draft before staging again: staging while it
 is invisible creates a second draft.
 
-`publish` requires that exactly the receipted release names the tag. When it
-is still a draft, `publish` checks the workflow files and the tag, reads the
-draft and its assets last, and sends the publication update only when they are
-exactly the draft receipt's. When an earlier run already published it, `publish` writes
-nothing and verifies it instead; a published release that differs from the
-draft receipt refuses. Either way it reads back that the release is published
+`publish` requires that exactly the receipted release names the tag. It reads
+the release at its own endpoint and in the releases listing to decide whether
+an earlier run published it. When the listing names the release in another
+state than its endpoint (as when one of them lags), `publish` refuses before
+any check that only a write needs, and its next action is to dispatch again
+once the two agree. When the release is still a draft, `publish` checks the
+workflow files and the tag, reads the draft at both places and its assets last,
+and sends the publication update only when they are exactly the draft
+receipt's. When an earlier run already published it, `publish` writes nothing
+and verifies it instead; a published release that differs from the draft
+receipt refuses. Either way it reads back that the release is published
 with the receipted assets, that the tag peels to the candidate, and that
 GitHub's latest release is not this one. The release's own endpoint decides
 whether it is published: when it still shows a draft (or reads as absent) after
 every readback, the run that published ends `unknown` (a stale read of the draft
 and a real return to draft look the same), and a verify-only rerun refuses;
 neither passes, whatever the releases listing shows. That check follows the
-asset check, so a changed release is still returned to draft first. When both
-reads lag together and show a draft as published, no read can tell; the
-public-download receipt and `promote`'s anonymous downloads still fail for a
-draft.
+asset check, so a changed release is still returned to draft first. A listing
+that then disagrees with the endpoint also stops the run, named as such.
+When both reads lag together and show a draft as published, no read can tell;
+the public-download receipt and `promote`'s anonymous downloads still fail for
+a draft.
 
 An asset window remains, and the repository owner has accepted it. GitHub
 offers no conditional publication, so an asset added, replaced, or removed
@@ -570,12 +581,21 @@ Only a revert that GitHub acknowledged, then read back as a draft, ends
 then shows a draft, since the release was a draft before publication too and a
 stale read looks the same), the release reads as absent, or the run is
 interrupted while sending it or reading it back, the run ends `unknown`, and its
-next action says to make the release a draft by hand, then reconcile. Three
+next action says to make the release a draft by hand, then reconcile. Four
 exits make no revert, or lose its next action: an interruption between the
 update and the revert, and a failed read of the release or its assets before
 the revert, each end `unknown` without a revert;
 an interruption while the publisher removes its scratch files, even after a
-revert, ends `unknown`. All three name the usual readback next action. A
+revert, ends `unknown`. All three name the usual readback next action. The
+fourth is an update whose answer was lost while the release's own endpoint
+still shows a draft after every readback: it ends `unknown` and sends no
+revert, since that read cannot tell a stale read from an update never applied.
+It still checks the assets against the draft receipt. When they match, its
+next action is to read the release back and publish again only once it is
+confirmed to be an unchanged draft. When they differ, its next action says
+that the release may be public with changed assets: read it back now, and make
+it a draft by hand if it is published, then reconcile its assets with the
+draft receipt. A
 verify-only rerun that then finds the assets differing writes nothing and
 refuses with the make-it-a-draft instruction. `promote` refuses a release that
 is a draft or whose assets are incomplete or differ from the manifest; for a
@@ -605,30 +625,38 @@ lease is empty (`--force-with-lease=refs/heads/latest-stable:`), so the ref
 must still be absent. The update is still a fast-forward, so a branch rule
 that forbids non-fast-forward updates does not block it. The lease makes the
 remote refuse the push if the ref moved, was rewound to an ancestor of the
-preimage, was deleted, or appeared after the observation. A refused push ends
-`fail` with the result "ref moved": `promote` reads the ref back, records it,
-and never sends the push again. A push counts as refused only when Git's
-porcelain output marks the ref `!` with the summary `[rejected]` or
-`[remote rejected]`. A push that exits non-zero without such a line (with
-another `!` summary, such as `[remote failure]`, which means the remote did not
-report the update, or with none), while the ref reads as anything but the
-promotion commit, ends `unknown`: its answer may have been lost after the
-remote applied the update. A push that Git acknowledged is recorded as `applied`
-even when the ref then reads as another commit; that run ends `fail` too,
-because a competing writer moved the ref after the push. This is the publisher's
-only lease, and it never forces an unleased update. When the ref already is the
+preimage, was deleted, or appeared after the observation. `promote` reads the
+ref back after the push, records it, and never sends the push again. Git's
+porcelain line for the ref decides what the push did. The flag `=` means the
+remote already held the promotion commit (another writer delivered the same
+commit first), so the push is recorded as the no-write `already-promoted`; a
+fast-forward, forced, or new-ref flag records `applied`; `!` with the summary
+`[rejected]` or `[remote rejected]` records a refusal. A refused push ends
+`fail`. When the ref then reads as anything but the observed preimage, the
+result is "ref moved". When it still holds the preimage, as when a branch rule
+or a hook refused the update, the result says that the push was not applied,
+and `promote` may be dispatched again once the cause is resolved. A push that
+exits non-zero without such a line (with another `!` summary, such as
+`[remote failure]`, which means the remote did not report the update, or with
+none), while the ref reads as anything but the promotion commit, ends
+`unknown`: its answer may have been lost after the remote applied the update.
+A push that Git reports as applied or up to date ends `fail` when the ref then
+reads as another commit, because a competing writer moved it; one that Git
+acknowledged is still recorded as `applied`. This is the publisher's only
+lease, and it never forces an unleased update. When the ref already is the
 promotion commit derived from the authorized preimage, `promote` writes nothing.
 It reads back the ref, its tree, and its parents, and the receipt binds
 `promotion_commit` with the authorized and observed preimages.
 
-The lease covers only the ref, not the release's assets, and anyone who can edit
-the repository's releases can delete or replace an asset at any time. So
-`promote` checks the release and the anonymous downloads three times when it
-pushes: first, again as the last read before the push, and once more after the
-ref reads back. An asset lost before the push withholds it (`refused`, nothing
-written). An asset that is missing or differs after the push ends the run
-`fail`, never `pass`, with `refs/heads/latest-stable` already naming the
-release, and names the repair below. A download that gets a 404 counts as a
+The lease covers only the ref, not the release's assets or its tag, and anyone
+who can edit the repository's releases can delete or replace an asset at any
+time. So `promote` checks the release, the anonymous downloads, and the tag
+three times when it pushes: first, again as the last read before the push, and
+once more after the ref reads back. An asset lost or a tag changed before the
+push withholds it (`refused`, nothing written). An asset that is missing or
+differs, or a tag that differs, after the push ends the run `fail`, never
+`pass`, with `refs/heads/latest-stable` already naming the release, and names
+the repair in Recover. A download that gets a 404 counts as a
 missing asset. A failed read there (no answer, or an HTTP 408, 429, or 5xx) ends
 it `unknown`. Another contradiction found after the push, such as a second
 release naming the tag, also ends `fail`, with its own next action. None of
@@ -648,14 +676,18 @@ with status `unknown`. A failed or unreadable read after a write also ends
 unexpected error still ends with a receipt (`unknown` once a write has been
 sent, `refused` before) and a message that names only the error's type. SIGTERM (an Actions cancellation or timeout) and an
 interrupt also stop the run with a receipt: `unknown` once a write has been
-sent, `refused` before. SIGKILL leaves no receipt; the destination itself is
-then the only record. `observe` reads the release, tag, and assets; it does not
-read `refs/heads/latest-stable`.
+sent, `refused` before. Once the run has its outcome, it ignores both signals
+until its receipt is written and reported, so a signal then changes nothing it
+records. A receipt that cannot be written (a full disk, for example) is named
+by the error's type, and the run still exits with its status. SIGKILL leaves no
+receipt; the destination itself is then the only record. `observe` reads the
+release, tag, and assets; it does not read `refs/heads/latest-stable`.
 
 Each run writes one receipt of kind `draft`, `publication`, or `promotion` to
 `--receipt-out`. `observations.effects` lists every write and its outcome
 (`sent`, `applied`, `unknown`, `visible`, `rejected`, or the no-write
-`already-published`, `already-promoted`, and `present-before-write`). `pass`,
+`already-published`, `already-promoted`, and `present-before-write`;
+`already-promoted` also records a push that Git reports up to date). `pass`,
 `refused` (nothing written), `fail` (written, or the readback contradicts the
 intent), and `unknown` exit 0, 2, 3, and 4. The draft receipt binds the
 release ID, the tag if one exists, and each asset's provider ID, size, state,
@@ -949,13 +981,20 @@ the manifest's bytes from the retained release unit (same name, same bytes, so
 the manifest's digest still holds), then dispatch `promote` again with the same
 preimage: it verifies the ref without a write and checks the assets again. An
 asset that cannot be restored with those bytes needs a recorded maintainer
-decision; the publisher never moves the stable ref back.
+decision; the publisher never moves the stable ref back. A `promote` that
+failed after its push because the tag no longer is the tag object that the
+publication receipt records needs that tag object restored by hand, outside the
+publisher; then dispatch `promote` again with the same preimage, which
+verifies the ref without a write and checks the tag and the assets again.
 After an unknown push, read the ref back with `git ls-remote` and compare it with the
 authorized preimage and the derived promotion commit. When it is one of the
 two and the authority for that preimage still holds, retry by dispatching
 `promote` again with the same preimage: a ref that already is the derived
 promotion commit is verified without a write. After a "ref moved" result, read the ref
-and obtain authority for its current preimage before promoting again. A
+and obtain authority for its current preimage before promoting again. After a
+refused push that left the ref at its preimage (a branch rule or a hook refused
+the update), resolve that cause, then dispatch `promote` again with the same
+preimage. A
 workflow change on `main` after publication needs no recovery: `publish`'s
 readback and `promote` record it and proceed. A catalog tree that holds workflow files needs a new
 unit.
