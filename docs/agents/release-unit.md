@@ -553,27 +553,33 @@ to bind existing identities (#69).
 `stage` refuses a published release, a prerelease, a draft for another source,
 two releases for the tag, an unapproved asset, an incomplete (`starter`)
 upload, and any asset whose provider digest, size, or retrieved bytes differ
-from the manifest. Before each upload it reads the draft and its assets again;
-an asset a competing writer uploaded meanwhile is left alone and judged by the
-final pass. That pass reads the assets before both release records, so a draft
-published while its bytes are verified is not recorded as staged: the run
-refuses, or fails after an upload it made. A rerun of a complete stage writes
-nothing. After a `stage` run whose outcome is unknown, read the draft and its
-assets back with `observe`, run locally, which writes nothing and is not
-blocked by a workflow change on `main`. Run `stage` again when `observe` shows
-the draft with assets missing, or the complete draft, which still needs the
-passing draft receipt that only `stage` issues, and only once `main`'s workflow
-files match the candidate's again; the rerun verifies the assets that already
-match without uploading them. When `observe` shows no release for the tag and
-the receipt records no draft-creation write, run `stage` again, likewise once
-the workflow files match: it creates the draft. A draft-creation write without
-a release ID (`sent` or `unknown`) may have applied while the listing lags, so
-one empty `observe` does not prove that no draft exists. A run that left no
-receipt at all (SIGKILL) may have sent that write too, so treat it the same
-way. Recover gives the wait, the second read, and the way out when a second
-draft names the tag. When the receipt reports a created draft (with a release
-ID) that the listing did not show, wait until `observe` shows that draft before
-staging again: staging while it is invisible creates a second draft.
+from the manifest. Before each upload it reads the draft's assets again,
+leaving alone an asset a competing writer uploaded meanwhile for the final pass
+to judge, and then reads the draft itself, as the last read before the upload.
+There is no conditional upload, so a release published after that read can
+still receive the asset. When a release this run uploaded to reads as
+published, the run fails and its next action is to make the release a draft by
+hand and reconcile its assets; staging cannot repair it, and the publisher
+never unpublishes a release it did not publish. That pass reads the assets
+before both release records, so a draft published while its bytes are verified
+is not recorded as staged: the run refuses, or fails after an upload it made. A
+rerun of a complete stage writes nothing. After a `stage` run whose outcome is
+unknown, read the draft and its assets back with `observe`, run locally, which
+writes nothing and is not blocked by a workflow change on `main`. Run `stage`
+again when `observe` shows the draft with assets missing, or the complete
+draft, which still needs the passing draft receipt that only `stage` issues,
+and only once `main`'s workflow files match the candidate's again; the rerun
+verifies the assets that already match without uploading them. When `observe`
+shows no release for the tag and the receipt records no draft-creation write,
+run `stage` again, likewise once the workflow files match: it creates the
+draft. A draft-creation write without a release ID (`sent` or `unknown`) may
+have applied while the listing lags, so one empty `observe` does not prove that
+no draft exists. A run that left no receipt at all (SIGKILL) may have sent that
+write too, so treat it the same way. Recover gives the wait, the second read,
+and the way out when a second draft names the tag. When the receipt reports a
+created draft (with a release ID) that the listing did not show, wait until
+`observe` shows that draft before staging again: staging while it is invisible
+creates a second draft.
 
 `publish` requires that exactly the receipted release names the tag. It reads
 the release at its own endpoint and in the releases listing to decide whether

@@ -873,6 +873,9 @@ def state_disagrees(operation):
     """The next action when the two release reads disagree: the operation that met it runs again."""
     return STATE_DISAGREES.format(operation=operation)
 
+PUBLISHED_DURING_STAGING = ("The release was published during staging and may hold an asset this run uploaded: "
+                            "read it back with `observe`, make it a draft by hand, then reconcile its assets with the "
+                            "manifest; promotion is withheld.")
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
                       "docs/agents/release-unit.md).")
 DOWNLOAD_WITHHELD = ("Promotion is withheld until ordinary public download works; record a failed public-download "
@@ -885,6 +888,20 @@ def release_state(release):
     if release is None:
         return "absent"
     return {True: "a draft", False: "published"}.get(release.get("draft"), "in no known state")
+
+
+def wrote_upload(record):
+    """Whether this run may have uploaded an asset."""
+    return any(entry.get("action") == "upload" and entry.get("outcome") in Record.WROTE
+               for entry in record.observations["effects"])
+
+
+def reads_published(snapshot, release_id):
+    """Whether either record of a pass shows the release published."""
+    reads = [] if isinstance(snapshot.endpoint, Failed) else [snapshot.endpoint]
+    if not isinstance(snapshot.listing, Failed):
+        reads += [release for release in snapshot.listing if release.get("id") == release_id]
+    return any(release_state(read) == "published" for read in reads)
 
 
 def require_same_state(release_id, endpoint, listed, operation):
@@ -1251,15 +1268,21 @@ def stage(ctx, record, gh, args):
     record.observations["assets_before"] = sorted(present)
     expected = expected_assets(manifest)
     for name in missing:
-        # Read the release again just before writing. It must still be a draft, and an asset of this name that a
-        # competing writer uploaded meanwhile is left alone; the final readback judges its bytes.
-        current = gh.release(release_id)
-        require(current is not None, f"draft {release_id} disappeared during staging")
-        check_release(current, manifest, True, release_id)
+        # An asset of this name that a competing writer uploaded meanwhile is left alone; the final pass judges it.
         if any(asset.get("name") == name for asset in gh.release_assets(release_id)):
             record.effect("upload", name=name, outcome="present-before-write")
             continue
         data = (unit / name).read_bytes()
+        # The release is read last, just before the upload, and must still be a draft. There is no conditional
+        # upload: a publication between this read and the upload is seen only by the final pass.
+        current = gh.release(release_id)
+        require(current is not None, f"draft {release_id} disappeared during staging")
+        try:
+            check_release(current, manifest, True, release_id)
+        except Stop as stop:
+            if wrote_upload(record) and release_state(current) == "published":
+                raise Stop(stop.status, str(stop), PUBLISHED_DURING_STAGING, stop.detail) from None
+            raise
         entry = record.write("upload", name=name)
         try:
             gh.upload_asset(release_id, name, data, CONTENT_TYPES[expected[name]["role"]])
@@ -1290,9 +1313,13 @@ def stage(ctx, record, gh, args):
     # The final pass: the draft receipt's identities and state come from it. A problem after an upload is a failure
     # (`finish` makes a refusal after a write `fail`); a run that wrote nothing refuses.
     final = release_snapshot(gh, manifest, release_id)
+    uploaded = wrote_upload(record)
     for problem in snapshot_problems(final, manifest, release_id, "stage", draft=True).values():
         if isinstance(problem, Stop):
-            raise Stop(problem.status, f"after staging, {problem}", problem.next_action, problem.detail)
+            # This run's upload may have landed on a release published meanwhile: staging cannot repair that.
+            published = uploaded and reads_published(final, release_id)
+            raise Stop(problem.status, f"after staging, {problem}",
+                       PUBLISHED_DURING_STAGING if published else problem.next_action, problem.detail)
         raise problem
     present, _ = final.assets
     record.observations["tag"] = record.identities["tag"] = final.tag
