@@ -1188,6 +1188,21 @@ class OutsideTextTest(PublisherCase):
                 self.stub.faults["create"] = (201, {"id": plant, "tag_name": TAG, "draft": True})
                 _, receipt = self.stage_planted(plant)
                 self.assertEqual(receipt["status"], "unknown")
+            with self.subTest(plant=plant, field="id in the answer to the publication update"):
+                # GitHub's answer to the update is the one release record no read validates before it is judged.
+                self.reset()
+                receipt, _ = self.stage()
+                draft = self.save(receipt, "draft.json")
+                release_id = receipt["identities"]["release_id"]
+                original = self.publisher.GitHub.update_release
+
+                def forged(instance, released, payload):
+                    return original(instance, released, payload) | {"id": plant, "prerelease": True}
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", forged):
+                    _, receipt = self.planted(plant, "publish", receipts=self.publish_receipts(draft))
+                self.assertEqual(receipt["status"], "fail")
+                self.assertEqual(receipt["observations"]["result"], "after publication: GitHub's answer to the "
+                                 f"update shows that release {release_id}'s record names another release ID")
             with self.subTest(plant=plant, field="latest id"):
                 self.reset()
                 receipt, _ = self.stage()
@@ -1196,6 +1211,26 @@ class OutsideTextTest(PublisherCase):
                 self.stub.releases[other]["id"] = plant
                 self.stub.latest_override = other
                 self.planted(plant, "publish", receipts=self.publish_receipts(draft))
+
+    def test_the_release_check_names_only_the_release_it_was_given(self):
+        # `check_release` judges records that no read has validated, so whatever a record holds stays out of its
+        # messages: they name only the validated ID the caller passes.
+        manifest = self.fixture.manifest
+        for plant in PLANTS:
+            for value in (plant, [plant]):
+                for draft in (True, False):
+                    for field in ("id", "tag_name", "prerelease", "draft", "target_commitish"):
+                        if field == "target_commitish" and not draft:
+                            continue  # a published release's target is not judged
+                        record = {"id": 7, "tag_name": TAG, "prerelease": False, "draft": draft,
+                                  "target_commitish": manifest["candidate_commit"], field: value}
+                        with self.subTest(plant=plant, value=type(value).__name__, draft=draft, field=field):
+                            with self.assertRaises(self.publisher.Stop) as raised:
+                                self.publisher.check_release(record, manifest, draft, 7)
+                            for part in (plant, *SECRET_PARTS):
+                                self.assertNotIn(part, str(raised.exception))
+                                self.assertNotIn(part, raised.exception.next_action)
+                            self.assertRegex(str(raised.exception), r"^(release|draft) 7\b")
 
     def test_provider_asset_fields_stay_out(self):
         name = sorted(self.fixture.assets())[0]

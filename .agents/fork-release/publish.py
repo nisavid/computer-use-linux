@@ -792,19 +792,22 @@ def require_recorded_tag(tag, observed, recorded, source):
                "Reconcile the tag with the receipts; the publisher never moves or replaces a tag.")
 
 
-def check_release(release, manifest, draft):
+def check_release(release, manifest, draft, release_id):
+    """Judge one record of the release the caller identified by `release_id`, a validated ID. A record may come from
+    an answer nothing has validated, so messages name only `release_id` and fixed or manifest values."""
     tag = tag_name(manifest)
     candidate = manifest["candidate_commit"]
-    require(release.get("tag_name") == tag, f"release {release.get('id')} names another tag")
-    require(release.get("prerelease") is False, f"release {release.get('id')} is a prerelease")
+    require(release.get("id") == release_id, f"release {release_id}'s record names another release ID")
+    require(release.get("tag_name") == tag, f"release {release_id} names another tag")
+    require(release.get("prerelease") is False, f"release {release_id} is a prerelease")
     if draft:
-        require(release.get("draft") is True, f"release {release.get('id')} for {tag} is already published",
+        require(release.get("draft") is True, f"release {release_id} for {tag} is already published",
                 "Staging changes only a draft; use publish/promote, or reconcile the published release.")
         require(release.get("target_commitish") == candidate,
-                f"draft {release.get('id')} targets another commit than the candidate {candidate}",
+                f"draft {release_id} targets another commit than the candidate {candidate}",
                 "Reconcile the draft: it was staged for another source.")
     else:
-        require(release.get("draft") is False, f"release {release.get('id')} for {tag} is still a draft")
+        require(release.get("draft") is False, f"release {release_id} for {tag} is still a draft")
 
 
 def describe_asset(asset):
@@ -995,12 +998,12 @@ def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipte
                 f"{release_id}", RECONCILE_RELEASES)
         if not isinstance(snapshot.endpoint, Failed):
             require_same_state(release_id, snapshot.endpoint, listed[0], operation)
-        check_release(listed[0], manifest, draft=draft)
+        check_release(listed[0], manifest, draft, release_id)
 
     def endpoint():
         release = read(snapshot.endpoint)
         require(release is not None, f"release {release_id} reads as absent at its own endpoint")
-        check_release(release, manifest, draft=draft)
+        check_release(release, manifest, draft, release_id)
 
     def assets():
         try:
@@ -1184,7 +1187,7 @@ def stage(ctx, record, gh, args):
         release = releases[0]
         require(expected_id is None or release.get("id") == expected_id,
                 f"draft {release.get('id')} is not the manifest's release {expected_id}")
-        check_release(release, manifest, draft=True)
+        check_release(release, manifest, True, release["id"])  # the listing validated the ID
         record.observations["draft"] = "reconciled"
     else:
         require(expected_id is None, f"the manifest binds release {expected_id}, which no longer exists",
@@ -1200,7 +1203,7 @@ def stage(ctx, record, gh, args):
                 raise UnknownOutcome("POST releases returned no valid release ID")
             entry.update(outcome="applied", release_id=api_id(created.get("id")))
             try:  # the answer is the release as GitHub stored it, which no later read can show
-                check_release(created, manifest, draft=True)
+                check_release(created, manifest, True, api_id(created.get("id")))
             except Stop as stop:
                 raise Stop("fail", f"GitHub's answer to draft creation shows that {stop}", stop.next_action) from None
         except UnknownOutcome as error:
@@ -1239,7 +1242,7 @@ def stage(ctx, record, gh, args):
                        "competing writer created another", "Reconcile the competing releases; stage refuses until "
                        "exactly one draft names the tag.")
         release = settled[0]
-        check_release(release, manifest, draft=True)
+        check_release(release, manifest, True, created_id)
         record.observations["draft"] = "created"
     release_id = release["id"]
     record.identities["release_id"] = release_id
@@ -1252,7 +1255,7 @@ def stage(ctx, record, gh, args):
         # competing writer uploaded meanwhile is left alone; the final readback judges its bytes.
         current = gh.release(release_id)
         require(current is not None, f"draft {release_id} disappeared during staging")
-        check_release(current, manifest, draft=True)
+        check_release(current, manifest, True, release_id)
         if any(asset.get("name") == name for asset in gh.release_assets(release_id)):
             record.effect("upload", name=name, outcome="present-before-write")
             continue
@@ -1351,7 +1354,7 @@ def publish(ctx, record, gh, args):
             answer = gh.update_release(release_id, {"draft": False, "make_latest": "false"})
             entry["outcome"] = "applied"
             # The answer is the release as GitHub stored it at the write, which no later read can show.
-            answered = problem_of(lambda: check_release(answer, manifest, draft=False))
+            answered = problem_of(lambda: check_release(answer, manifest, False, release_id))
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
         except ApiError as error:
