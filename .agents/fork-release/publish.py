@@ -1379,6 +1379,9 @@ def publish(ctx, record, gh, args):
         entry = record.write("publish", release_id=release_id)
         try:
             answer = gh.update_release(release_id, {"draft": False, "make_latest": "false"})
+            if api_id(answer.get("id")) is None:
+                # As for the create answer: an answer that names no release does not show the write applied.
+                raise UnknownOutcome("PATCH releases returned no valid release ID")
             entry["outcome"] = "applied"
             # The answer is the release as GitHub stored it at the write, which no later read can show.
             answered = problem_of(lambda: check_release(answer, manifest, False, release_id))

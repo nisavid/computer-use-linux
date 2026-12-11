@@ -591,24 +591,24 @@ once `observe` shows the same state at both. When the release is still a draft,
 places (each record checked in full: its tag name, that it is no prerelease,
 and its target), then the tag, and sends the publication update only when they
 are exactly the draft receipt's. GitHub's answer to the update is checked the
-same way: one that shows a prerelease or another tag name fails the run, and so
-does one that shows a draft once the release's own endpoint shows it published;
-while the endpoint still shows a draft, the run ends `unknown`, as below. When
-an earlier run already published it, `publish` writes nothing and verifies it
-instead; a published release that differs from the draft receipt refuses.
-Either way it reads back that the release is published with the receipted
-assets, at both records, that the tag peels to the candidate, and that GitHub's
-latest release is not this one. The release's own endpoint decides whether it
-is published: when it still shows a draft (or reads as absent) after every
-readback, the run that published ends `unknown` (a stale read of the draft and
-a real return to draft look the same), and a verify-only rerun refuses; neither
-passes, whatever the releases listing shows. That check follows the asset
-check, so a changed release is still returned to draft first. The listing is
-then read back, as the endpoint is, until it shows the release in the
-endpoint's state; one that still disagrees after every readback stops the run,
-named as such. When both reads lag together and show a draft as published, no
-read can tell; the public-download receipt and `promote`'s anonymous downloads
-still fail for a draft.
+same way: one that names another release, shows a prerelease, or shows another
+tag name fails the run, and so does one that shows a draft once the release's
+own endpoint shows it published; while the endpoint still shows a draft, the
+run ends `unknown`, as below. When an earlier run already published it,
+`publish` writes nothing and verifies it instead; a published release that
+differs from the draft receipt refuses. Either way it reads back that the
+release is published with the receipted assets, at both records, that the tag
+peels to the candidate, and that GitHub's latest release is not this one. The
+release's own endpoint decides whether it is published: when it still shows a
+draft (or reads as absent) after every readback, the run that published ends
+`unknown` (a stale read of the draft and a real return to draft look the same),
+and a verify-only rerun refuses; neither passes, whatever the releases listing
+shows. That check follows the asset check, so a changed release is still
+returned to draft first. The listing is then read back, as the endpoint is,
+until it shows the release in the endpoint's state; one that still disagrees
+after every readback stops the run, named as such. When both reads lag together
+and show a draft as published, no read can tell; the public-download receipt
+and `promote`'s anonymous downloads still fail for a draft.
 
 An asset window remains, and the repository owner has accepted it on the
 basis of the threat model above. GitHub offers no conditional publication, so
@@ -729,25 +729,25 @@ sees it until a `promote` rerun for this release or an ordinary download fails,
 or an `observe` shows it. Recover gives the repair.
 
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
-429 response, a 2xx response with an unreadable body, or a draft creation
-whose answer names no valid release ID) is never sent again
+429 response, a 2xx response with an unreadable body, or a draft creation or
+publication update whose answer names no valid release ID) is never sent again
 in the same run. The publisher reads the destination back: when the effect is
 visible it continues; otherwise, or when the readback itself fails, it stops
 with status `unknown`. A failed or unreadable read after a write also ends
 `unknown`; `fail` is kept for a readback that contradicts the intent. Any other
 unexpected error still ends with a receipt (`unknown` once a write has been
-sent, `refused` before) and a message that names only the error's type.
-SIGTERM (an Actions cancellation or timeout) and an interrupt also stop the run
-with a receipt, even when one arrives while the run records its outcome:
-`unknown` once a write has been sent, `refused` before. Once the outcome is
-recorded, the run ignores both signals until its receipt is written and
-reported, so a signal then changes nothing it records. A receipt that cannot be
-written (a full disk, for example) is named by the error's type. A run that
-would pass then exits 3, as a failed run does, since its record is
-missing; any other run exits with its status. In the workflow, the upload of a
-missing receipt fails the job. SIGKILL leaves no receipt; the destination
-itself is then the only record. `observe` reads the
-release, tag, and assets; it does not read `refs/heads/latest-stable`.
+sent, `refused` before) and a message that names only the error's type. SIGTERM
+(an Actions cancellation or timeout) and an interrupt also stop the run with a
+receipt, even when one arrives while the run records its outcome: `unknown`
+once a write has been sent, `refused` before. Once the outcome is recorded, the
+run ignores both signals until its receipt is written and reported, so a signal
+then changes nothing it records. A receipt that cannot be written (a full disk,
+for example) is named by the error's type. A run that would pass then exits 3,
+as a failed run does, since its record is missing; any other run exits with its
+status. In the workflow, the upload of a missing receipt fails the job. SIGKILL
+leaves no receipt; the destination itself is then the only record. `observe`
+reads the release, tag, and assets; it does not read
+`refs/heads/latest-stable`.
 
 Each run writes one receipt of kind `draft`, `publication`, or `promotion` to
 `--receipt-out`. `observations.effects` lists every write and its outcome

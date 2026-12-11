@@ -464,6 +464,15 @@ class PublisherCase(unittest.TestCase):
     def stage(self, expect=0, **kwargs):
         return self.operation("stage", receipts=[self.receipt("construction")], expect=expect, **kwargs)
 
+    def reset(self):
+        """Empty the stub GitHub, as a fresh repository with no releases."""
+        stub = self.stub
+        with stub.lock:
+            for store in (stub.releases, stub.assets, stub.tags, stub.annotated, stub.faults, stub.before):
+                store.clear()
+            stub.calls.clear()
+            stub.latest_id = stub.latest_override = stub.reason = stub.loop = None
+
     def publish_receipts(self, draft):
         return [draft, self.receipt("native"), self.receipt("route", route="account_zip"),
                 self.receipt("route", route="catalog")]
@@ -1138,14 +1147,6 @@ class OutsideTextTest(PublisherCase):
     the Actions log, or the summary. The shape check is the second line of defence and cannot catch these.
     """
 
-    def reset(self):
-        stub = self.stub
-        with stub.lock:
-            for store in (stub.releases, stub.assets, stub.tags, stub.annotated, stub.faults, stub.before):
-                store.clear()
-            stub.calls.clear()
-            stub.latest_id = stub.latest_override = stub.reason = stub.loop = None
-
     def planted(self, plant, command, *extra, receipts=(), args=None, env=None, parts=SECRET_PARTS):
         """Run one operation in Actions mode; return (exit status, receipt) once no part of `plant` is anywhere."""
         out = self.tmp / f"planted-{len(list(self.tmp.iterdir()))}.json"
@@ -1242,9 +1243,10 @@ class OutsideTextTest(PublisherCase):
                     return original(instance, released, payload) | {"id": plant, "prerelease": True}
                 with unittest.mock.patch.object(self.publisher.GitHub, "update_release", forged):
                     _, receipt = self.planted(plant, "publish", receipts=self.publish_receipts(draft))
-                self.assertEqual(receipt["status"], "fail")
-                self.assertEqual(receipt["observations"]["result"], "after publication: GitHub's answer to the "
-                                 f"update shows that release {release_id}'s record names another release ID")
+                # An answer with no valid ID does not show the write applied: the readback decides the run.
+                self.assertEqual(receipt["status"], "pass")
+                self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+                self.assertEqual(receipt["identities"]["release_id"], release_id)
             with self.subTest(plant=plant, field="latest id"):
                 self.reset()
                 receipt, _ = self.stage()
@@ -1652,6 +1654,35 @@ class PublishTest(PublisherCase):
         status, _, stderr = self.run_cli("check", "--operation", "promote", *self.common()[6:],
                                          *sum((["--receipt", path] for path in paths), []))
         self.assertEqual(status, 0, stderr)
+
+    def answered(self, fields, expect):
+        """Publish with GitHub's answer to the publication update showing `fields` over the release it stored."""
+        original = self.publisher.GitHub.update_release
+
+        def answer(instance, released, payload):
+            stored = original(instance, released, payload)
+            return {key: value for key, value in stored.items() if key != "id"} | fields
+        with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answer):
+            return self.publish(expect=expect)
+
+    def test_an_answer_naming_another_release_fails_publication(self):
+        receipt, _ = self.answered({"id": self.release_id + 1}, expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertEqual(self.effects(receipt)[0], ("publish", "applied"))
+        self.assertEqual(receipt["observations"]["result"], "after publication: GitHub's answer to the update shows "
+                         f"that release {self.release_id}'s record names another release ID")
+
+    def test_an_answer_with_no_release_id_leaves_the_write_unknown(self):
+        for label, fields in (("missing", {}), ("null", {"id": None}), ("zero", {"id": 0}), ("text", {"id": "101"})):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                self.stub.calls.clear()
+                receipt, _ = self.answered(fields, expect=0)
+                self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+                self.assertEqual(self.stub.count("publish"), 1)  # never resent
+                self.assertEqual(receipt["status"], "pass")  # the readback verified the publication
 
     def test_publish_keeps_the_assets_and_leaves_latest_selection_off(self):
         before = list(self.stub.releases[self.release_id]["assets"])
