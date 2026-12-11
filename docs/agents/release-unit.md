@@ -531,7 +531,14 @@ exactly the draft receipt's. When an earlier run already published it, `publish`
 nothing and verifies it instead; a published release that differs from the
 draft receipt refuses. Either way it reads back that the release is published
 with the receipted assets, that the tag peels to the candidate, and that
-GitHub's latest release is not this one.
+GitHub's latest release is not this one. The release's own endpoint decides
+whether it is published: when it still shows a draft after every readback, the
+run that published ends `unknown` (a stale read of the draft and a real return
+to draft look the same), and a verify-only rerun refuses; neither passes,
+whatever the releases listing shows. That check follows the asset check, so a
+changed release is still returned to draft first. When both reads lag together
+and show a draft as published, no read can tell; the public-download receipt
+and `promote`'s anonymous downloads still fail for a draft.
 
 An asset window remains, and the repository owner has accepted it. GitHub
 offers no conditional publication, so an asset added, replaced, or removed
@@ -588,10 +595,26 @@ that forbids non-fast-forward updates does not block it. The lease makes the
 remote refuse the push if the ref moved, was rewound to an ancestor of the
 preimage, was deleted, or appeared after the observation. A refused push ends
 `fail` with the result "ref moved": `promote` reads the ref back, records it,
-and never sends the push again. This is the publisher's only lease, and it
+and never sends the push again. A push that Git acknowledged is recorded as
+`applied` even when the ref then reads as another commit; that run ends `fail`
+too, because a competing writer moved the ref after the push. This is the publisher's only lease, and it
 never forces an unleased update. When the ref already is the promotion commit
 derived from the authorized preimage, `promote` writes nothing. It reads back the ref, its tree, and its parents, and the receipt
 binds `promotion_commit` with the authorized and observed preimages.
+
+The lease covers only the ref, not the release's assets, and anyone who can
+edit the repository's releases can delete or replace an asset at any time. So
+`promote` checks the release and the anonymous downloads three times when it
+pushes: first, again as the last read before the push, and once more after the
+ref reads back. An asset lost before the push withholds it (`refused`, nothing
+written). An asset that is missing or differs after the push ends the run
+`fail`, never `pass`, with `refs/heads/latest-stable` already naming the
+release; a failed read there ends it `unknown`. Neither sends another write.
+A run that finds the ref already promoted checks the assets once, before its
+verification. A window remains after the last check: an asset deleted later
+breaks fresh installs through the stable catalog, and nothing in the publisher
+sees it until a later `promote` run or an ordinary download fails. Recover
+gives the repair.
 
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
 429 response, a 2xx response with an unreadable body, or a draft creation
@@ -896,6 +919,15 @@ receipt that recorded no tag (the first publication created it), run `stage`
 again and requalify. A
 `publish` that ended `unknown` around the revert, or a rerun that found the
 published assets differing, needs the release made a draft by hand first.
+A `promote` that failed after its push because an asset was missing or
+differed, or a promoted release that later loses an asset, leaves the stable
+catalog naming a release that cannot serve it. Read the release back with
+`observe`. Restore a missing asset by hand, outside the publisher, with exactly
+the manifest's bytes from the retained release unit (same name, same bytes, so
+the manifest's digest still holds), then dispatch `promote` again with the same
+preimage: it verifies the ref without a write and checks the assets again. An
+asset that cannot be restored with those bytes needs a recorded maintainer
+decision; the publisher never moves the stable ref back.
 After an unknown push, read the ref back with `git ls-remote` and compare it with the
 authorized preimage and the derived promotion commit. When it is one of the
 two and the authority for that preimage still holds, retry by dispatching

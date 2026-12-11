@@ -815,6 +815,8 @@ RECONCILE_ASSET = ("Preserve the exposed asset and reconcile it: an upload retry
                    "after reading it back, remove it by hand before staging again.")
 RECONCILE_PUBLISHED = ("Reconcile the published release's assets by hand: stage changes only a draft, and the "
                        "publisher never adds or replaces an asset of a published release; promotion is withheld.")
+CONFIRM_PUBLICATION = ("Read the release back before any further write; publish again only once it is confirmed to be "
+                       "an unchanged draft.")
 MAKE_DRAFT_BY_HAND = ("Make the release a draft again by hand, outside the publisher, then reconcile its assets with "
                       "the draft receipt; promotion is withheld.")
 
@@ -1175,7 +1177,7 @@ def publish(ctx, record, gh, args):
                        "Read the release back and reconcile before publishing again.", error.detail) from None
     # After a write, a state that contradicts it is a failure; on a verify-only rerun, a refusal.
     failed = "refused" if already else "fail"
-    readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is False)
+    observed = readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is False)
     # The assets first: they are read by release ID, so a listing that lags or shows another release cannot keep the
     # run that published from returning a changed release to draft.
     try:
@@ -1187,6 +1189,12 @@ def publish(ctx, record, gh, args):
                        stop.detail) from None
         return_to_draft(gh, record, release_id, f"after publication, the release's assets differ from the draft "
                         f"receipt: {stop}", stop.detail)
+    # The release's own endpoint decides its state: a draft there, after every readback, cannot tell a stale read of
+    # the draft before publication from a real return to draft, whatever the listing shows. A verify-only rerun refuses.
+    if not observed or observed.get("draft") is not False:
+        raise Stop("refused" if already else "unknown",
+                   f"after publication, release {release_id} still reads as a draft at its own endpoint",
+                   CONFIRM_PUBLICATION)
     try:
         receipted_listing(gh, manifest, release_id, draft=False)
     except Stop as stop:
@@ -1397,20 +1405,8 @@ def promote(ctx, record, gh, args):
     published = ctx.receipts[("publication", None)]["identities"]
     require_recorded_tag(tag, observed_tag, {key: published.get(key) for key in ("tag_object", "tag_object_type")},
                          "publication")
-    _, present = receipted_release(gh, manifest, release_id, draft=False)
+    present, public = promoted_release_assets(gh, manifest, release_id, tag)
     record.observations["published_assets"] = [describe_asset(present[name]) for name in sorted(present)]
-    expected = expected_assets(manifest)
-    public = {}
-    for name in sorted(expected):
-        try:
-            status, data = gh.public_bytes(tag, name)
-        except ApiError:
-            status, data = None, b""
-        public[name] = status
-        require(status == 200 and sha256_bytes(data) == expected[name]["sha256"],
-                f"anonymous download of {name} failed or differs (status {status})",
-                "Promotion is withheld until ordinary public download works; record a failed public-download "
-                "receipt and repair the release.")
     record.observations["anonymous_downloads"] = public
     record.observations["latest_release_id"] = gh.latest_release_id()
 
@@ -1460,6 +1456,11 @@ def promote(ctx, record, gh, args):
         # A fast-forward from the observed preimage, leased on that preimage (or, for an absent ref, on its absence):
         # the remote refuses the update if the ref moved, was rewound, was deleted, or appeared since the observation.
         lease = f"--force-with-lease={STABLE_REF}:{observed or ''}"
+        # The assets again, as the last read before the push: one lost since the first check withholds it.
+        try:
+            promoted_release_assets(gh, manifest, release_id, tag)
+        except Stop as stop:
+            raise Stop(stop.status, f"just before the push: {stop}", stop.next_action, stop.detail) from None
         entry = record.write("push", ref=STABLE_REF, commit=target, preimage=expected_pre)
         result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", lease, remote,
                       f"{target}:{STABLE_REF}"], env)
@@ -1472,7 +1473,9 @@ def promote(ctx, record, gh, args):
                        readback_action("promote"), error.detail) from None
         record.observations["final_ref"] = final
         if final != target:
-            entry["outcome"] = "rejected"
+            # Git exits 0 only when the remote took the update: the push applied, and a competing writer moved the ref
+            # after it. Otherwise the remote refused it.
+            entry["outcome"] = "applied" if result.returncode == 0 else "rejected"
             if result.returncode == 0:
                 raise Stop("fail", f"{STABLE_REF} reads {final or 'absent'} after the push, not {target}: a "
                            "competing writer", "Reconcile the stable ref; promotion is withheld.")
@@ -1504,7 +1507,52 @@ def promote(ctx, record, gh, args):
         raise Stop("fail", f"{STABLE_REF} reads back as {fetched} with tree {tree} and parents {parent_list}",
                    "Reconcile the stable ref.")
     record.observations["stable_readback"] = {"commit": target, "tree": tree, "parents": parent_list}
+    if observed != target:
+        # And once more after the push: the lease covers only the ref, so an asset lost during the push is seen here.
+        # A failed read leaves the run unknown; an asset that is missing or differs fails it.
+        try:
+            present, public = promoted_release_assets(gh, manifest, release_id, tag, unreadable_is_unknown=True)
+        except Stop as stop:
+            raise Stop("fail", f"after the push, {STABLE_REF} names the promotion commit, but {stop}",
+                       REPAIR_PROMOTED_RELEASE, stop.detail) from None
+        record.observations["assets_after_push"] = {
+            "published_assets": [describe_asset(present[name]) for name in sorted(present)],
+            "anonymous_downloads": public}
     return "pass", "Record the promotion receipt; the release unit is the stable catalog."
+
+
+REPAIR_PROMOTED_RELEASE = (
+    f"{STABLE_REF} now names this release, but the release no longer serves the manifest's assets; promotion is not "
+    "recorded as passing. Read the release back with `observe`. Restore a missing asset by hand, outside the "
+    "publisher, with exactly the manifest's bytes from the retained release unit, then dispatch promote again with "
+    f"the same preimage: it verifies {STABLE_REF} without a write and checks the assets again. An asset that cannot "
+    "be restored with those bytes needs a recorded maintainer decision (Publisher, Recover, in "
+    "docs/agents/release-unit.md); the publisher does not move the stable ref back.")
+
+
+def promoted_release_assets(gh, manifest, release_id, tag, unreadable_is_unknown=False):
+    """Require the receipted release published with exactly the manifest's assets, each downloading anonymously
+    with the manifest's digest; return (verified assets, download statuses).
+
+    Before any write a failed download counts as a failed check; after one, `unreadable_is_unknown` lets the read
+    failure reach the caller as an `ApiError`, which leaves the run unknown.
+    """
+    _, present = receipted_release(gh, manifest, release_id, draft=False)
+    expected = expected_assets(manifest)
+    public = {}
+    for name in sorted(expected):
+        try:
+            status, data = gh.public_bytes(tag, name)
+        except ApiError:
+            if unreadable_is_unknown:
+                raise
+            status, data = None, b""
+        public[name] = status
+        require(status == 200 and sha256_bytes(data) == expected[name]["sha256"],
+                f"anonymous download of {name} failed or differs (status {status})",
+                "Promotion is withheld until ordinary public download works; record a failed public-download "
+                "receipt and repair the release.")
+    return present, public
 
 
 # --------------------------------------------------------------------------

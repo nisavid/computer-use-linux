@@ -1835,6 +1835,67 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
+    def direct_read_shows_a_draft(self, always=False):
+        """Make the release's own endpoint report a draft: after publication, or (`always`) on every read."""
+        original = self.publisher.GitHub.release
+
+        def direct_draft(instance, release_id):
+            value = original(instance, release_id)
+            if value is not None and (always or "publish" in self.stub.calls):
+                value = value | {"draft": True}
+            return value
+        return unittest.mock.patch.object(self.publisher.GitHub, "release", direct_draft)
+
+    DIRECT_DRAFT = "after publication, release [0-9]+ still reads as a draft at its own endpoint"
+
+    def assert_unresolved_publication(self, receipt, stderr):
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, self.DIRECT_DRAFT)
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertNotEqual(receipt["observations"].get("release_state"), "published")
+        self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_PUBLICATION)
+
+    def test_a_direct_read_that_still_shows_a_draft_leaves_publication_unknown(self):
+        with self.direct_read_shows_a_draft():
+            receipt, stderr = self.publish(expect=4)
+        self.assert_unresolved_publication(receipt, stderr)
+
+    def test_a_competing_return_to_draft_hidden_by_a_lagging_listing_is_not_a_pass(self):
+        original_list, original_update, reverted = (self.publisher.GitHub.releases_for_tag,
+                                                    self.publisher.GitHub.update_release, [])
+
+        def lagging(instance, tag):  # the listing still shows the release as published
+            releases = original_list(instance, tag)
+            return [release | {"draft": False} for release in releases] if reverted else releases
+
+        def update_then_competing_revert(instance, release_id, body):
+            result = original_update(instance, release_id, body)
+            if body.get("draft") is False:
+                self.stub.releases[release_id]["draft"] = True
+                reverted.append(True)
+            return result
+
+        with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", lagging), \
+                unittest.mock.patch.object(self.publisher.GitHub, "update_release", update_then_competing_revert):
+            receipt, stderr = self.publish(expect=4)
+        self.assert_unresolved_publication(receipt, stderr)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
+
+    def test_a_verify_only_rerun_whose_direct_read_shows_a_draft_refuses(self):
+        self.publish()
+        with self.direct_read_shows_a_draft(always=True):
+            receipt, stderr = self.publish(expect=2)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertRegex(stderr, self.DIRECT_DRAFT)
+        self.assertEqual(self.effects(receipt), [("publish", "already-published")])
+
+    def test_changed_assets_are_contained_first_whatever_the_direct_read_shows(self):
+        self.stub.before["publish"] = lambda stub: self.swap_asset()
+        with self.direct_read_shows_a_draft():
+            receipt, stderr = self.publish(expect=3)
+        self.assertRegex(stderr, "it is a draft again")
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+
     def test_a_second_release_after_publication_does_not_skip_the_revert(self):
         def swap_and_compete(stub):
             self.swap_asset()
@@ -2357,6 +2418,104 @@ class PromoteTest(PublisherCase):
         _, stderr = self.promote(expect=2, receipts=self.promote_receipts(public_status="fail"))
         self.assertRegex(stderr, "public-download receipt status is 'fail'")
         self.assertIsNone(self.stable())
+
+    def delete_published_asset(self):
+        """Delete one of the published release's assets, as an authorized writer could at any time."""
+        name = sorted(self.fixture.assets())[0]
+        assets = self.stub.releases[self.release_id]["assets"]
+        (asset_id,) = [a for a in assets if self.stub.assets[a]["name"] == name]
+        assets.remove(asset_id)
+        return name, self.stub.assets.pop(asset_id)["data"]
+
+    def test_an_applied_push_moved_again_by_a_competing_writer_is_recorded_applied(self):
+        previous, moved = self.seed_stable(), []
+        pushing = self.publisher.GIT
+
+        def push_then_move(command, env):
+            result = pushing(command, env)
+            if "push" in command and not moved:
+                moved.append(self.seed_stable("competitor after the push"))
+            return result
+
+        with unittest.mock.patch.object(self.publisher, "GIT", push_then_move):
+            receipt, stderr = self.promote(preimage=previous, expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "a competing writer")
+        (push,) = [entry for entry in receipt["observations"]["effects"] if entry["action"] == "push"]
+        self.assertEqual((push["outcome"], push["exit"]), ("applied", 0))
+        self.assertEqual(receipt["observations"]["final_ref"], moved[0])
+
+    def test_an_asset_lost_just_before_the_push_withholds_it(self):
+        original, observations = self.publisher.remote_ref, []
+
+        def observe_then_lose(remote, env):
+            if not observations:
+                observations.append(self.delete_published_asset())
+            return original(remote, env)
+
+        with unittest.mock.patch.object(self.publisher, "remote_ref", observe_then_lose):
+            receipt, stderr = self.promote(expect=2)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertRegex(stderr, f"just before the push: release {self.release_id} lacks")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.pushes, [])
+        self.assertIsNone(self.stable())
+
+    def lose_asset_during_the_push(self, lose):
+        pushing = self.publisher.GIT
+
+        def push_then_lose(command, env):
+            result = pushing(command, env)
+            if "push" in command:
+                lose()
+            return result
+        return unittest.mock.patch.object(self.publisher, "GIT", push_then_lose)
+
+    def test_an_asset_lost_during_the_push_fails_the_promotion(self):
+        lost = []
+        with self.lose_asset_during_the_push(lambda: lost.append(self.delete_published_asset())):
+            receipt, stderr = self.promote(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, f"after the push, {re.escape(self.publisher.STABLE_REF)} names the promotion commit, "
+                                 f"but release {self.release_id} lacks")
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+        self.assertEqual(self.stable(), self.fixture.manifest["catalog"]["commit"])
+        self.assertEqual(receipt["next_action"], self.publisher.REPAIR_PROMOTED_RELEASE)
+        self.assertNotIn("assets_after_push", receipt["observations"])
+        # A rerun refuses while the asset is missing; restored by hand with the manifest's bytes, it passes.
+        receipt, _ = self.promote(expect=2)
+        self.assertEqual(self.effects(receipt), [])
+        name, data = lost[0]
+        self.stub.add_asset(self.release_id, name, data)
+        receipt, _ = self.promote()
+        self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_a_download_changed_during_the_push_fails_the_promotion(self):
+        name = sorted(self.fixture.assets())[0]
+        with self.lose_asset_during_the_push(lambda: self.stub.faults.__setitem__(f"public:{name}", "corrupt")):
+            receipt, stderr = self.promote(expect=3)
+        self.assertRegex(stderr, f"after the push, .* but anonymous download of {re.escape(name)} failed or differs")
+        self.assertEqual(receipt["next_action"], self.publisher.REPAIR_PROMOTED_RELEASE)
+
+    def test_a_failed_download_read_after_the_push_is_unknown(self):
+        original = self.publisher.GitHub.public_bytes
+
+        def unreadable(instance, tag, name):
+            if self.pushes:
+                raise self.publisher.ApiError("GET", "releases/download", reason="no response")
+            return original(instance, tag, name)
+
+        with unittest.mock.patch.object(self.publisher.GitHub, "public_bytes", unreadable):
+            receipt, _ = self.promote(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+
+    def test_the_assets_are_checked_again_after_an_applied_push(self):
+        receipt, _ = self.promote()
+        self.assertEqual(set(receipt["observations"]["assets_after_push"]["anonymous_downloads"].values()), {200})
+        receipt, _ = self.promote()  # no push, so no check after one
+        self.assertNotIn("assets_after_push", receipt["observations"])
 
     def test_an_unpublished_release_refuses(self):
         self.stub.releases[self.release_id]["draft"] = True
