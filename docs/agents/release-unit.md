@@ -444,6 +444,15 @@ operation publishes a crate or an npm package, sets GitHub latest selection on,
 changes a protection rule, or moves, deletes, or replaces a tag, release, or
 asset.
 
+The publisher's threat model is stated here once. Its checks and read-backs
+exist to make sure that each operation did what it intended, and to show that
+it did. They cover lost responses, listings that lag, stale reads, and
+competing runs or ordinary concurrent edits. They do not defend against
+someone with write access who acts maliciously: that person can change
+releases and refs directly, without the publisher. On that basis, the
+repository owner has accepted the two windows that remain, the asset window
+before publication and the window after promotion, both described below.
+
 `stage`, `publish`, and `promote` run only in the dispatched
 `fork-release-publish.yml` workflow on `main`. Outside it they refuse unless
 every API, upload, and download URL is a loopback test stub, and, for
@@ -566,13 +575,13 @@ When both reads lag together and show a draft as published, no read can tell;
 the public-download receipt and `promote`'s anonymous downloads still fail for
 a draft.
 
-An asset window remains, and the repository owner has accepted it. GitHub
-offers no conditional publication, so an asset added, replaced, or removed
-after the last read of the assets and before the update is published with the
-release.
-Anyone who can edit the repository's releases can do this: the owner, a
-collaborator with push access, or a token or app with contents write. The
-readback after the update detects it. It reads the assets by release ID before
+An asset window remains, and the repository owner has accepted it on the
+basis of the threat model above. GitHub offers no conditional publication, so
+an asset added, replaced, or removed after the last read of the assets and
+before the update is published with the release. Anyone who can edit the
+repository's releases can do this: the owner, a collaborator with push access,
+or a token or app with contents write. The readback after the update detects
+it. It reads the assets by release ID before
 it checks the releases listing, so a listing that lags or shows another release
 does not hide them; it checks every asset's state, size, digest, and bytes
 against the manifest and compares the assets with the draft receipt. The run
@@ -673,7 +682,8 @@ reported up to date, since nothing was written. Another contradiction found
 after the push, such as a second release naming the tag, also ends `fail`,
 with its own next action. None of these sends another write. A run that finds
 the ref already promoted checks the assets once, before its verification. A
-window remains after the last check: an asset deleted later breaks fresh
+window remains after the last check, and the repository owner has accepted it
+on the basis of the threat model above: an asset deleted later breaks fresh
 installs through the stable catalog, and nothing in the publisher sees it until
 a `promote` rerun for this release or an ordinary download fails, or an
 `observe` shows it. Recover gives the repair.
