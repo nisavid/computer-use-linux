@@ -887,11 +887,6 @@ def receipted_assets(gh, manifest, release_id, draft, receipted=None):
     return present
 
 
-def receipted_release(gh, manifest, release_id, draft):
-    """Require that exactly the receipted release names the tag, in the given state, with every approved asset."""
-    return receipted_listing(gh, manifest, release_id, draft), receipted_assets(gh, manifest, release_id, draft)
-
-
 # --------------------------------------------------------------------------
 # Receipts
 
@@ -1208,7 +1203,8 @@ def publish(ctx, record, gh, args):
     # the draft before publication from a real return to draft, whatever the listing shows. A verify-only rerun refuses.
     if not observed or observed.get("draft") is not False:
         raise Stop("refused" if already else "unknown",
-                   f"after publication, release {release_id} still reads as a draft at its own endpoint",
+                   f"after publication, release {release_id} "
+                   f"{'reads as absent' if observed is None else 'still reads as a draft'} at its own endpoint",
                    CONFIRM_PUBLICATION)
     try:
         receipted_listing(gh, manifest, release_id, draft=False)
@@ -1489,8 +1485,15 @@ def promote(ctx, record, gh, args):
         record.observations["final_ref"] = final
         if final != target:
             # Git exits 0 only when the remote took the update: the push applied, and a competing writer moved the ref
-            # after it. Otherwise the remote refused it.
-            entry["outcome"] = "applied" if result.returncode == 0 else "rejected"
+            # after it. A non-zero exit is a refusal only when the porcelain output marks the ref `!`; without that
+            # line the answer may have been lost after the remote applied the update, so the outcome is unknown.
+            refused = any(line.split("\t")[0] == "!" and line.split("\t")[1:2] == [f"{target}:{STABLE_REF}"]
+                          for line in result.stdout.decode("utf-8", "replace").splitlines())
+            entry["outcome"] = "applied" if result.returncode == 0 else "rejected" if refused else "unknown"
+            if result.returncode != 0 and not refused:
+                raise Stop("unknown", f"the push to {STABLE_REF} exited {result.returncode} without a refusal, and the "
+                           f"ref reads {final or 'absent'}", readback_action("promote"),
+                           result.stderr.decode("utf-8", "replace"))
             if result.returncode == 0:
                 raise Stop("fail", f"{STABLE_REF} reads {final or 'absent'} after the push, not {target}: a "
                            "competing writer", "Reconcile the stable ref; promotion is withheld.")
@@ -1526,10 +1529,10 @@ def promote(ctx, record, gh, args):
         # And once more after the push: the lease covers only the ref, so an asset lost during the push is seen here.
         # A failed read leaves the run unknown; an asset that is missing or differs fails it.
         try:
-            present, public = promoted_release_assets(gh, manifest, release_id, tag, unreadable_is_unknown=True)
+            present, public = promoted_release_assets(gh, manifest, release_id, tag, after_push=True)
         except Stop as stop:
             raise Stop("fail", f"after the push, {STABLE_REF} names the promotion commit, but {stop}",
-                       REPAIR_PROMOTED_RELEASE, stop.detail) from None
+                       stop.next_action, stop.detail) from None
         record.observations["assets_after_push"] = {
             "published_assets": [describe_asset(present[name]) for name in sorted(present)],
             "anonymous_downloads": public}
@@ -1545,28 +1548,37 @@ REPAIR_PROMOTED_RELEASE = (
     "docs/agents/release-unit.md); the publisher does not move the stable ref back.")
 
 
-def promoted_release_assets(gh, manifest, release_id, tag, unreadable_is_unknown=False):
+def promoted_release_assets(gh, manifest, release_id, tag, after_push=False):
     """Require the receipted release published with exactly the manifest's assets, each downloading anonymously
     with the manifest's digest; return (verified assets, download statuses).
 
-    Before any write a failed download counts as a failed check; after one, `unreadable_is_unknown` lets the read
-    failure reach the caller as an `ApiError`, which leaves the run unknown.
+    Before any write a failed download counts as a failed check. After the push (`after_push`), a failed read (no
+    answer, or HTTP 408, 429, or 5xx) reaches the caller as an `ApiError`, which leaves the run unknown, and an asset
+    that is missing or differs names the repair of a promoted release; any other cause keeps its own next action.
     """
-    _, present = receipted_release(gh, manifest, release_id, draft=False)
-    expected = expected_assets(manifest)
-    public = {}
-    for name in sorted(expected):
-        try:
-            status, data = gh.public_bytes(tag, name)
-        except ApiError:
-            if unreadable_is_unknown:
-                raise
-            status, data = None, b""
-        public[name] = status
-        require(status == 200 and sha256_bytes(data) == expected[name]["sha256"],
-                f"anonymous download of {name} failed or differs (status {status})",
-                "Promotion is withheld until ordinary public download works; record a failed public-download "
-                "receipt and repair the release.")
+    receipted_listing(gh, manifest, release_id, draft=False)
+    try:
+        present = receipted_assets(gh, manifest, release_id, draft=False)
+        expected = expected_assets(manifest)
+        public = {}
+        for name in sorted(expected):
+            try:
+                status, data = gh.public_bytes(tag, name)
+            except ApiError:
+                if after_push:
+                    raise
+                status, data = None, b""
+            if after_push and status is not None and (status >= 500 or status in (408, 429)):
+                raise ApiError("GET", "a release asset download", status)
+            public[name] = status
+            require(status == 200 and sha256_bytes(data) == expected[name]["sha256"],
+                    f"anonymous download of {name} failed or differs (status {status})",
+                    "Promotion is withheld until ordinary public download works; record a failed public-download "
+                    "receipt and repair the release.")
+    except Stop as stop:
+        if not after_push:
+            raise
+        raise Stop(stop.status, str(stop), REPAIR_PROMOTED_RELEASE, stop.detail) from None
     return present, public
 
 

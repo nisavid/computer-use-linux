@@ -540,7 +540,8 @@ nothing and verifies it instead; a published release that differs from the
 draft receipt refuses. Either way it reads back that the release is published
 with the receipted assets, that the tag peels to the candidate, and that
 GitHub's latest release is not this one. The release's own endpoint decides
-whether it is published: when it still shows a draft after every readback, the
+whether it is published: when it still shows a draft (or reads as absent)
+after every readback, the
 run that published ends `unknown` (a stale read of the draft and a real return
 to draft look the same), and a verify-only rerun refuses; neither passes,
 whatever the releases listing shows. That check follows the asset check, so a
@@ -603,10 +604,14 @@ that forbids non-fast-forward updates does not block it. The lease makes the
 remote refuse the push if the ref moved, was rewound to an ancestor of the
 preimage, was deleted, or appeared after the observation. A refused push ends
 `fail` with the result "ref moved": `promote` reads the ref back, records it,
-and never sends the push again. A push that Git acknowledged is recorded as
-`applied` even when the ref then reads as another commit; that run ends `fail`
-too, because a competing writer moved the ref after the push. This is the publisher's only lease, and it
-never forces an unleased update. When the ref already is the promotion commit
+and never sends the push again. A push counts as refused only when Git's
+porcelain output marks the ref `!`. A push that exits non-zero without that
+mark, while the ref reads as anything but the promotion commit, ends `unknown`:
+its answer may have been lost after the remote applied the update. A push that
+Git acknowledged is recorded as `applied` even when the ref then reads as
+another commit; that run ends `fail` too, because a competing writer moved the
+ref after the push. This is the publisher's only lease, and it never forces an
+unleased update. When the ref already is the promotion commit
 derived from the authorized preimage, `promote` writes nothing. It reads back the ref, its tree, and its parents, and the receipt
 binds `promotion_commit` with the authorized and observed preimages.
 
@@ -617,11 +622,16 @@ pushes: first, again as the last read before the push, and once more after the
 ref reads back. An asset lost before the push withholds it (`refused`, nothing
 written). An asset that is missing or differs after the push ends the run
 `fail`, never `pass`, with `refs/heads/latest-stable` already naming the
-release; a failed read there ends it `unknown`. Neither sends another write.
+release, and names the repair below. A download that gets a 404 counts as a
+missing asset. A failed read there (no answer, or an HTTP 408, 429, or 5xx)
+ends it `unknown`. Another contradiction found after the push, such as a
+second release naming the tag, also ends `fail`, with its own next action.
+None of these sends another write.
 A run that finds the ref already promoted checks the assets once, before its
 verification. A window remains after the last check: an asset deleted later
 breaks fresh installs through the stable catalog, and nothing in the publisher
-sees it until a later `promote` run or an ordinary download fails. Recover
+sees it until a `promote` rerun for this release or an ordinary download
+fails, or an `observe` shows it. Recover
 gives the repair.
 
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or

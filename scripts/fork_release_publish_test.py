@@ -967,17 +967,23 @@ class PublicLogTest(PublisherCase):
         promote.__dict__.update({key: value for key, value in self.__dict__.items()})
         PromoteTest.prepare(promote)
 
-        def failing(command, env):
-            if "push" in command:
-                return subprocess.CompletedProcess(command, 1, b"", f"{self.MARKER} {self.tmp}".encode())
-            return original(command, env)
         original = self.publisher.GIT
-        self.publisher.GIT = failing
-        output = {}
-        with self.actions():
-            receipt, _ = promote.promote(expect=3, output=output)
-        self.assertEqual(receipt["status"], "fail")
-        self.assert_public(output)
+        # A push the remote refused (its porcelain line marks the ref `!`) ends fail; one that exits non-zero with no
+        # such line ends unknown. Neither lets Git's error output reach the log.
+        for refused, expect, status in ((True, 3, "fail"), (False, 4, "unknown")):
+            with self.subTest(status):
+                def failing(command, env, refused=refused):
+                    if "push" in command:
+                        stdout = f"To remote\n!\t{command[-1]}\t[rejected] (stale info)\nDone\n" if refused else ""
+                        return subprocess.CompletedProcess(command, 1, stdout.encode(),
+                                                           f"{self.MARKER} {self.tmp}".encode())
+                    return original(command, env)
+                self.publisher.GIT = failing
+                output = {}
+                with self.actions():
+                    receipt, _ = promote.promote(expect=expect, output=output)
+                self.assertEqual(receipt["status"], status)
+                self.assert_public(output)
 
 
 # Generic credentials that no listed credential shape matches, and the secret part of each.
@@ -1272,9 +1278,14 @@ class OutsideTextTest(PublisherCase):
             return lambda command, *args, **kwargs: replying(command, plant, stdout) if match(command) else \
                 original_subprocess(command, *args, **kwargs)
 
-        def push_failing(plant):
-            return lambda command, env: replying(command, plant, stdout=False) if "push" in command else \
-                original_git(command, env)
+        def push_failing(plant, refused=True):
+            # A refused push marks the ref `!` in its porcelain output; a silent one exits non-zero without it.
+            def push(command, env):
+                if "push" not in command:
+                    return original_git(command, env)
+                stdout = f"!\t{command[-1]}\t[rejected] (stale info)\n" if refused else ""
+                return subprocess.CompletedProcess(command, 1, stdout.encode(), plant.encode())
+            return push
 
         cases = {
             "the checkout revision": ("absent", "run", lambda p: via_run(lambda c: c[-1] == "HEAD^{commit}", p)),
@@ -1288,6 +1299,7 @@ class OutsideTextTest(PublisherCase):
             "the derived promotion commit": ("seed", "subprocess", lambda p: via_subprocess(
                 lambda c: "commit-tree" in c, p)),
             "a push's stderr": ("absent", "GIT", push_failing),
+            "a silent push's stderr": ("absent", "GIT", lambda p: push_failing(p, refused=False)),
             "the read-back commit": ("absent", "run", lambda p: via_run(lambda c: c[-1] == "refs/heads/readback", p)),
             "the read-back parents": ("absent", "run", lambda p: via_run(lambda c: "--parents" in c, p)),
         }
@@ -1910,6 +1922,18 @@ class PublishTest(PublisherCase):
             receipt, stderr = self.publish(expect=4)
         self.assert_unresolved_publication(receipt, stderr)
 
+    def test_a_release_absent_at_its_own_endpoint_after_publication_is_named_absent(self):
+        original = self.publisher.GitHub.release
+
+        def absent(instance, release_id):
+            return None if "publish" in self.stub.calls else original(instance, release_id)
+
+        with unittest.mock.patch.object(self.publisher.GitHub, "release", absent):
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, "after publication, release [0-9]+ reads as absent at its own endpoint")
+        self.assertNotRegex(stderr, "still reads as a draft")
+
     def test_a_competing_return_to_draft_hidden_by_a_lagging_listing_is_not_a_pass(self):
         original_list, original_update, reverted = (self.publisher.GitHub.releases_for_tag,
                                                     self.publisher.GitHub.update_release, [])
@@ -2314,6 +2338,7 @@ class PromoteTest(PublisherCase):
         receipt, stderr = self.promote(preimage=previous, expect=3)
         self.assertEqual(receipt["status"], "fail")
         self.assertRegex(stderr, "ref moved")
+        self.assertEqual(self.effects(receipt), [("push", "rejected")])
         self.assertEqual(self.stable(), moved[0])
         self.assertEqual(len(self.pushes), 1)
 
@@ -2331,15 +2356,17 @@ class PromoteTest(PublisherCase):
     def test_the_lease_refuses_a_deleted_ref(self):
         previous = self.seed_stable()
         self.in_window(lambda: self.set_stable(None))
-        _, stderr = self.promote(preimage=previous, expect=3)
+        receipt, stderr = self.promote(preimage=previous, expect=3)
         self.assertRegex(stderr, "ref moved")
+        self.assertEqual(self.effects(receipt), [("push", "rejected")])
         self.assertIsNone(self.stable())
         self.assertEqual(len(self.pushes), 1)
 
     def test_the_create_lease_refuses_a_ref_that_appeared(self):
         appeared = self.in_window(lambda: self.seed_stable("appeared"))
-        _, stderr = self.promote(preimage="absent", expect=3)
+        receipt, stderr = self.promote(preimage="absent", expect=3)
         self.assertRegex(stderr, "ref moved")
+        self.assertEqual(self.effects(receipt), [("push", "rejected")])
         self.assertEqual(self.stable(), appeared[0])
         (command,) = self.pushes
         self.assertEqual(self.lease(command), ["--force-with-lease=refs/heads/latest-stable:"])
@@ -2555,6 +2582,61 @@ class PromoteTest(PublisherCase):
             receipt, stderr = self.promote(expect=3)
         self.assertRegex(stderr, f"after the push, .* but anonymous download of {re.escape(name)} failed or differs")
         self.assertEqual(receipt["next_action"], self.publisher.REPAIR_PROMOTED_RELEASE)
+
+    def test_a_download_error_after_the_push_is_a_failed_read(self):
+        name = sorted(self.fixture.assets())[0]
+        for status in (503, 500, 429, 408):
+            with self.subTest(status):
+                self.set_stable(None)
+                try:
+                    with self.lose_asset_during_the_push(
+                            lambda: self.stub.faults.__setitem__(f"public:{name}", status)):
+                        receipt, _ = self.promote(expect=4)
+                finally:
+                    self.stub.faults.clear()
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertEqual(self.effects(receipt), [("push", "applied")])
+                self.assertNotEqual(receipt["next_action"], self.publisher.REPAIR_PROMOTED_RELEASE)
+                self.assertNotIn("assets_after_push", receipt["observations"])
+
+    def test_a_download_missing_after_the_push_fails_the_promotion(self):
+        name = sorted(self.fixture.assets())[0]
+        with self.lose_asset_during_the_push(lambda: self.stub.faults.__setitem__(f"public:{name}", 404)):
+            receipt, stderr = self.promote(expect=3)
+        self.assertRegex(stderr, f"anonymous download of {re.escape(name)} failed or differs \\(status 404\\)")
+        self.assertEqual(receipt["next_action"], self.publisher.REPAIR_PROMOTED_RELEASE)
+
+    def test_a_second_release_after_the_push_keeps_its_own_next_action(self):
+        with self.lose_asset_during_the_push(lambda: self.stub.add_release()):
+            receipt, stderr = self.promote(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, "after the push, .* but the releases naming")
+        self.assertRegex(receipt["next_action"], "^Reconcile the releases for this tag")
+
+    def push_reporting_failure(self, apply, move=False):
+        """A push that exits 128 with no refusal line: it may apply first (a lost answer), then a competitor moves."""
+        pushing = self.publisher.GIT
+
+        def push(command, env):
+            if "push" not in command:
+                return pushing(command, env)
+            if apply:
+                pushing(command, env)
+            if move:
+                self.seed_stable("competitor after the push")
+            return subprocess.CompletedProcess(command, 128, b"", b"fatal: the remote end hung up unexpectedly")
+        return unittest.mock.patch.object(self.publisher, "GIT", push)
+
+    def test_a_failed_push_without_a_refusal_line_is_unknown(self):
+        for label, apply, move in (("applied, then moved", True, True), ("not applied", False, False)):
+            with self.subTest(label):
+                previous = self.seed_stable(f"preimage {label}")
+                with self.push_reporting_failure(apply, move):
+                    receipt, stderr = self.promote(preimage=previous, expect=4)
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertEqual(self.effects(receipt), [("push", "unknown")])
+                self.assertNotRegex(stderr, "refused")
+                self.assert_stable_ref_recovery(receipt)
 
     def test_a_failed_download_read_after_the_push_is_unknown(self):
         original = self.publisher.GitHub.public_bytes
