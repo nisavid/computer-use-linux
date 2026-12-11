@@ -1717,6 +1717,48 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
                 self.assertEqual(events[:events.index("revert")], [])  # no poll before the revert
 
+    def test_no_revert_reaches_a_record_that_no_longer_reads_as_this_publication(self):
+        # An ordinary edit retargets the published record to another tag and changes one of its assets. The publisher
+        # sends no revert to it, whether the readback pass or the read just before the revert sees the retarget.
+        def retarget(release):
+            release["tag_name"] = "v9.9.9"
+            self.stub.assets[release["assets"][0]].update({"data": b"another release's asset", "digest": None})
+        update, read = self.publisher.GitHub.update_release, self.publisher.GitHub.release
+        for label, pass_sees_it in (("the pass sees it", True), ("only the read before the revert sees it", False)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                reads = []
+
+                def publishing(instance, released, payload):
+                    answer = update(instance, released, payload)
+                    if payload.get("draft") is False:
+                        reads.append("published")
+                        release = self.stub.releases[released]
+                        if pass_sees_it:
+                            retarget(release)
+                        else:  # the pass sees only the changed asset
+                            self.stub.assets[release["assets"][0]].update({"data": b"changed", "digest": None})
+                    return answer
+
+                def reading(instance, released):
+                    if reads and not pass_sees_it:
+                        reads.append("read")
+                        if len(reads) == 3:  # the endpoint read of the pass, then the read before the revert
+                            retarget(self.stub.releases[released])
+                    return read(instance, released)
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", publishing), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "release", reading):
+                    receipt, stderr = self.publish(expect=4)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
+                self.assertEqual(receipt["next_action"], self.publisher.REVERT_WITHHELD)
+                self.assertIn(f"release {self.release_id} no longer reads as this run's publication of {TAG}, so the "
+                              "publisher sent no revert", stderr)
+                release = self.stub.releases[self.release_id]
+                self.assertEqual((release["tag_name"], release["draft"]), ("v9.9.9", False))
+
     def test_publish_keeps_the_assets_and_leaves_latest_selection_off(self):
         before = list(self.stub.releases[self.release_id]["assets"])
         receipt, _ = self.publish()

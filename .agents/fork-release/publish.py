@@ -839,6 +839,9 @@ CONFIRM_PUBLICATION = ("Read the release back before any further write; publish 
                        "an unchanged draft.")
 MAKE_DRAFT_BY_HAND = ("Make the release a draft again by hand, outside the publisher, then reconcile its assets with "
                       "the draft receipt; promotion is withheld.")
+REVERT_WITHHELD = ("Read the release back with `observe`: if it still reads as this run's publication, make it a draft "
+                   "by hand, outside the publisher; then reconcile its record and its assets by hand. Promotion is "
+                   "withheld.")
 MAY_BE_PUBLIC = ("The release may be public with changed assets. Read it back now: if it is published, make it a draft "
                  "by hand, outside the publisher, then reconcile its assets with the draft receipt; if it is a draft, "
                  "reconcile its assets before publishing again. Promotion is withheld.")
@@ -1395,7 +1398,7 @@ def publish(ctx, record, gh, args):
             raise Stop("refused", f"the provider rejected publication: {error}",
                        "Read the release back and reconcile before publishing again.", error.detail) from None
     def contain(partial):
-        contain_publication(gh, record, release_id, partial, snapshot_problems(
+        contain_publication(gh, record, manifest, release_id, partial, snapshot_problems(
             partial, manifest, release_id, "publish", draft=False, receipted=receipted), entry["outcome"])
     final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain)
     problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
@@ -1418,7 +1421,7 @@ def publish(ctx, record, gh, args):
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
 
 
-def contain_publication(gh, record, release_id, partial, problems, outcome):
+def contain_publication(gh, record, manifest, release_id, partial, problems, outcome):
     """Decide containment from the first part of publish's readback pass: the assets and the endpoint.
 
     It runs before the listing and tag reads, which can wait for a lagging read, so that a changed release is returned
@@ -1451,8 +1454,10 @@ def contain_publication(gh, record, release_id, partial, problems, outcome):
             # A verify-only rerun writes nothing: the containment write belongs to the run that published.
             raise Stop("refused", f"the release's assets differ from the draft receipt: {assets}", MAKE_DRAFT_BY_HAND,
                        assets.detail)
-        return_to_draft(gh, record, release_id, f"after publication, the release's assets differ from the draft "
-                        f"receipt: {assets}", assets.detail)
+        why = f"after publication, the release's assets differ from the draft receipt: {assets}"
+        if not still_ours(endpoint, manifest, release_id):
+            withhold_revert(record, manifest, release_id, why, assets.detail)
+        return_to_draft(gh, record, manifest, release_id, why, assets.detail)
 
 
 def classify_publication(release_id, final, problems, outcome, answered):
@@ -1487,13 +1492,40 @@ def classify_publication(release_id, final, problems, outcome, answered):
         raise Stop(failed, f"after publication: {problem}", problem.next_action, problem.detail)
 
 
-def return_to_draft(gh, record, release_id, why, detail) -> typing.NoReturn:
+def still_ours(release, manifest, release_id):
+    """Whether a release record still reads as this run's publication: its ID, the manifest's tag, and the candidate."""
+    return (isinstance(release, dict) and release.get("id") == release_id
+            and release.get("tag_name") == tag_name(manifest)
+            and release.get("target_commitish") == manifest["candidate_commit"])
+
+
+def withhold_revert(record, manifest, release_id, why, detail, reason=None) -> typing.NoReturn:
+    """Send no revert to a release that may no longer be this run's publication; the operator decides by hand."""
+    record.effect("revert-to-draft", release_id=release_id, outcome="withheld")
+    if reason is None:
+        reason = f"release {release_id} no longer reads as this run's publication of {tag_name(manifest)}"
+    raise Stop("unknown", f"{why}; {reason}, so the publisher sent no revert", REVERT_WITHHELD, detail)
+
+
+def return_to_draft(gh, record, manifest, release_id, why, detail) -> typing.NoReturn:
     """Contain a published release whose assets differ from the draft receipt: set it back to draft, then stop.
 
     This is the one write the publisher makes to undo another. It sends only `draft: true`: it deletes nothing and
     sends no change to a tag or asset. It ends `fail` when GitHub acknowledged the revert and a readback shows the
     draft, and `unknown` otherwise, with the next action to make the release a draft by hand.
     """
+    # The record is read again just before the revert, which is sent only while it is still this run's publication.
+    # GitHub offers no conditional update, so an edit between this read and the revert is not seen.
+    try:
+        current = gh.release(release_id)
+    except (KeyboardInterrupt, Interrupted):
+        withhold_revert(record, manifest, release_id, why, detail,
+                        "the run was interrupted while reading the release again before the revert")
+    except ApiError as error:
+        withhold_revert(record, manifest, release_id, why, detail,
+                        f"reading release {release_id} again before the revert failed ({error})")
+    if not still_ours(current, manifest, release_id):
+        withhold_revert(record, manifest, release_id, why, detail)
     entry = record.write("revert-to-draft", release_id=release_id)
     try:
         gh.update_release(release_id, {"draft": True})
