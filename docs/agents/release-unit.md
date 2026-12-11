@@ -447,11 +447,13 @@ asset.
 The publisher's threat model is stated here once. Its checks and read-backs
 exist to make sure that each operation did what it intended, and to show that
 it did. They cover lost responses, listings that lag, stale reads, and
-competing runs or ordinary concurrent edits. They do not defend against
-someone with write access who acts maliciously: that person can change
-releases and refs directly, without the publisher. On that basis, the
-repository owner has accepted the asset window before publication and the
-window after promotion, both described below.
+competing runs or ordinary concurrent edits. They do not defend against someone
+with write access who acts maliciously: that person can change releases and
+refs directly, without the publisher. On that basis, the repository owner has
+accepted three windows: the asset window before publication, the window after
+promotion, and the gap between the read before a revert and the revert.
+Residual windows, below, lists every window and whether the owner has accepted
+it.
 
 Each write is checked by one verification pass: it reads the release's assets,
 verified by their bytes (with, for `promote`, their anonymous downloads); then
@@ -472,10 +474,10 @@ are named for: each receipt's `workflows` comparison, `stage`'s
 `releases_before` and `assets_before`, and `promote`'s `observed_preimage`,
 `tag`, `published_assets`, and `anonymous_downloads`, read before the push;
 `latest_release_id` is read, for `publish`, after the final pass; for
-`promote`, before the push. Two gaps remain, and the threat model above covers
-both: the window between the last read before a write and the write itself,
-since GitHub offers no conditional publication, and the window after the final
-pass, which the receipt's `observed_at` dates.
+`promote`, before the push. Two kinds of gap remain: the window between the
+last read before a write and the write itself, since GitHub offers no
+conditional publication, and the window after the final pass, which the
+receipt's `observed_at` dates. Residual windows lists each one.
 
 `stage`, `publish`, and `promote` run only in the dispatched
 `fork-release-publish.yml` workflow on `main`. Outside it they refuse unless
@@ -768,6 +770,25 @@ contradicts the intent), and `unknown` exit 0, 2, 3, and 4. The draft receipt
 binds the release ID, the tag if one exists, and each asset's provider ID,
 size, state, and digest; the publication receipt adds the tag object and type,
 which belong in receipts rather than the manifest.
+
+### Residual windows
+
+This is the one list of the windows the publisher leaves open. Each is a gap
+between a read and a write, or after a run's last read, that no read can
+close, since GitHub offers no conditional release update or upload. The
+publisher guarantees nothing inside a window beyond what the last column says.
+The second column says whether the repository owner has accepted the window,
+on the basis of the threat model above.
+
+| Window | Owner acceptance | What can change in it | What sees it |
+| --- | --- | --- | --- |
+| `publish`: the last read of the assets before the publication update, to the update | Accepted | An asset added, replaced, or removed is published with the release. | The readback after the update, which returns a release that is still this publication to draft and ends `fail`. |
+| `publish`: the last read of the tag before the publication update, to the update | Not recorded as accepted | A tag created, moved, or replaced. | The readback after the update, which fails the run for a recorded tag that moved or a tag that no longer peels to the candidate. A tag created at the candidate, when the draft receipt records none, is recorded as the publication's tag. |
+| `publish`: the read of the release just before a revert, to the revert | Accepted | The record is retargeted to another tag or commit. | Nothing in the run: the revert may reach a record that is no longer this publication. |
+| `stage`: the read of the draft just before an upload, to the upload | Not recorded as accepted | The draft is published, so the upload lands on a published release. | The final pass, which fails the run with the next action to make the release a draft by hand and reconcile its assets. |
+| `promote`: the last pass before the push, to the push | Not recorded as accepted | An asset or the tag changes, or a second release names the tag; the lease covers only the ref. | The pass after the push, which ends the run `fail` with the stable ref already naming the release. |
+| `stage` and `publish`: after the final pass | Not recorded as accepted | Any fact the receipt binds. | The next step's own checks; the receipt's `observed_at` dates the pass. |
+| `promote`: after the final pass | Accepted | An asset deleted or replaced breaks fresh installs through the stable catalog. | A `promote` rerun for this release, an ordinary download, or `observe`. |
 
 ### Public-safe records
 
