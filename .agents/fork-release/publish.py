@@ -134,11 +134,6 @@ class Interrupted(BaseException):
     """The run received SIGTERM (an Actions cancellation or timeout)."""
 
 
-def raise_interrupted(signum, frame):
-    raise Interrupted()
-
-
-FINAL_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
 def now():
@@ -1828,8 +1823,14 @@ def main(argv=None):
     record = Record(args.command, operation.kind, args)
     message = detail = None
     status, next_action, interrupted = "unknown", None, False  # every path below sets the outcome
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])  # the signal mask to restore once the receipt is reported
-    handlers = {signal.SIGTERM: signal.signal(signal.SIGTERM, raise_interrupted)}
+    decided = False  # set once the outcome is decided
+
+    def interrupt(signum, frame):
+        # SIGTERM and SIGINT stop the run until its outcome is decided; from then on they change nothing.
+        if not decided:
+            raise Interrupted() if signum == signal.SIGTERM else KeyboardInterrupt()
+
+    handlers = {signum: signal.signal(signum, interrupt) for signum in (signal.SIGTERM, signal.SIGINT)}
     try:
         try:
             # Cleanup runs inside the interruption boundary: a signal during it still ends in a receipt.
@@ -1863,17 +1864,10 @@ def main(argv=None):
         # An interruption while one of the handlers above recorded the outcome: the run ends interrupted.
         interrupted = True
     finally:
-        # From here until the receipt is written and reported, SIGTERM and SIGINT are blocked, then ignored, so a
-        # cancellation cannot end the run without a receipt or change the outcome it records. A signal whose handler
-        # was already due when the block took effect raises here, and is absorbed: the outcome is decided.
-        while True:
-            try:
-                signal.pthread_sigmask(signal.SIG_BLOCK, FINAL_SIGNALS)
-                break
-            except (KeyboardInterrupt, Interrupted):
-                pass
-        handlers[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)  # discards a pending signal
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # From here until the receipt is written and reported, a signal changes nothing: the handler returns without
+        # raising, so a cancellation cannot end the run without a receipt or change the outcome it records. No call
+        # or loop comes between the handlers above and this assignment, so no handler can run in between.
+        decided = True
     if interrupted:
         status = "unknown" if record.wrote else "refused"
         message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
@@ -1881,7 +1875,6 @@ def main(argv=None):
     try:
         return finish(args, record, status, next_action, message, detail)
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
 

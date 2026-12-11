@@ -2182,48 +2182,31 @@ class PublishTest(PublisherCase):
         self.assertFalse(os.WIFSIGNALED(status), "the signal ended the run before its receipt")
         return os.WEXITSTATUS(status)
 
-    def test_a_signal_as_finalization_begins_still_leaves_the_receipt(self):
-        # The signal arrives just as the run starts to ignore the signals, after its outcome is decided.
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            with self.subTest(signal=signum.name):
+    def test_signals_due_as_finalization_begins_are_absorbed(self):
+        # The signals' handlers become due together just after the outcome is decided, so they run at the first check
+        # point of finalization, one after the other: the run keeps its outcome. Two different signals due at once
+        # are the case where absorbing the first must not leave the second free to end the run.
+        for signums in ((signal.SIGTERM,), (signal.SIGINT,), (signal.SIGINT, signal.SIGTERM)):
+            name = "-".join(signum.name for signum in signums)
+            with self.subTest(signals=name):
                 self.stub.releases[self.release_id]["draft"] = True
                 self.stub.tags.pop(TAG, None)
-                out = self.tmp / f"publish-receipt-begin-{signum.name}.json"
+                out = self.tmp / f"publish-receipt-due-{name}.json"
                 args = ["publish", *self.common(), "--receipt-out", out]
                 for path in self.publish_receipts(self.draft):
                     args += ["--receipt", path]
 
-                def inject(signum=signum):
-                    original = signal.signal
+                def inject(signums=signums):
+                    original = self.publisher.finish
 
-                    def first_ignore_signals(number, handler):
-                        if handler is signal.SIG_IGN and original is not None:
+                    def signals_due(*arguments):
+                        # Held back while they arrive, then released at once: every handler is due together.
+                        signal.pthread_sigmask(signal.SIG_BLOCK, signums)
+                        for signum in signums:
                             os.kill(os.getpid(), signum)
-                        return original(number, handler)
-                    signal.signal = first_ignore_signals
-                self.assertEqual(self.run_in_child(args, inject), 0)
-                self.assertEqual(json.loads(out.read_text())["status"], "pass")
-
-    def test_a_signal_due_as_finalization_blocks_the_signals_is_absorbed(self):
-        # The signal's handler runs just before the block takes effect: the outcome is decided, so the run keeps it.
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            with self.subTest(signal=signum.name):
-                self.stub.releases[self.release_id]["draft"] = True
-                self.stub.tags.pop(TAG, None)
-                out = self.tmp / f"publish-receipt-due-{signum.name}.json"
-                args = ["publish", *self.common(), "--receipt-out", out]
-                for path in self.publish_receipts(self.draft):
-                    args += ["--receipt", path]
-
-                def inject(signum=signum):
-                    original, sent = signal.pthread_sigmask, []
-
-                    def signal_first(how, signals):
-                        if how == signal.SIG_BLOCK and set(signals) == {signal.SIGTERM, signal.SIGINT} and not sent:
-                            sent.append(signum)
-                            os.kill(os.getpid(), signum)
-                        return original(how, signals)
-                    signal.pthread_sigmask = signal_first
+                        signal.pthread_sigmask(signal.SIG_UNBLOCK, signums)
+                        return original(*arguments)
+                    self.publisher.finish = signals_due
                 self.assertEqual(self.run_in_child(args, inject), 0)
                 self.assertEqual(json.loads(out.read_text())["status"], "pass")
 

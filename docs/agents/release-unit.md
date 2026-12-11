@@ -450,8 +450,8 @@ it did. They cover lost responses, listings that lag, stale reads, and
 competing runs or ordinary concurrent edits. They do not defend against
 someone with write access who acts maliciously: that person can change
 releases and refs directly, without the publisher. On that basis, the
-repository owner has accepted the two windows that remain, the asset window
-before publication and the window after promotion, both described below.
+repository owner has accepted the asset window before publication and the
+window after promotion, both described below.
 
 `stage`, `publish`, and `promote` run only in the dispatched
 `fork-release-publish.yml` workflow on `main`. Outside it they refuse unless
@@ -700,10 +700,10 @@ sent, `refused` before) and a message that names only the error's type.
 SIGTERM (an Actions cancellation or timeout) and an interrupt also stop the run
 with a receipt, even when one arrives while the run records its outcome:
 `unknown` once a write has been sent, `refused` before. Once the outcome is
-recorded, the run blocks both signals and then ignores them until its receipt
-is written and reported, so a signal then changes nothing it records. A receipt
-that cannot be written (a full disk, for example) is named by the error's type.
-A run that would pass then exits 3, as a failed run does, since its record is
+recorded, the run ignores both signals until its receipt is written and
+reported, so a signal then changes nothing it records. A receipt that cannot be
+written (a full disk, for example) is named by the error's type. A run that
+would pass then exits 3, as a failed run does, since its record is
 missing; any other run exits with its status. In the workflow, the upload of a
 missing receipt fails the job. SIGKILL leaves no receipt; the destination
 itself is then the only record. `observe` reads the
