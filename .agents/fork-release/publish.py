@@ -1771,17 +1771,18 @@ def promote(ctx, record, gh, args):
         result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", lease, remote,
                       f"{target}:{STABLE_REF}"], env)
         entry["exit"] = result.returncode
-        reported = push_report(result, target)
+        entry["outcome"] = outcome = push_outcome(result, target)
         try:
             final = remote_ref(remote, env)
         except ApiError as error:
-            entry["outcome"] = reported or ("applied" if result.returncode == 0 else "unknown")
-            if entry["outcome"] not in Record.WROTE:
+            if outcome not in Record.WROTE:
                 raise  # Git reported that this push wrote nothing: a failed read before any write
             raise Stop("unknown", f"cannot read {STABLE_REF} back after the push: {error}",
                        readback_action("promote"), error.detail) from None
         record.observations["final_ref"] = final
-        entry["outcome"] = outcome = reported or ("applied" if result.returncode == 0 or final == target else "unknown")
+        if final == target and outcome == "unknown":
+            # The ref shows the target, but Git did not show that this push put it there: recorded as seen, not written.
+            record.effect("push-readback", ref=STABLE_REF, commit=target, outcome="visible")
         if final != target:
             if outcome == "unknown":
                 raise Stop("unknown", f"the push to {STABLE_REF} exited {result.returncode} without a refusal, and the "
@@ -1860,14 +1861,15 @@ PUSH_REFUSED = ("[rejected]", "[remote rejected]")
 PUSH_APPLIED = (" ", "+", "*")  # Git's porcelain flags for a fast-forward, a forced update, and a new ref
 
 
-def push_report(result, target):
-    """Classify a promotion push from its porcelain line for `<target>:refs/heads/latest-stable`, or return None.
+def push_outcome(result, target):
+    """Classify a promotion push: the one place that decides its outcome from what Git reported.
 
-    `=` means the remote already held the target, so this push moved nothing (`already-promoted`); ` `, `+`, or `*` an
-    update the remote applied; `!` with a [rejected] or [remote rejected] summary a refusal. Any other `!` line
-    ([remote failure] means the remote did not report the update), or none, may hide an update the remote applied
-    before its answer was lost: the caller decides that from the exit status, and a non-zero exit is unknown unless
-    the ref reads back as the target.
+    A decisive porcelain line for `<target>:refs/heads/latest-stable` decides first: `=` means the remote already held
+    the target, so this push moved nothing (`already-promoted`); ` `, `+`, or `*` an update the remote applied
+    (`applied`); `!` with a [rejected] or [remote rejected] summary a refusal (`rejected`). Without one, a zero exit is
+    `applied`, and a non-zero exit is `unknown`: any other `!` line ([remote failure] means the remote did not report
+    the update), or none, may hide an update the remote applied before its answer was lost. No readback changes this
+    outcome; the caller records what a readback shows as an effect of its own.
     """
     line = None
     for fields in (text.split("\t") for text in result.stdout.decode("utf-8", "replace").splitlines()):
@@ -1879,7 +1881,7 @@ def push_report(result, target):
         return "applied"
     if line is not None and line[0] == "!" and line[2].startswith(PUSH_REFUSED):
         return "rejected"
-    return None
+    return "applied" if result.returncode == 0 else "unknown"
 
 
 REPAIR_PROMOTED_RELEASE = (

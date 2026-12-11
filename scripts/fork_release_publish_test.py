@@ -3125,8 +3125,52 @@ class PromoteTest(PublisherCase):
         self.publisher.GIT = applied_then_failed
         receipt, _ = self.promote(preimage=previous)
         self.assertEqual(receipt["status"], "pass")
-        self.assertEqual(self.effects(receipt), [("push", "applied")])
+        # Git showed no result for the push: the readback is recorded as seen, not as this run's write.
+        self.assertEqual(self.effects(receipt), [("push", "unknown"), ("push-readback", "visible")])
         self.assertEqual(len(self.pushes), 1)
+
+    def test_one_function_classifies_every_push_outcome(self):
+        target = "a" * 40
+        line = f"{target}:{self.publisher.STABLE_REF}"
+
+        def pushed(exit_status, flag=None, summary="[new branch]"):
+            stdout = f"To remote\n{flag}\t{line}\t{summary}\nDone\n" if flag is not None else ""
+            return subprocess.CompletedProcess([], exit_status, stdout.encode(), b"")
+        cases = (
+            ("a zero exit without a line", pushed(0), "applied"),
+            ("a zero exit with an update line", pushed(0, " ", "1111111..aaaaaaa"), "applied"),
+            ("a zero exit with an up-to-date line", pushed(0, "=", "[up to date]"), "already-promoted"),
+            ("a non-zero exit with a new-ref line", pushed(1, "*"), "applied"),
+            ("a non-zero exit with a forced-update line", pushed(1, "+", "1111111...aaaaaaa (forced update)"),
+             "applied"),
+            ("a non-zero exit with an up-to-date line", pushed(1, "=", "[up to date]"), "already-promoted"),
+            ("a non-zero exit with a rejected line", pushed(1, "!", "[rejected] (stale info)"), "rejected"),
+            ("a non-zero exit with a remote-rejected line", pushed(1, "!", "[remote rejected] (declined)"), "rejected"),
+            ("a non-zero exit with a remote-failure line", pushed(1, "!", "[remote failure] (no status)"), "unknown"),
+            ("a non-zero exit without a line", pushed(128), "unknown"),
+        )
+        for label, result, outcome in cases:
+            with self.subTest(label):
+                self.assertEqual(self.publisher.push_outcome(result, target), outcome)
+
+    def test_an_unacknowledged_push_whose_ref_shows_the_target_is_recorded_as_seen(self):
+        # A competitor delivers the identical promotion commit, and this run's push exits non-zero with no line for
+        # the ref: the ref is verified in full, and the receipt does not credit this run with the write.
+        previous = self.seed_stable()
+        pushing = self.publisher.GIT
+
+        def competing(command, env):
+            if "push" not in command:
+                return pushing(command, env)
+            work, refspec = command[command.index("-C") + 1], command[-1]
+            subprocess.run(["git", "-C", work, "push", "--quiet", str(self.remote), refspec], env=env, check=True,
+                           capture_output=True)
+            return subprocess.CompletedProcess(command, 128, b"", b"fatal: the remote end hung up unexpectedly")
+        with unittest.mock.patch.object(self.publisher, "GIT", competing):
+            receipt, _ = self.promote(preimage=previous)
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(self.effects(receipt), [("push", "unknown"), ("push-readback", "visible")])
+        self.assertEqual(self.stable(), receipt["identities"]["promotion_commit"])
 
     def test_a_failed_readback_after_the_push_is_unknown(self):
         previous = self.seed_stable()
