@@ -918,6 +918,7 @@ REVERT_READBACK_MOVED = f"After the revert, the release {MOVED}"
 PUBLISH_ANSWER_MOVED = f"In GitHub's answer to the publication, the release {MOVED}"
 PUBLISH_READBACK_MOVED = f"After publication, the release {MOVED}"
 PUBLISH_FIRST_PASS_MOVED = f"On the run's first read, the release {MOVED}"
+REVERT_CHECK_MOVED = f"Just before the revert, the release {MOVED}"
 UNREAD_ESCALATION = (f"The release was not read back as {THIS_RELEASE}. Read it back with `observe`; {ESCALATE}. "
                      "Promotion is withheld.")
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
@@ -1469,9 +1470,11 @@ def publish(ctx, record, gh, args):
     # both still read as this release: when either shows another release or the two disagree on its state, the run
     # refuses before any check that only a write needs, and a failed read of one hides no contradiction the other shows.
     first = release_snapshot(gh, manifest, release_id, records_only=True)
-    require_snapshot(snapshot_problems(first, manifest, release_id, "publish", draft=None))
-    for read in release_reads(first, release_id):  # its ID, tag, and target, before `already` is decided
-        require_ours(manifest, release_id, read, "first-pass", "refused", "on the run's first read")
+    problems = snapshot_problems(first, manifest, release_id, "publish", draft=None)
+    for read in release_reads(first, release_id):  # its ID, tag, and target, before any other check of the pass
+        require_ours(manifest, release_id, read, "first-pass", "refused", "on the run's first read",
+                     failed_reads(problems))
+    require_snapshot(problems)  # with every record it read shown to be this run's release
     already = release_state(first.endpoint) == "published"
     answer = None  # GitHub's answer to the publication update, which no later read can show
     if already:
@@ -1636,10 +1639,12 @@ def still_ours(release, manifest, release_id):
 
 
 def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=None) -> typing.NoReturn:
-    """End a run with a conclusion about this run's release: the one way publish's first pass, `contain_publication`,
-    `classify_publication`, `withhold_revert`, and `return_to_draft` say what the release is or what to do with it by
-    hand. `read` is the latest read of the record the conclusion rests on, and `still_ours` (its ID, tag, and target)
-    judges it first: a record that no longer reads as this run's publication, or that was not read (absent, a failed
+    """End a run with a conclusion about this run's release: the one way `contain_publication`,
+    `classify_publication`, `withhold_revert`, `return_to_draft`, and publish's first pass say what the release is or
+    what to do with it by hand, apart from the sites the class check exempts by name (in the first pass, the shared
+    pre-write check, which runs only once every record the pass read is shown to be this run's release). `read` is
+    the latest read of the record the conclusion rests on, and `still_ours` (its ID, tag, and target) judges it
+    first: a record that no longer reads as this run's publication, or that was not read (absent, a failed
     read, or `UNREAD`), gets only the escalation and no claim about its state. A kind without a claim (None) is only
     for a record that is not shown to be this run's publication."""
     claim, action, moved = {
@@ -1653,7 +1658,7 @@ def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=Non
         "still-draft": (f", release {release_id} still reads as a draft at its own endpoint", CONFIRM_PUBLICATION,
                         PUBLISH_READBACK_MOVED),
         "answer-wrong": ("", "Reconcile the published release by hand; promotion is withheld.", PUBLISH_READBACK_MOVED),
-        "withheld": (None, None, PUBLISH_READBACK_MOVED),
+        "withheld": (None, None, REVERT_CHECK_MOVED),
         "confirm-before-revert": ("", CONFIRM_BEFORE_REVERT, PUBLISH_READBACK_MOVED),
         "make-draft": ("", MAKE_DRAFT_BY_HAND, PUBLISH_READBACK_MOVED),
         "revert-answer": (None, None, REVERT_ANSWER_MOVED),
@@ -1675,10 +1680,10 @@ def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=Non
                f"{unread}{tail}", UNREAD_ESCALATION, detail)
 
 
-def require_ours(manifest, release_id, read, kind, status, lead, tail=""):
+def require_ours(manifest, release_id, read, kind, status, lead, tail="", detail=None):
     """Escalate, through `conclude`, when a record that was read no longer reads as this run's publication."""
     if isinstance(read, dict) and not still_ours(read, manifest, release_id):
-        conclude(manifest, release_id, read, kind, status, lead, tail)
+        conclude(manifest, release_id, read, kind, status, lead, tail, detail)
 
 
 def withhold_revert(record, manifest, release_id, why, detail, read, reason=None,
@@ -1686,7 +1691,7 @@ def withhold_revert(record, manifest, release_id, why, detail, read, reason=None
     """Send no revert to a release that may no longer be this run's publication, or whose change a second read does
     not confirm; `conclude` says what the operator does next."""
     record.effect("revert-to-draft", release_id=release_id, outcome="withheld")
-    reason = reason or "the release's record was checked just before the revert"
+    reason = reason or "the release is read again just before any revert"
     conclude(manifest, release_id, read, kind, "unknown", f"{why}; {reason}, so the publisher sent no revert",
              detail=detail)
 
@@ -1762,7 +1767,7 @@ def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, 
     # A record that no longer reads as this run's publication may now serve another release, draft or not: `conclude`
     # escalates it, and nothing is resent.
     lead = f"{why}; after returning it to draft"
-    require_ours(manifest, release_id, observed, "still-published", "unknown", lead)
+    require_ours(manifest, release_id, observed, "still-published", "unknown", lead, detail=detail)
     if not isinstance(observed, dict) or observed.get("draft") is not True:
         conclude(manifest, release_id, observed, "still-published", "unknown", lead, detail=detail)
     if entry["outcome"] == "unknown":

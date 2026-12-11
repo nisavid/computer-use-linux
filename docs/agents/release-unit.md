@@ -600,12 +600,13 @@ creates a second draft.
 
 `publish` requires that exactly the receipted release names the tag. It reads
 the release at its own endpoint and in the releases listing to decide whether
-an earlier run published it. Both records must show the receipted release ID,
-the manifest's tag, and no prerelease, and when one read fails, a contradiction
-that the other shows is reported first, with the failed read beside it. Each
-record that this first pass reads must also show the candidate as its target
-before the run decides whether an earlier run published the release: one that
-does not refuses the run before any write, with the escalation below. When
+an earlier run published it. Each record that this first pass reads must
+first show the receipted release ID, the manifest's tag, and the candidate as
+its target: one that does not refuses the run before any write and before any
+other check of the pass, with the escalation below, and the pass's failed
+reads named beside it. Both records must also show no prerelease, and when one
+read fails, a contradiction that the other shows is reported first, with the
+failed read beside it. When
 the listing names the release in another
 state than its endpoint (as when one of them lags), `publish` refuses before
 any check that only a write needs, and its next action is to dispatch again
@@ -615,7 +616,9 @@ places (each record checked in full: its tag name, that it is no prerelease,
 and its target), then the tag, and sends the publication update only when they
 are exactly the draft receipt's. GitHub's answer to the update is checked the
 same way: one that names another release, shows a prerelease, or shows another
-tag name fails the run, and so does one that shows a draft once the release's
+tag name fails the run, even when the read of the release's own endpoint
+fails, since the answer is GitHub's own record of this write; so does one
+that shows a draft once the release's
 own endpoint shows it published; while the endpoint still shows a draft, the
 run ends `unknown`, as below. When the answer, or a record that the readback
 reads, no longer shows the release ID this run recorded, the manifest's tag,
@@ -710,7 +713,9 @@ reads that withhold it, and a failed read of the release or its assets in the
 readback pass, each end `unknown` without a revert; an interruption while the
 publisher removes its scratch files, even after a revert, ends `unknown`. A
 failed read of the release names the escalation for a release that was not
-read; the others name the usual readback next action, unless the readback pass
+read; the others name the usual readback next action (or, for an update whose
+outcome is unknown while the release still reads as a draft, the fourth exit's
+next action below), unless the readback pass
 confirmed a contradiction: that is reported first, with the failed read named
 beside it (a run whose update GitHub acknowledged then ends `fail`), and when
 the read of the release failed while the assets differ from the draft receipt,

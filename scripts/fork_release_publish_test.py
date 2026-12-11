@@ -1661,7 +1661,8 @@ class PublicTextTest(unittest.TestCase):
         moved = sorted(name for name, value in vars(self.publisher).items()
                        if isinstance(value, str) and name != "MOVED" and self.publisher.MOVED in value)
         self.assertEqual(moved, ["PUBLISH_ANSWER_MOVED", "PUBLISH_FIRST_PASS_MOVED", "PUBLISH_READBACK_MOVED",
-                                 "REVERT_ANSWER_MOVED", "REVERT_READBACK_MOVED", "STAGED_RELEASE_MOVED"])
+                                 "REVERT_ANSWER_MOVED", "REVERT_CHECK_MOVED", "REVERT_READBACK_MOVED",
+                                 "STAGED_RELEASE_MOVED"])
         for name in moved + ["UNREAD_ESCALATION"]:  # nor is a record that was not read
             with self.subTest(name):
                 value = getattr(self.publisher, name)
@@ -2125,6 +2126,13 @@ class PublisherCode:
     # read just before the revert and GitHub's answer to it.
     GATES = {"conclude": 1, "require_ours": 1, "return_to_draft": 2}
     EMITTERS = {"Stop", "refuse", "require"}
+    # The publisher's own functions that turn whatever a call inside the function they are handed raises (an
+    # `ApiError` or a `Stop`) into a value: a call inside a lambda handed to one of them emits nothing.
+    CATCHERS = {"problem_of", "attempt"}
+    # The `require_ours` calls each covered site must hold: publish's first pass (one loop over its records),
+    # GitHub's answer to the update and the readback pass in `classify_publication`, and the readback after a revert.
+    IDENTITY_CHECKS = {"contain_publication": 0, "classify_publication": 2, "return_to_draft": 1,
+                       "withhold_revert": 0, "publish (first pass)": 1}
     # A claim about the release's state, or a next action for it.
     CLAIM = re.compile(r"reads as (a draft|published|absent)|still reads|a draft again|is published|by hand|escalat|"
                        r"promotion is withheld|publish again|read (it|the release) back", re.IGNORECASE)
@@ -2135,6 +2143,11 @@ class PublisherCode:
         "problem.next_action": "the forward of a confirmed contradiction's own next action: routing that path through "
                                "conclude would let a failed read hide a confirmed contradiction, which is the 589 "
                                "class",
+        "require_snapshot": "publish's first pass: the shared pre-write check (another release naming the tag, a state "
+                            "disagreement, absence, a prerelease, or a failed read, each with its own next action, "
+                            "such as the documented way out for a second release), exempt only after the loop that "
+                            "runs `require_ours` on every record the pass read, so a record that moved has already "
+                            "been escalated through conclude",
     }
     # Exempt by name and outside the choke point: none of them may appear in a covered function.
     OUTSIDE = {
@@ -2170,9 +2183,43 @@ class PublisherCode:
                        name.id for name in ast.walk(handler.type) if isinstance(name, ast.Name)}
                        for handler in statement.handlers) for statement in nodes)
 
-    def exemption(self, node):
+    def emitters(self):
+        """`EMITTERS` and every function of the publisher, apart from the choke point and `CATCHERS`, that calls one,
+        directly or through another (calls inside a lambda handed to a catcher, and calls of a parameter, left out)."""
+        found = set(self.EMITTERS)
+        while True:
+            more = {name for name, function in self.functions.items() if "." not in name
+                    and name not in found | self.CATCHERS | self.CONCLUSIONS | {"conclude"}
+                    and any(called in found for called in self.calls(list(own_nodes(function)), function).values())}
+            if not more:
+                return found
+            found |= more
+
+    def calls(self, nodes, function=None):
+        """{id of a call: the name it calls} for the calls by name among `nodes` that can raise into them: not inside
+        a lambda handed to a catcher, and not of one of `function`'s parameters."""
+        params = {arg.arg for arg in ast.walk(function.args) if isinstance(arg, ast.arg)} if function else set()
+        caught = {id(inner) for node in nodes if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                  and node.func.id in self.CATCHERS for argument in node.args if isinstance(argument, ast.Lambda)
+                  for inner in ast.walk(argument)}
+        return {id(node): node.func.id for node in nodes if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name) and id(node) not in caught and node.func.id not in params}
+
+    def after_identity_loop(self, node):
+        """Whether `node`, in publish, follows a loop over `release_reads(...)` whose body calls `require_ours`."""
+        publish = self.functions["publish"]
+        chains = statement_chains(publish)
+        return any(isinstance(loop, ast.For) and ast.unparse(loop.iter).startswith("release_reads(")
+                   and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                           and call.func.id == "require_ours" for body in loop.body for call in ast.walk(body))
+                   and dominates(chains, loop, node) for loop in own_nodes(publish))
+
+    def exemption(self, node, site=None):
         """The name of the exemption that covers an emitting call or raise, or None."""
         call = node.exc if isinstance(node, ast.Raise) else node
+        if site == "publish (first pass)" and isinstance(call, ast.Call) and isinstance(call.func, ast.Name) \
+                and call.func.id == "require_snapshot" and self.after_identity_loop(call):
+            return "require_snapshot"
         if isinstance(call, ast.Call) and len(call.args) >= 3:
             action = call.args[2]
             if isinstance(action, ast.Constant) and str(action.value).startswith("Reconcile the tag"):
@@ -2185,19 +2232,30 @@ class PublisherCode:
         """Each site in a covered function that emits, names a claim or next action, or uses a name kept outside the
         choke point, other than through `conclude`; and the exemptions found, by name."""
         claims = {name for name, value in self.constants.items() if self.CLAIM.search(value)}
+        emitters = self.emitters()
         violations, exempt = [], []
         for site, nodes in self.covered_nodes().items():
             inside = set()
+            function = self.functions.get(site)
+            if function is not None:
+                roots = function.body
+            else:
+                roots = [node for node in nodes if isinstance(node, ast.stmt)]
+            for root in roots:
+                for node in ast.walk(root):
+                    if node is not function and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        violations.append(f"{site}:{node.lineno}: {node.name} (a nested definition, which the check "
+                                          "does not follow)")
+            calls = self.calls(nodes, function)
             for node in nodes:
-                emits = isinstance(node, ast.Raise) or (isinstance(node, ast.Call) and isinstance(
-                    node.func, ast.Name) and node.func.id in self.EMITTERS)
+                emits = isinstance(node, ast.Raise) or calls.get(id(node)) in emitters
                 if emits and self.caught(nodes, node):
                     inside |= {id(child) for child in ast.walk(node)}
                     continue
                 if emits and id(node) not in inside:
                     if isinstance(node, ast.Raise) and node.exc is not None:
                         inside |= {id(child) for child in ast.walk(node.exc)}
-                    reason = self.exemption(node)
+                    reason = self.exemption(node, site)
                     if reason:
                         exempt.append((site, reason))
                         inside |= {id(child) for child in ast.walk(node)}
@@ -2217,8 +2275,14 @@ class PublisherCode:
     def gate_violations(self):
         """Each identity result (`still_ours`) in a covered site, in `conclude`, or in `require_ours` that gates no
         conclusion: not in the test of an `if` whose body concludes, nor kept in a name that such a test reads first.
-        Each function in `GATES` must hold exactly that many gates."""
+        Each function in `GATES` must hold exactly that many gates, and each covered site exactly the `require_ours`
+        calls `IDENTITY_CHECKS` pins."""
         violations = []
+        for site, nodes in self.covered_nodes().items():
+            count = sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and node.func.id == "require_ours" for node in nodes)
+            if count != self.IDENTITY_CHECKS[site]:
+                violations.append(f"{site}: {count} require_ours calls, not {self.IDENTITY_CHECKS[site]}")
         sites = {name: self.functions[name] for name in (*self.COVERED, "conclude", "require_ours", "publish")}
         for name, function in sites.items():
             chains, parents = statement_chains(function), self.parents(function)
@@ -2282,29 +2346,35 @@ class ClassCheckTest(unittest.TestCase):
 
     def test_every_conclusion_in_the_covered_functions_goes_through_the_choke_point(self):
         """In `contain_publication`, `classify_publication`, `return_to_draft`, `withhold_revert`, and publish's first
-        pass, nothing emits (a `raise`, `Stop`, `refuse`, or `require`), and no string or module constant names a
-        claim about the release's state or a next action for it, except through `conclude` or a site exempt by name
-        in `EXEMPT`, each with its reason (a raise that a handler of its own `try` catches is no emission). The
-        names in `OUTSIDE` (asset-level, tag-level, and generic next actions)
-        are exempt and used only outside these functions. Covered: a new site in a covered function. Not covered:
-        which read a site hands `conclude` (the behavior tests check that it is the pass's latest), a claim worded
-        outside `CLAIM`, and the functions outside the choke point (stage, promote, main, and publish after its first
-        pass)."""
+        pass, nothing emits (a `raise`, or a call of `Stop`, `refuse`, `require`, or a publisher function that calls
+        one, directly or through another), no string or module constant names a claim about the release's state or a
+        next action for it, and no function or class is defined, except through `conclude` or a site exempt by name
+        in `EXEMPT`, each with its reason. A raise that a handler of its own `try` catches, and a call inside a lambda
+        handed to `problem_of` or `attempt`, is no emission. The first pass's `require_snapshot` is exempt only after
+        its loop of `require_ours` over every record the pass read. The names in `OUTSIDE` (asset-level, tag-level,
+        and generic next actions) are exempt and used only outside these functions. Covered: a new emitting site in a
+        covered function, directly or through a helper, and the first pass's identity loop moved after its shared
+        check. Not covered: which read, kind, or status a site hands `conclude`, and which next action `conclude`
+        itself chooses (the behavior tests check those for each site); a claim worded outside `CLAIM`; a call of a
+        method or of a value that is not a publisher function by name; and the functions outside the choke point
+        (stage, promote, main, and publish after its first pass)."""
         violations, exempt = self.code.choke_point_violations()
         self.assertEqual(violations, [])
         self.assertEqual(exempt, [("classify_publication", "Reconcile the tag"),
-                                  ("classify_publication", "problem.next_action")])
+                                  ("classify_publication", "problem.next_action"),
+                                  ("publish (first pass)", "require_snapshot")])
         self.assertEqual(set(self.code.EXEMPT) | set(self.code.OUTSIDE),
-                         {"Reconcile the tag", "problem.next_action", "RECONCILE_ASSET", "RESTORE_PROMOTED_TAG",
-                          "readback_action"})
+                         {"Reconcile the tag", "problem.next_action", "require_snapshot", "RECONCILE_ASSET",
+                          "RESTORE_PROMOTED_TAG", "readback_action"})
 
     def test_every_identity_result_gates_a_conclusion(self):
         """`conclude` emits a claim only in the body of the `if` whose test is `still_ours` on the read it was given,
         and `require_ours` concludes only in the body of one; in the covered functions every `still_ours` result
         decides whether a conclusion follows (directly in an `if` test, or kept in a name that such a test reads
         before it is replaced); `conclude`, `require_ours`, and `return_to_draft` hold the number of gates `GATES`
-        pins. Covered: discarding, disabling, or removing any identity result there. Not covered: what the test
-        computes beyond reading the result."""
+        pins, and each covered site the number of `require_ours` calls `IDENTITY_CHECKS` pins. Covered: discarding,
+        disabling, or removing any identity result or `require_ours` call there. Not covered: what the test computes
+        beyond reading the result, and whether a `require_ours` call is reached (a loop over no records)."""
         self.assertEqual(self.code.gate_violations(), [])
 
 
@@ -2511,10 +2581,12 @@ class PublishTest(PublisherCase):
                         self.stub.releases[released][field] = value  # after the answer, before the readback
                     return answer
                 with unittest.mock.patch.object(self.publisher.GitHub, "update_release", reverting):
-                    receipt, _ = self.publish(expect=4)
+                    receipt, stderr = self.publish(expect=4)
                 self.assertEqual(receipt["status"], "unknown")
                 self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
                 self.assertEqual(self.stub.count("unpublish"), 1)
+                # The changed asset stays in the local detail beside the escalation, for the terminal only.
+                self.assertRegex(stderr, r"\n\{'id': [0-9]+, 'name': 'computer-use-linux-[^']+', .*'digest': None\}\n")
                 self.assertNotIn("it is a draft again", receipt["observations"]["result"])
                 self.assertIn(f"after returning it to draft: release {self.release_id} {reason}",
                               receipt["observations"]["result"])
@@ -2547,25 +2619,29 @@ class PublishTest(PublisherCase):
                 self.assertNotIn("by hand", receipt["next_action"])
 
     def test_a_release_retargeted_before_the_first_pass_is_refused_before_any_write(self):
-        # The release's target moves to another commit before the run: its ID and tag still match, but the first pass
-        # judges its target too, so the run refuses before deciding whether an earlier run published it, records no
-        # effect, and writes nothing, whether the release is still a draft or a verify-only rerun meets it published.
-        for label, published in (("a draft", False), ("a published release on a verify-only rerun", True)):
-            with self.subTest(label):
+        # The release moves to another commit or another tag before the run. The first pass judges each record's ID,
+        # tag, and target before any other check (a retagged release is missing from the listing of its tag too), so
+        # the run escalates before deciding whether an earlier run published it, records no effect, and writes
+        # nothing, whether the release is still a draft or a verify-only rerun meets it published.
+        for (label, published), (field, value) in itertools.product(
+                (("a draft", False), ("a published release on a verify-only rerun", True)),
+                (("target_commitish", "e" * 40), ("tag_name", "v9.9.9"))):
+            with self.subTest(label, field=field):
                 self.reset()
                 staged, _ = self.stage()
                 self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
                 if published:
                     self.publish()
-                self.stub.releases[self.release_id]["target_commitish"] = "e" * 40
+                self.stub.releases[self.release_id][field] = value
                 self.stub.calls.clear()
                 receipt, _ = self.publish(expect=2)
                 self.assertEqual(receipt["status"], "refused")
                 self.assertEqual(self.effects(receipt), [])
                 self.assertEqual(self.stub.calls, [])
-                self.assertEqual(receipt["observations"]["result"], "on the run's first read: release "
-                                 f"{self.release_id} targets another commit than the candidate "
-                                 f"{self.fixture.candidate}")
+                reason = (f"targets another commit than the candidate {self.fixture.candidate}"
+                          if field == "target_commitish" else "names another tag")
+                self.assertEqual(receipt["observations"]["result"],
+                                 f"on the run's first read: release {self.release_id} {reason}")
                 self.assertEqual(receipt["next_action"], self.publisher.PUBLISH_FIRST_PASS_MOVED)
 
     def test_a_publication_that_no_longer_shows_this_release_escalates(self):
@@ -2622,10 +2698,10 @@ class PublishTest(PublisherCase):
             value = read(instance, released)
             return value | {"tag_name": "v9.9.9"} if value is not None else value
         cases = (("a second release in the listing", "release", endpoint_fails, None,
-                  "not exactly the receipted", "GET releases/"),
+                  "not exactly the receipted", "GET releases/", "RECONCILE_RELEASES"),
                  ("another tag at the endpoint", "releases_for_tag", listing_fails, endpoint_names_another_tag,
-                  "names another tag", "GET releases returned"))
-        for label, failing, fails, shows, pattern, failed in cases:
+                  "names another tag", "GET releases returned", "PUBLISH_FIRST_PASS_MOVED"))
+        for label, failing, fails, shows, pattern, failed, action in cases:
             with self.subTest(label):
                 self.reset()
                 staged, _ = self.stage()
@@ -2640,6 +2716,7 @@ class PublishTest(PublisherCase):
                     receipt, stderr = self.publish(expect=2)
                 self.assertRegex(stderr, pattern)
                 self.assertIn(f"(a read also failed: {failed}", receipt["observations"]["result"])
+                self.assertEqual(receipt["next_action"], getattr(self.publisher, action))
                 self.assertEqual(self.effects(receipt), [])
                 self.assertNotIn("publish", self.stub.calls)
 
@@ -2780,20 +2857,46 @@ class PublishTest(PublisherCase):
                     self.assertEqual(result, f"GET releases/{self.release_id}/assets returned HTTP 503")
 
     def test_an_answer_contradiction_names_a_failed_read_beside_it(self):
-        # GitHub's answer to the publication update shows a prerelease, and the releases listing stops answering: the
-        # answer decides the run, and the failed read is named beside it.
-        update = self.publisher.GitHub.update_release
+        # GitHub's answer to the publication update shows a prerelease, and the releases listing, the release's own
+        # endpoint, or both stop answering. The answer is GitHub's own record of this write and still reads as this
+        # run's release, so it decides the run even with no later record read: the run fails with no revert, names
+        # the failed reads beside it, and says to reconcile the published release by hand.
+        update, read = self.publisher.GitHub.update_release, self.publisher.GitHub.release
+        for label, listing, endpoint in (("the listing", True, False), ("every endpoint read", False, True),
+                                         ("both", True, True)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                published = []
 
-        def answering(instance, released, payload):
-            answer = update(instance, released, payload)
-            if payload.get("draft") is False:
-                self.stub.faults["list-releases"] = (503, {"message": "injected"})
-                return answer | {"prerelease": True}
-            return answer
-        with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering):
-            receipt, _ = self.publish(expect=3)
-        self.assertIn(f"shows that release {self.release_id} is a prerelease (a read also failed: ",
-                      receipt["observations"]["result"])
+                def answering(instance, released, payload, listing=listing):
+                    answer = update(instance, released, payload)
+                    if payload.get("draft") is False:
+                        published.append(released)
+                        if listing:
+                            self.stub.faults["list-releases"] = (503, {"message": "injected"})
+                        return answer | {"prerelease": True}
+                    return answer
+
+                def reading(instance, released, endpoint=endpoint):
+                    if published and endpoint:
+                        raise self.publisher.ApiError("GET", f"releases/{released}", 503)
+                    return read(instance, released)
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "release", reading):
+                    receipt, _ = self.publish(expect=3)
+                result = receipt["observations"]["result"]
+                self.assertEqual(receipt["status"], "fail")
+                self.assertTrue(result.startswith("after publication: GitHub's answer to the update shows that "
+                                                  f"release {self.release_id} is a prerelease (a read also failed: "),
+                                result)
+                if endpoint:
+                    self.assertIn(f"GET releases/{self.release_id} returned HTTP 503", result)
+                self.assertEqual(receipt["next_action"], "Reconcile the published release by hand; promotion is "
+                                 "withheld.")
+                self.assertEqual(self.effects(receipt), [("publish", "applied")])
+                self.assertEqual(self.stub.count("unpublish"), 0)
 
     def test_a_failed_listing_read_before_publication_does_not_hide_a_changed_asset(self):
         # Before publication an asset changes and the last pass's listing read fails: the confirmed change decides the
@@ -2886,9 +2989,10 @@ class PublishTest(PublisherCase):
                     receipt, stderr = self.publish(expect=4)
                 self.assertEqual(self.stub.count("unpublish"), 0)
                 self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
-                self.assertEqual(receipt["next_action"], self.publisher.PUBLISH_READBACK_MOVED)
+                self.assertEqual(receipt["next_action"], self.publisher.REVERT_CHECK_MOVED)
                 reason = "names another tag" if field == "tag_name" else "targets another commit than the candidate"
-                self.assertIn(f"so the publisher sent no revert: release {self.release_id} {reason}", stderr)
+                self.assertIn(f"the release is read again just before any revert, so the publisher sent no revert: "
+                              f"release {self.release_id} {reason}", stderr)
                 release = self.stub.releases[self.release_id]
                 self.assertEqual((release[field], release["draft"]), (value, False))
 
