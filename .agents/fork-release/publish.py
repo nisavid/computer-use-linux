@@ -1474,6 +1474,8 @@ def publish(ctx, record, gh, args):
     for read in release_reads(first, release_id):  # its ID, tag, and target, before any other check of the pass
         require_ours(manifest, release_id, read, "first-pass", "refused", "on the run's first read",
                      failed_reads(problems))
+    if not release_reads(first, release_id) and not isinstance(first.listing, Failed):  # no record of it was read
+        conclude(manifest, release_id, first.endpoint, "first-pass", "refused", "on the run's first read")
     require_snapshot(problems)  # with every record it read shown to be this run's release
     already = release_state(first.endpoint) == "published"
     answer = None  # GitHub's answer to the publication update, which no later read can show

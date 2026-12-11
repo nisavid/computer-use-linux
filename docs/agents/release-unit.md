@@ -606,7 +606,9 @@ its target: one that does not refuses the run before any write and before any
 other check of the pass, with the escalation below, and the pass's failed
 reads named beside it. Both records must also show no prerelease, and when one
 read fails, a contradiction that the other shows is reported first, with the
-failed read beside it. When
+failed read beside it. When the endpoint read fails and the listing does not
+name the release, no record of it was read: the run refuses with the
+escalation below and no claim about the release. When
 the listing names the release in another
 state than its endpoint (as when one of them lags), `publish` refuses before
 any check that only a write needs, and its next action is to dispatch again

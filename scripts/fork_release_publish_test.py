@@ -2720,6 +2720,31 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.effects(receipt), [])
                 self.assertNotIn("publish", self.stub.calls)
 
+        # With the endpoint read failing, a listing that does not name the release leaves no record of it read: the
+        # run escalates as for a release that was not read, and claims nothing about the releases naming the tag.
+        def listing_omits(instance, tag):
+            return [release for release in listing(instance, tag) if release.get("id") != self.release_id]
+        for label, second in (("a listing that omits the release", False),
+                              ("a listing that names only another release", True)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                if second:
+                    self.stub.add_release(target=self.fixture.candidate)
+                self.stub.calls.clear()
+                with unittest.mock.patch.object(self.publisher.GitHub, "release", endpoint_fails), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing_omits):
+                    receipt, stderr = self.publish(expect=2)
+                self.assertEqual(receipt["status"], "refused")
+                self.assertRegex(receipt["observations"]["result"],
+                                 rf"^on the run's first read: release {self.release_id} is not shown to be this "
+                                 rf"run's publication, since reading it back failed: GET releases/{self.release_id}")
+                self.assertNotIn("not exactly the receipted", receipt["observations"]["result"] + stderr)
+                self.assertEqual(receipt["next_action"], self.publisher.UNREAD_ESCALATION)
+                self.assertEqual(self.effects(receipt), [])
+                self.assertNotIn("publish", self.stub.calls)
+
     def test_a_failed_release_read_after_publication_does_not_hide_a_moved_tag(self):
         # After publication the tag moves off the candidate and every later read of the release's own endpoint fails.
         # The moved tag is reported first, with the failed read beside it, and no revert is sent; a failed endpoint
