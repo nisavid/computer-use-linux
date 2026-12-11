@@ -1763,6 +1763,33 @@ class PublishTest(PublisherCase):
                 release = self.stub.releases[self.release_id]
                 self.assertEqual((release[field], release["draft"]), (value, False))
 
+    def test_a_failed_read_before_the_revert_withholds_it(self):
+        # The assets change after publication, and the read just before the revert fails: with the record's identity
+        # unknown, no revert is sent.
+        update, read, reads = self.publisher.GitHub.update_release, self.publisher.GitHub.release, []
+
+        def publishing(instance, released, payload):
+            answer = update(instance, released, payload)
+            if payload.get("draft") is False:
+                reads.append("published")
+                release = self.stub.releases[released]
+                self.stub.assets[release["assets"][0]].update({"data": b"changed", "digest": None})
+            return answer
+
+        def reading(instance, released):
+            if reads:
+                reads.append("read")
+                if len(reads) == 3:  # the endpoint read of the pass, then the read before the revert
+                    raise self.publisher.ApiError("GET", f"releases/{released}", reason="no response")
+            return read(instance, released)
+        with unittest.mock.patch.object(self.publisher.GitHub, "update_release", publishing), \
+                unittest.mock.patch.object(self.publisher.GitHub, "release", reading):
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(self.stub.count("unpublish"), 0)
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
+        self.assertEqual(receipt["next_action"], self.publisher.REVERT_WITHHELD)
+        self.assertIn(f"reading release {self.release_id} again before the revert failed", stderr)
+
     def test_publish_keeps_the_assets_and_leaves_latest_selection_off(self):
         before = list(self.stub.releases[self.release_id]["assets"])
         receipt, _ = self.publish()
