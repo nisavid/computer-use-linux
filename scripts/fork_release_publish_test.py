@@ -1594,8 +1594,9 @@ class PublishTest(PublisherCase):
     def test_a_tag_that_appears_while_publish_verifies_a_tagless_draft_refuses_the_write(self):
         with self.tag_changing_while_publish_verifies(lambda: self.annotate("d" * 40)):
             receipt, stderr = self.publish(expect=2)
-        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed while publish verified the draft: it reads as d{{40}} \\(tag\\), "
-                                 "not None")
+        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed while publish verified the draft: "
+                                 "it reads as d{40} \\(tag\\), not None")
+        self.assertIn("keeping the new tag means running stage again", receipt["next_action"])
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])
@@ -1606,8 +1607,8 @@ class PublishTest(PublisherCase):
         draft = self.save(staged, "draft-tagged.json")
         with self.tag_changing_while_publish_verifies(lambda: self.annotate("b" * 40)):
             receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(draft))
-        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed while publish verified the draft: it reads as b{{40}} \\(tag\\), "
-                                 "not a{40} \\(tag\\)")
+        self.assertRegex(stderr, f"tag {re.escape(TAG)} changed while publish verified the draft: "
+                                 "it reads as b{40} \\(tag\\), not a{40} \\(tag\\)")
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 0)
         self.assertTrue(self.stub.releases[self.release_id]["draft"])

@@ -161,10 +161,11 @@ def strict_json(data, what):
 # The shape checks below are a second line of defence, for the receipts a workflow reads and for every receipt the
 # publisher writes (which pass through `redact`). They match only the listed shapes: they hold every string to
 # printable ASCII and refuse absolute and home-relative paths, other URLs, email addresses, and the listed credential
-# shapes, but a relative path and a credential of another shape (`token=...`, `password: ...`) pass them. A URL of this repository is exempt only
-# from the path and other-URL checks: its text is still checked for email addresses and credentials. No receipt the
-# publisher writes holds a URL (its messages name request paths only), so a repository URL may carry a path and
-# nothing else: any query, fragment, or `@` (userinfo included) is refused, with no allow-list of query shapes.
+# shapes, but a relative path and a credential of another shape (`token=...`, `password: ...`) pass them. A URL of
+# this repository is exempt only from the path and other-URL checks: its text is still checked for email addresses
+# and credentials. No receipt the publisher writes holds a URL (its messages name request paths only), so a
+# repository URL may carry a path and nothing else: any query, fragment, or `@` (userinfo included) is refused, with
+# no allow-list of query shapes.
 
 # A URL of this repository: the bare repository URL, optionally with `.git`, then either a path, query, fragment, or
 # `@` (the last three refused below), or only sentence punctuation before the end or a space. A longer repository
@@ -765,7 +766,7 @@ def require_recorded_tag(tag, observed, recorded, source):
         refuse(f"the {source} receipt records no valid tag identity")
     got = (observed["tag_object"], observed["tag_object_type"]) if observed else None
     if got != want:
-        refuse(f"tag {tag} reads as {f'{got[0]} ({got[1]})' if got else None}, not the tag object {want[0]} "
+        refuse(f"tag {tag} reads as {describe_tag(observed)}, not the tag object {want[0]} "
                f"({want[1]}) that the {source} receipt records: the tag was replaced",
                "Reconcile the tag with the receipts; the publisher never moves or replaces a tag.")
 
@@ -998,7 +999,9 @@ def stage(ctx, record, gh, args):
             raise Stop("refused", f"the provider rejected draft creation: {error}",
                        "Read the releases back with `observe` and reconcile before staging again.",
                        error.detail) from None
-        created_id = api_id(created.get("id"))  # None when the provider's answer names no numeric ID
+        # Both sources validated the ID: the create answer just above, and the listing, which refuses a release
+        # without a numeric ID.
+        created_id = api_id(created.get("id"))
         settled = readback(lambda: gh.releases_for_tag(tag), lambda value: len(value) >= 1)
         ids = [item.get("id") for item in settled]
         if not ids:
@@ -1109,12 +1112,13 @@ def publish(ctx, record, gh, args):
         if current_tag != observed_tag:
             refuse(f"tag {tag} changed while publish verified the draft: it reads as {describe_tag(current_tag)}, "
                    f"not {describe_tag(observed_tag)}",
-                   "Read the tag back with `observe` and reconcile it before publishing again.")
+                   "Read the tag back with `observe` and reconcile it before publishing again. When the draft "
+                   "receipt records no tag, keeping the new tag means running stage again so that a new draft "
+                   "receipt records it.")
         # The write creates the tag only when none exists; it must not adopt one that appeared after staging.
         # (A verify-only rerun cannot tell its own earlier creation from a replacement, so it does not check this.)
         if draft.get("tag") is None and observed_tag is not None:
-            refuse(f"the draft receipt records no tag, but tag {tag} now exists as {observed_tag['tag_object']} "
-                   f"({observed_tag['tag_object_type']})",
+            refuse(f"the draft receipt records no tag, but tag {tag} now exists as {describe_tag(observed_tag)}",
                    "Reconcile the tag, then run stage again so that a new draft receipt records it.")
         entry = record.write("publish", release_id=release_id)
         try:
