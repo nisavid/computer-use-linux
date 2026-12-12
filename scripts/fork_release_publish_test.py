@@ -2776,37 +2776,97 @@ class PublishTest(PublisherCase):
                 self.assertIn("the release holds an unapproved asset (ID 999999)", stderr)
                 self.assertIs(self.stub.releases[self.release_id]["draft"], True)
 
-    def test_a_revert_needs_the_same_change_on_both_reads_of_the_asset_listing(self):
-        # The second read of the assets before a revert shows another change than the first: another unapproved asset,
-        # the asset re-uploaded again (the same message, another listing), or other bytes (the same message, another
-        # asset). The change is not confirmed, so no revert is sent and the run ends unknown.
-        listing, calls = self.publisher.GitHub.release_assets, []
-        name = sorted(self.fixture.assets())[0]
+    def after_publication(self, edit, failing=()):
+        """Patch the asset listing once the publication update is sent: its n-th read from then on returns
+        `edit(n, read)`, where `read()` reads the stub's listing, and a byte read of an asset ID in `failing` fails.
+        Return the patch and the list of those reads."""
+        listing, reading, reads = self.publisher.GitHub.release_assets, self.publisher.GitHub.asset_bytes, []
 
-        def swap():
-            (asset_id,) = [a for a in self.stub.releases[self.release_id]["assets"]
-                           if self.stub.assets[a]["name"] == name]
-            data = b"one" * len(calls)  # the same size message on both reads, another size in each
-            self.stub.assets[asset_id].update(data=data, size=len(data), digest=None)
-        for label, change in (("another unapproved asset", None), ("re-uploaded again", self.reupload_asset),
-                              ("other bytes", swap)):
+        def listed(instance, released):
+            if "publish" not in self.stub.calls:
+                return listing(instance, released)
+            reads.append(1)
+            return edit(len(reads), lambda: listing(instance, released))
+
+        def read_bytes(instance, asset_id):
+            if asset_id in failing:
+                raise self.publisher.ApiError("GET", "a release asset", 502)
+            return reading(instance, asset_id)
+        patches = contextlib.ExitStack()
+        patches.enter_context(unittest.mock.patch.object(self.publisher.GitHub, "release_assets", listed))
+        patches.enter_context(unittest.mock.patch.object(self.publisher.GitHub, "asset_bytes", read_bytes))
+        return patches, reads
+
+    def published_with_two_reads_of_a_change(self, edit, expect, failing=()):
+        """Stage a fresh draft, publish it with `after_publication(edit, failing)`, and return the receipt and stderr;
+        the listing is read twice after the update, once by the pass and once before a revert."""
+        self.reset()
+        staged, _ = self.stage()
+        self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+        patches, reads = self.after_publication(edit, failing)
+        with patches:
+            receipt, stderr = self.publish(expect=expect)
+        self.assertEqual(len(reads), 2)
+        return receipt, stderr
+
+    def test_the_same_change_returns_the_release_to_draft_whatever_else_moves_between_the_reads(self):
+        # The change is keyed by the ID, name, and kind of each asset that differs, so what else moves between the two
+        # reads leaves it the same change, and the release is returned to draft: an unapproved asset's state (a starter
+        # upload that completes), the listing's order, an approved asset's wrong bytes, or a byte read of another asset
+        # that fails on the first read only.
+        extras, failing = [dict(self.EXTRA), dict(self.EXTRA, id=999998, name="unapproved-2.bin")], []
+
+        def swap(data, read, at=(-1,)):  # by default the last asset listed, after the one whose byte read fails
+            for index in at:
+                self.stub.assets[self.stub.releases[self.release_id]["assets"][index]].update(
+                    data=data, size=len(data), digest=None)
+            return read()
+
+        def fail_first(n, read):
+            failing[:] = self.stub.releases[self.release_id]["assets"][:1] if n == 1 else []
+            return swap(b"swapped", read)
+        for label, edit in (
+                ("starter, then uploaded", lambda n, read: read() + [dict(self.EXTRA,
+                                                                          state=("starter", "uploaded")[n - 1])]),
+                ("two unapproved assets in reversed order", lambda n, read: (read() + extras)[::(1, -1)[n - 1]]),
+                ("other wrong bytes of another size", lambda n, read: swap(b"one" * n, read)),
+                ("two wrong assets in reversed order",
+                 lambda n, read: swap(b"swapped", read, (0, -1))[::(1, -1)[n - 1]]),
+                ("a byte read of another asset fails first", fail_first)):
             with self.subTest(label):
-                self.reset()
-                staged, _ = self.stage()
-                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
-                calls.clear()
+                receipt, _ = self.published_with_two_reads_of_a_change(edit, 3, failing)
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+                self.assertIs(self.stub.releases[self.release_id]["draft"], True)
 
-                def listed(instance, released, change=change):
-                    if "publish" not in self.stub.calls:
-                        return listing(instance, released)
-                    calls.append(1)
-                    if change is not None:
-                        change()
-                        return listing(instance, released)
-                    return listing(instance, released) + [dict(self.EXTRA, id=999999 - len(calls),
-                                                               name=f"other{len(calls)}")]
-                with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", listed):
-                    receipt, stderr = self.publish(expect=4)
+    def test_a_revert_needs_the_same_change_on_both_reads_of_the_asset_listing(self):
+        # The second read of the assets before a revert shows another change than the first: another asset, by its ID
+        # or its name, re-uploaded again (another ID), missing, or listed twice. The change is not confirmed, so no
+        # revert is sent and the run ends unknown.
+        def reupload(read, data=None):
+            name = sorted(self.fixture.assets())[0]
+            assets = self.stub.releases[self.release_id]["assets"]
+            (asset_id,) = [a for a in assets if self.stub.assets[a]["name"] == name]
+            assets.remove(asset_id)
+            same = self.stub.assets.pop(asset_id)["data"]
+            self.stub.add_asset(self.release_id, name, same if data is None else data)
+            return read()
+
+        def without(n, read):
+            return [asset for index, asset in enumerate(read()) if index != n - 1]
+
+        def twice(n, read):
+            listed = read()
+            return listed + [dict(listed[0], id=999990 + n)]
+        for label, edit in (
+                ("an unapproved asset of the same name", lambda n, read: read() + [dict(self.EXTRA, id=999999 - n)]),
+                ("an unapproved asset renamed", lambda n, read: read() + [dict(self.EXTRA, name=f"other{n}")]),
+                ("re-uploaded again", lambda n, read: reupload(read)),
+                ("re-uploaded again with other bytes", lambda n, read: reupload(read, b"other")),
+                ("another asset missing", without),
+                ("another asset missing beside an unapproved one", lambda n, read: without(n, read) + [self.EXTRA]),
+                ("another asset listed twice", twice)):
+            with self.subTest(label):
+                receipt, stderr = self.published_with_two_reads_of_a_change(edit, 4)
                 self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
                 self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_BEFORE_REVERT)
                 self.assertIn("a second read of its assets shows another change", stderr)
@@ -4958,9 +5018,22 @@ class PromoteTest(PublisherCase):
         self.assertIn("shows another asset list than the run's other reads, or none", stderr)
         self.assertEqual(self.stable(), self.fixture.manifest["catalog"]["commit"])
 
+    def test_an_asset_disagreement_after_a_push_that_wrote_nothing_refuses(self):
+        # The remote refuses promote's push while the ref already reads the promotion commit, so the run wrote nothing;
+        # a record of the release that then shows another asset list refuses the promotion, as before the push.
+        previous = self.seed_stable()
+        competing, attempts = self.competitor_delivers_and_the_push_is_refused()
+        with competing, self.embeds(lambda a: a + [self.EXTRA], ("release",), when=lambda: bool(attempts)):
+            receipt, _ = self.promote(preimage=previous, expect=2)
+        self.assertEqual((receipt["status"], self.effects(receipt)), ("refused", [("push", "rejected")]))
+        self.assertEqual(receipt["next_action"], f"{self.publisher.STABLE_REF} already names this release. "
+                                                 f"{self.publisher.ASSETS_DISAGREE_READ}")
+        self.assertEqual((self.pushes, self.stable()), ([], receipt["identities"]["promotion_commit"]))
+
     def test_a_same_bytes_upload_passes_promotion(self):
-        # Promote judges each asset by its bytes and its anonymous download, never by its ID: an asset re-uploaded with
-        # the manifest's exact bytes, before promote or between its last pass before the push and the push, passes.
+        # Promote judges each asset by its bytes and its anonymous download, never by a receipted ID: an asset
+        # re-uploaded with the manifest's exact bytes, before promote or between its last pass before the push and the
+        # push, passes.
         def reupload():
             name, data = self.delete_published_asset()
             self.stub.add_asset(self.release_id, name, data)
