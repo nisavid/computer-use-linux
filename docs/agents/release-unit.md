@@ -936,7 +936,7 @@ each a write this run did not make; each is accepted as a stated pass case:
   The description that stage writes carries the manifest SHA-256 and the
   source commit, which an edit can alter, while the served assets themselves
   stay verified against the manifest.
-- The latest mark: after publish's check, a release that someone else marks
+- The latest mark: after publish's check, someone else marking this release
   latest does not stop `promote`, which records GitHub's latest release before
   the push as `latest_release_id` without judging it. `promote` requires the
   public-download receipt and, before it pushes, downloads every approved
@@ -1176,6 +1176,11 @@ These limits hold until a live run observes otherwise:
   it back. Whether GitHub serves an asset's downloads with the content type it
   stores for the asset, and whether that content type can change after upload,
   is unobserved.
+- A published release's target as GitHub reports it after publish's readback
+  is unobserved: `promote` does not judge it.
+- Whether a launcher outside this repository reads the fork's
+  `/releases/latest` is unobserved; nothing in this repository does, apart
+  from the publisher's own check.
 - The run fields that select receipt artifacts (`path`, `head_branch`, and
   `status` of a workflow run), and the stub's fidelity to the release and asset
   endpoints, are checked against live GitHub on the first live run.

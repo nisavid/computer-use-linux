@@ -4473,6 +4473,15 @@ class PromoteTest(PublisherCase):
         self.assertTrue(written)
         self.assertFalse([url for url in written if re.search(f"/releases/{older}(/|\\?|$)", url)])
 
+    def test_a_latest_mark_after_publication_does_not_stop_promotion(self):
+        # The accepted latest-mark case: someone marks this release latest after publish's check. Promote records the
+        # mark without judging it, verifies the assets and their anonymous downloads, and pushes.
+        self.stub.latest_override = self.release_id
+        receipt, _ = self.promote()
+        self.assertEqual((receipt["status"], self.effects(receipt)), ("pass", [("push", "applied")]))
+        self.assertEqual(receipt["observations"]["latest_release_id"], self.release_id)
+        self.assertEqual(len(self.pushes), 1)
+
     def test_a_published_release_missing_an_asset_names_reconciliation_not_staging(self):
         asset = self.stub.releases[self.release_id]["assets"].pop()
         del self.stub.assets[asset]
