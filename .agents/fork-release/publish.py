@@ -1469,13 +1469,17 @@ def publish(ctx, record, gh, args):
     # The release's own endpoint and the listing decide together whether an earlier run published it, and only while
     # both still read as this release: when either shows another release or the two disagree on its state, the run
     # refuses before any check that only a write needs, and a failed read of one hides no contradiction the other shows.
+    # The exception: a failed or absent endpoint read settles nothing, so the listing cannot stand in for it. When one
+    # read fails and no record of the release was read, the run escalates with no claim about the release; when both
+    # fail, it refuses on the first failed read, which claims nothing either (an accepted limit).
     first = release_snapshot(gh, manifest, release_id, records_only=True)
     problems = snapshot_problems(first, manifest, release_id, "publish", draft=None)
     for read in release_reads(first, release_id):  # its ID, tag, and target, before any other check of the pass
         require_ours(manifest, release_id, read, "first-pass", "refused", "on the run's first read",
                      failed_reads(problems))
-    if not release_reads(first, release_id) and not isinstance(first.listing, Failed):  # no record of it was read
-        conclude(manifest, release_id, first.endpoint, "first-pass", "refused", "on the run's first read")
+    failed = [read for read in (first.endpoint, first.listing) if isinstance(read, Failed)]
+    if len(failed) == 1 and not [read for read in release_reads(first, release_id) if read is not None]:
+        conclude(manifest, release_id, failed[0], "first-pass", "refused", "on the run's first read")
     require_snapshot(problems)  # with every record it read shown to be this run's release
     already = release_state(first.endpoint) == "published"
     answer = None  # GitHub's answer to the publication update, which no later read can show
@@ -1676,7 +1680,8 @@ def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=Non
         raise Stop(status, f"{lead}{claim}{tail}", action, detail)
     if isinstance(read, dict):
         raise Stop(status, f"{lead}: {moved_reason(read, manifest, release_id)}{tail}", moved, detail)
-    unread = f"reading it back failed: {read.error}" if isinstance(read, Failed) else (
+    reading = "the run's first read of it" if kind == "first-pass" else "reading it back"
+    unread = f"{reading} failed: {read.error}" if isinstance(read, Failed) else (
         "it reads as absent" if read is None else "the run was interrupted while reading it")
     raise Stop(status, f"{lead}: release {release_id} is not shown to be this run's publication, since "
                f"{unread}{tail}", UNREAD_ESCALATION, detail)

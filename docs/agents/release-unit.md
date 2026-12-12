@@ -606,9 +606,16 @@ its target: one that does not refuses the run before any write and before any
 other check of the pass, with the escalation below, and the pass's failed
 reads named beside it. Both records must also show no prerelease, and when one
 read fails, a contradiction that the other shows is reported first, with the
-failed read beside it. When the endpoint read fails and the listing does not
-name the release, no record of it was read: the run refuses with the
-escalation below and no claim about the release. When
+failed read beside it. A failed or absent endpoint read settles nothing, so
+the listing cannot stand in for it: when one read fails and no record of the
+release was read (the endpoint read fails and the listing does not name the
+release, or the endpoint reads as absent and the listing read fails), the run
+refuses with the escalation below and no claim about the release. A release
+absent at its endpoint and missing from a listing that was read is refused
+with the way out for the releases naming the tag. When both reads fail, the
+run refuses on the first failed read, with no claim about the release and the
+usual readback next action; this is an accepted limit, since neither read
+shows anything to escalate. When
 the listing names the release in another
 state than its endpoint (as when one of them lags), `publish` refuses before
 any check that only a write needs, and its next action is to dispatch again
@@ -715,9 +722,13 @@ reads that withhold it, and a failed read of the release or its assets in the
 readback pass, each end `unknown` without a revert; an interruption while the
 publisher removes its scratch files, even after a revert, ends `unknown`. A
 failed read of the release names the escalation for a release that was not
-read; the others name the usual readback next action (or, for an update whose
-outcome is unknown while the release still reads as a draft, the fourth exit's
-next action below), unless the readback pass
+read. Each interruption, and a failed read of the assets, names the usual
+readback next action: read the release, tag, and assets back with `observe`,
+before any further write after an interruption, and then reconcile after a
+failed read. The exception is a failed read of the assets after
+an update whose outcome is unknown while the release still reads as a draft:
+it takes the fourth exit's next action for matching assets, below, with the
+failed read named beside it. All of these hold unless the readback pass
 confirmed a contradiction: that is reported first, with the failed read named
 beside it (a run whose update GitHub acknowledged then ends `fail`), and when
 the read of the release failed while the assets differ from the draft receipt,
@@ -726,8 +737,9 @@ was lost while the
 release's own endpoint still shows a draft after every readback: it ends
 `unknown` and sends no revert, since that read cannot tell a stale read from an
 update never applied. It still checks the assets against the draft receipt.
-When they match, its next action is to read the release back and publish again
-only once it is confirmed to be an unchanged draft. When they differ, its next
+When they match, or their read fails (named beside it), its next action is to
+read the release back and publish again only once it is confirmed to be an
+unchanged draft. When they differ, its next
 action says that the release may be public with changed assets: read it back
 now, and make it a draft by hand if it is published and still shows that
 release ID, tag, and target, then reconcile its assets with the draft receipt.

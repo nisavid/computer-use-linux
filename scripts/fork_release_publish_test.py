@@ -2720,12 +2720,26 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.effects(receipt), [])
                 self.assertNotIn("publish", self.stub.calls)
 
-        # With the endpoint read failing, a listing that does not name the release leaves no record of it read: the
-        # run escalates as for a release that was not read, and claims nothing about the releases naming the tag.
+        # A failed or absent endpoint read settles nothing. When one read fails and no record of the release was read
+        # (the endpoint failing beside a listing that does not name the release, or reading as absent beside a failed
+        # listing), the run escalates as for a release that was not read and claims nothing about it. An absent
+        # endpoint beside a listing that was read and omits the release keeps the way out for the releases naming the
+        # tag; when both reads fail, the run refuses on the first failed read, with no claim (an accepted limit).
         def listing_omits(instance, tag):
             return [release for release in listing(instance, tag) if release.get("id") != self.release_id]
-        for label, second in (("a listing that omits the release", False),
-                              ("a listing that names only another release", True)):
+
+        def endpoint_absent(instance, released):
+            return None
+        cases = (("the endpoint failing, a listing that omits the release", endpoint_fails, listing_omits, False,
+                  "unread", "GET releases/"),
+                 ("the endpoint failing, a listing that names only another release", endpoint_fails, listing_omits,
+                  True, "unread", "GET releases/"),
+                 ("the endpoint absent, the listing failing", endpoint_absent, listing_fails, False,
+                  "unread", "GET releases returned"),
+                 ("the endpoint absent, a listing that omits the release", endpoint_absent, listing_omits, False,
+                  "reconcile", None),
+                 ("both reads failing", endpoint_fails, listing_fails, False, "failed", None))
+        for label, at_endpoint, in_listing, second, expected, failed in cases:
             with self.subTest(label):
                 self.reset()
                 staged, _ = self.stage()
@@ -2733,17 +2747,27 @@ class PublishTest(PublisherCase):
                 if second:
                     self.stub.add_release(target=self.fixture.candidate)
                 self.stub.calls.clear()
-                with unittest.mock.patch.object(self.publisher.GitHub, "release", endpoint_fails), \
-                        unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing_omits):
+                with unittest.mock.patch.object(self.publisher.GitHub, "release", at_endpoint), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", in_listing):
                     receipt, stderr = self.publish(expect=2)
+                result = receipt["observations"]["result"]
                 self.assertEqual(receipt["status"], "refused")
-                self.assertRegex(receipt["observations"]["result"],
-                                 rf"^on the run's first read: release {self.release_id} is not shown to be this "
-                                 rf"run's publication, since reading it back failed: GET releases/{self.release_id}")
-                self.assertNotIn("not exactly the receipted", receipt["observations"]["result"] + stderr)
-                self.assertEqual(receipt["next_action"], self.publisher.UNREAD_ESCALATION)
                 self.assertEqual(self.effects(receipt), [])
                 self.assertNotIn("publish", self.stub.calls)
+                if expected == "unread":
+                    self.assertTrue(result.startswith(
+                        f"on the run's first read: release {self.release_id} is not shown to be this run's "
+                        f"publication, since the run's first read of it failed: {failed}"), result)
+                    for claim in ("not exactly the receipted", "absent", "reading it back"):
+                        self.assertNotIn(claim, result + stderr)
+                    self.assertEqual(receipt["next_action"], self.publisher.UNREAD_ESCALATION)
+                elif expected == "reconcile":
+                    self.assertIn("not exactly the receipted", result)
+                    self.assertEqual(receipt["next_action"], self.publisher.RECONCILE_RELEASES)
+                else:  # the first failed read in the pass's order (the listing), with its readback next action
+                    self.assertEqual(result, "GET releases returned HTTP 503")
+                    self.assertEqual(receipt["next_action"],
+                                     self.publisher.readback_action("publish", "then reconcile"))
 
     def test_a_failed_release_read_after_publication_does_not_hide_a_moved_tag(self):
         # After publication the tag moves off the candidate and every later read of the release's own endpoint fails.
