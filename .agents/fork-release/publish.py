@@ -730,23 +730,36 @@ class GitHub:
         return status, payload
 
 
-def readback(read, settled):
-    """Read until `settled(value)` or the attempts run out; return the last value. Reads only, never writes."""
+def readback(read, settled, stop=None):
+    """Read until `settled(value)`, or `stop(value)`, or the attempts run out; return the last value. Reads only."""
     value = read()
     for _ in range(READBACK_ATTEMPTS - 1):
-        if settled(value):
+        if settled(value) or (stop is not None and stop(value)):
             break
         time.sleep(READBACK_DELAY)
         value = read()
     return value
 
 
-def resolve(read, settled, message, next_action):
+def stop_when_moved(manifest, release_id, records=lambda value: [value] if isinstance(value, dict) else []):
+    """The readback rule (Publisher, in docs/agents/release-unit.md) as a `readback` stop: a read whose records
+    (`records(value)`) include one that no longer reads as this run's release ends the poll; one with none does not."""
+    return lambda value: not all(still_ours(record, manifest, release_id) for record in records(value))
+
+
+def asset_keys(assets):
+    """The sorted ID and name of each asset a list (an answer, a listing, or a receipt) shows, or None for no list."""
+    if not isinstance(assets, list) or not all(isinstance(asset, dict) for asset in assets):
+        return None
+    return sorted(repr((asset.get("id"), asset.get("name"))) for asset in assets)
+
+
+def resolve(read, settled, message, next_action, stop: typing.Callable[..., Stop] = Stop):
     """Read back an unknown write; a failed read leaves the outcome unknown, never fail or refused."""
     try:
         return readback(read, settled)
     except (ApiError, Stop) as error:
-        raise Stop("unknown", f"{message}, and reading it back failed: {error}", next_action,
+        raise stop("unknown", f"{message}, and reading it back failed: {error}", next_action,
                    getattr(error, "detail", None)) from None
 
 
@@ -1074,7 +1087,8 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
             public = attempt(lambda: anonymous_downloads(gh, manifest))
     if settle:
         endpoint = attempt(lambda: readback(lambda: gh.release(release_id),
-                                            lambda value: value is not None and value.get("draft") is False))
+                                            lambda value: value is not None and value.get("draft") is False,
+                                            stop_when_moved(manifest, release_id)))
     else:
         endpoint = attempt(lambda: gh.release(release_id))
     if contain is not None:
@@ -1082,7 +1096,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     if settle and not isinstance(endpoint, Failed):
         listing = attempt(lambda: readback(lambda: gh.releases_for_tag(tag), lambda listed: any(
             release.get("id") == release_id and release_state(release) == release_state(endpoint)
-            for release in listed)))
+            for release in listed), stop_when_moved(manifest, release_id, lambda listed: listed)))
     else:
         listing = attempt(lambda: gh.releases_for_tag(tag))
     if not records_only:
@@ -1421,22 +1435,29 @@ def stage(ctx, record, gh, args):
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
             unknown = f"the upload of {name} has an unknown outcome"
+
+            def upload_stop(status, message, action, detail=None):
+                """A stop after this upload, its next action chosen from one read of the release by its ID."""
+                current = attempt(lambda: gh.release(release_id))
+                note, reads = also_failed([current.error]) if isinstance(current, Failed) else "", [current]
+                reads = reads if isinstance(current, dict) else []
+                return Stop(status, message + note, staging_action(reads, manifest, release_id, action), detail)
             assets = resolve(lambda: gh.release_assets(release_id),
                              lambda value: any(asset.get("name") == name and asset.get("state") == "uploaded"
                                                for asset in value),
-                             unknown, "Read the draft's assets back before any further write.")
+                             unknown, "Read the draft's assets back before any further write.", upload_stop)
             visible = [asset for asset in assets if asset.get("name") == name]
             if not visible:
-                raise Stop("unknown", f"{unknown} and the asset is not visible",
-                           "Read the draft's assets back again. If the draft holds an asset under a name the "
-                           "manifest does not approve, reconcile its assets by hand before staging again; otherwise "
-                           "stage again only once the asset's absence is confirmed.") from None
+                raise upload_stop("unknown", f"{unknown} and the asset is not visible",
+                                  "Read the draft's assets back again. If the draft holds an asset under a name "
+                                  "the manifest does not approve, reconcile its assets by hand before staging again; "
+                                  "otherwise stage again only once the asset's absence is confirmed.") from None
             # Judge the visible asset before any further write: a name alone does not show its state or bytes.
             reason = resolve(lambda: verify_asset(gh, visible[0], expected[name]), lambda value: True, unknown,
-                             "Read the draft's assets back before any further write.")
+                             "Read the draft's assets back before any further write.", upload_stop)
             if reason is not None:
-                raise Stop("fail", f"{unknown}, and the visible asset (ID {visible[0]['id']}) differs from the "
-                           f"manifest: {reason}", RECONCILE_ASSET, repr(describe_asset(visible[0]))) from None
+                raise upload_stop("fail", f"{unknown}, and the visible asset (ID {visible[0]['id']}) differs from the "
+                                  f"manifest: {reason}", RECONCILE_ASSET, repr(describe_asset(visible[0]))) from None
             record.effect("upload-readback", name=name, outcome="visible")
         except ApiError as error:
             # A rejected upload (for example a name a competing writer took) wrote nothing; the readback decides.
@@ -1534,6 +1555,10 @@ def publish(ctx, record, gh, args):
         contain_publication(gh, record, manifest, release_id, partial, snapshot_problems(
             partial, manifest, release_id, "publish", draft=False, receipted=receipted), entry["outcome"], receipted,
             answer)
+    answered = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None
+    if answered not in (None, asset_keys(receipted)):
+        # GitHub's answer shows assets other than the draft receipt's: read the listing back until it shows them too.
+        attempt(lambda: readback(lambda: asset_keys(gh.release_assets(release_id)), lambda shown: shown == answered))
     final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain)
     problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
                                  tag=tag_recorded(tag, draft.get("tag"), "draft"))
@@ -1583,6 +1608,12 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
             conclude(manifest, release_id, endpoint, "unconfirmed-changed", "unknown", lead,
                      f", and its assets differ from the draft receipt: {assets}", assets.detail)
         conclude(manifest, release_id, endpoint, "unconfirmed", "unknown", lead, failed_reads(problems))
+    answered = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None
+    if assets is None and answered not in (None, asset_keys(receipted)):
+        # The answer and the listing disagree on the assets: one of the two was stale or faulty, so no revert is sent.
+        withhold_revert(record, manifest, release_id, "after publication, GitHub's answer to the update shows assets "
+                        "that differ from the draft receipt", None, endpoint, "the asset listing does not show them",
+                        "confirm-before-revert")
     if isinstance(assets, Stop):
         if already:
             # A verify-only rerun writes nothing: the containment write belongs to the run that published.
@@ -1788,7 +1819,8 @@ def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, 
         conclude(manifest, release_id, answer, "revert-answer", "unknown", f"{why}; GitHub's answer to the "
                  "revert", detail=detail)
     try:
-        observed = readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is True)
+        observed = readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is True,
+                            stop_when_moved(manifest, release_id))
     except (KeyboardInterrupt, Interrupted):
         observed = UNREAD
     except ApiError as error:

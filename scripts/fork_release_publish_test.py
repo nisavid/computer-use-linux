@@ -773,6 +773,35 @@ class StageTest(PublisherCase):
             gh.release_assets(release_id)
         self.assertRegex(str(raised.exception), f"releases/{release_id}/assets.* returned HTTP 404")
 
+    def test_an_uncertain_upload_on_a_draft_published_meanwhile_names_the_publication(self):
+        # Just before the last upload applies, the draft is published (or published and retargeted), and the upload's
+        # outcome is uncertain. Each exit reads the release once by its ID, so the next action names the publication,
+        # as the final pass would: make it a draft by hand while it is this run's, or escalate. A draft still a draft
+        # keeps the asset-level action.
+        last = sorted(self.fixture.assets())[-1]
+        failing = self.publisher.GitHub.release_assets
+
+        def unreadable(instance, released):
+            if f"upload:{last}" in self.stub.calls:
+                raise self.publisher.ApiError("GET", "releases/assets", 502)
+            return failing(instance, released)
+        cases = (("a starter", "starter", {"draft": False}, None, 3, "PUBLISHED_DURING_STAGING"),
+                 ("a starter on a moved record", "starter", {"draft": False, "target_commitish": "e" * 40}, None, 3,
+                  "STAGED_RELEASE_MOVED"),
+                 ("an asset not visible", "drop-before", {"draft": False}, None, 4, "PUBLISHED_DURING_STAGING"),
+                 ("a failed readback", "drop-after", {"draft": False}, unreadable, 4, "PUBLISHED_DURING_STAGING"),
+                 ("a starter on a draft", "starter", {}, None, 3, "RECONCILE_ASSET"))
+        for label, fault, fields, listing, expect, action in cases:
+            with self.subTest(label):
+                self.reset()
+                self.stub.before[f"upload:{last}"] = lambda stub, fields=fields: [
+                    release.update(fields) for release in stub.releases.values()]
+                self.stub.faults[f"upload:{last}"] = fault
+                with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", listing or failing):
+                    receipt, _ = self.stage(expect=expect)
+                self.assertEqual(self.effects(receipt)[-1], ("upload", "unknown"))
+                self.assertEqual(receipt["next_action"], getattr(self.publisher, action))
+
     def test_an_upload_answer_that_does_not_name_the_asset_is_read_back(self):
         # GitHub answers an upload with a record that names no valid asset ID, another name, or an incomplete asset:
         # the upload is not taken as applied, it is read back, and it is never resent.
@@ -2619,6 +2648,170 @@ class PublishTest(PublisherCase):
         self.assertIn(f"so the publisher sent no revert: release {self.release_id} names another tag", stderr)
         self.assertEqual(len(reads), 1)  # no record is read again for the gate
         self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+
+    MOVES = (("another target", {"target_commitish": "e" * 40}, " targets another commit than the candidate"),
+             ("another tag", {"tag_name": "v9.9.9"}, " names another tag"),
+             ("another ID", {"id": 99999}, "'s record names another release ID"))
+
+    def shows_once(self, after, fields, method="release"):
+        """Patch a read so that the first one after the stub call `after` shows `fields` over the stored record (each
+        record of a listing); every later read shows the stub."""
+        original, reads = getattr(self.publisher.GitHub, method), []
+
+        def once(instance, key):
+            value = original(instance, key)
+            if after in self.stub.calls and value is not None and not (after == "publish" and
+                                                                       "unpublish" in self.stub.calls):
+                reads.append(key)
+                if len(reads) == 1:
+                    return [record | fields for record in value] if isinstance(value, list) else value | fields
+            return value
+        return unittest.mock.patch.object(self.publisher.GitHub, method, once)
+
+    def test_a_poll_keeps_the_first_endpoint_read_that_no_longer_shows_this_publication(self):
+        # The readback rule: the first read of the release's own endpoint after the update shows the record moved
+        # (and still a draft, which does not settle the poll); every later read shows this run's publication. The
+        # moved read is kept and judged, so no revert is sent and the run escalates, whether or not the assets changed.
+        for (label, fields, reason), changed in itertools.product(self.MOVES, (True, False)):
+            with self.subTest(label, assets_changed=changed):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                with contextlib.ExitStack() as stack:
+                    if changed:
+                        stack.enter_context(self.changes_assets_on_publication())
+                    stack.enter_context(self.shows_once("publish", fields | {"draft": True}))
+                    receipt, stderr = self.publish(expect=4 if changed else 3)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.effects(receipt), [("publish", "applied")] +
+                                 ([("revert-to-draft", "withheld")] if changed else []))
+                self.assertEqual(receipt["status"], "unknown" if changed else "fail")
+                self.assertEqual(receipt["next_action"], self.publisher.PUBLISH_READBACK_MOVED)
+                self.assertIn(f"release {self.release_id}{reason}", stderr)
+                self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+
+    def test_a_poll_keeps_the_first_listing_that_shows_a_record_other_than_this_publication(self):
+        # The readback rule for the listing: its first read after the update shows this release still a draft (which
+        # does not settle the poll) and retargeted, or a second release naming the tag; later listings show this run's
+        # publication alone. That listing is kept and judged, so the run does not pass.
+        def second(stub):
+            stub.add_release(target=self.fixture.candidate)
+        for label, fields, action in (("this release retargeted", {"target_commitish": "e" * 40},
+                                       "PUBLISH_READBACK_MOVED"),
+                                      ("a second release", None, "RECONCILE_RELEASES")):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                original, reads = self.publisher.GitHub.releases_for_tag, []
+
+                def listing(instance, tag, fields=fields):
+                    value = original(instance, tag)
+                    if "publish" in self.stub.calls:
+                        reads.append(tag)
+                        if len(reads) == 1:
+                            value = [record | {"draft": True} for record in value]
+                            return [record | fields for record in value] if fields else value + [
+                                value[0] | {"id": self.release_id + 1}]
+                    return value
+                with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing):
+                    receipt, _ = self.publish(expect=3)
+                self.assertEqual((receipt["status"], len(reads)), ("fail", 1))
+                self.assertEqual(receipt["next_action"], getattr(self.publisher, action))
+
+    def test_an_absent_read_neither_settles_nor_stops_a_poll(self):
+        # The readback rule leaves a read that shows no record alone: the first read of the release's endpoint after
+        # the update (or after the revert) answers that the release is absent, and later reads show this run's record.
+        # The poll reads on, so the run passes, or contains the change and says the release is a draft again.
+        for label, after, changed, expect in (("after publication", "publish", False, 0),
+                                              ("after the revert", "unpublish", True, 3)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                original, reads = self.publisher.GitHub.release, []
+
+                def absent_once(instance, key, after=after):
+                    value = original(instance, key)
+                    if after in self.stub.calls and (after == "unpublish" or "unpublish" not in self.stub.calls):
+                        reads.append(key)
+                        if len(reads) == 1:
+                            return None
+                    return value
+                with contextlib.ExitStack() as stack:
+                    if changed:
+                        stack.enter_context(self.changes_assets_on_publication())
+                    stack.enter_context(unittest.mock.patch.object(self.publisher.GitHub, "release", absent_once))
+                    receipt, _ = self.publish(expect=expect)
+                self.assertGreater(len(reads), 1)
+                if changed:
+                    self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+                    self.assertIn("it is a draft again", receipt["observations"]["result"])
+                    self.assertIs(self.stub.releases[self.release_id]["draft"], True)
+                else:
+                    self.assertEqual(receipt["status"], "pass")
+
+    def test_a_revert_readback_keeps_the_first_read_that_no_longer_shows_this_publication(self):
+        # The readback rule after the revert: its first read shows the record moved and published again (which does
+        # not settle the poll); later reads show this run's draft. The moved read is kept, so the run claims no draft,
+        # escalates, and resends nothing.
+        for label, fields, reason in self.MOVES:
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                with self.changes_assets_on_publication(), self.shows_once("unpublish", fields | {"draft": False}):
+                    receipt, _ = self.publish(expect=4)
+                self.assertEqual(self.stub.count("unpublish"), 1)
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertEqual(receipt["next_action"], self.publisher.REVERT_READBACK_MOVED)
+                self.assertIn(f"after returning it to draft: release {self.release_id}{reason}",
+                              receipt["observations"]["result"])
+                self.assertNotIn("it is a draft again", receipt["observations"]["result"])
+
+    def test_assets_in_the_publication_answer_are_judged_against_the_draft_receipt(self):
+        # An asset is added just before the update applies. GitHub's answer lists it; the asset listing lags. The run
+        # reads the listing back until it shows the answer's assets: when it never does, two reads disagree, so no
+        # revert is sent and the run ends unknown; when it catches up, the change is contained. An answer that carries
+        # no asset list is no evidence, and the listing alone decides (an unobserved limit).
+        for label, lag, keep_list, expect in (("the listing never catches up", 99, True, 4),
+                                              ("the listing catches up", 1, True, 3),
+                                              ("an answer without assets", 99, False, 0)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                added, reads = [], []
+                self.stub.before["publish"] = lambda stub: added.append(
+                    stub.add_asset(self.release_id, "unapproved.bin", b"extra"))
+                listing, update = self.publisher.GitHub.release_assets, self.publisher.GitHub.update_release
+
+                def stale(instance, released, lag=lag):
+                    assets = listing(instance, released)
+                    if added and "unpublish" not in self.stub.calls:
+                        reads.append(released)
+                        if len(reads) <= lag:
+                            return [asset for asset in assets if asset.get("id") not in added]
+                    return assets
+
+                def answering(instance, released, payload, keep_list=keep_list):
+                    answer = update(instance, released, payload)
+                    return answer if keep_list else {key: value for key, value in answer.items() if key != "assets"}
+                with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", stale), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering):
+                    receipt, stderr = self.publish(expect=expect)
+                if expect == 4:
+                    self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
+                    self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_BEFORE_REVERT)
+                    self.assertIn("GitHub's answer to the update shows assets that differ from the draft receipt; the "
+                                  "asset listing does not show them, so the publisher sent no revert", stderr)
+                elif expect == 3:
+                    self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+                    self.assertIs(self.stub.releases[self.release_id]["draft"], True)
+                else:
+                    self.assertEqual(receipt["status"], "pass")
+                self.assertEqual(self.stub.count("unpublish"), 1 if expect == 3 else 0)
 
     def test_an_asset_redirect_to_a_disallowed_location_is_a_failed_read(self):
         # After publication every asset download redirects to a location the client refuses (plain HTTP off the
