@@ -498,6 +498,27 @@ listing polls after stage creates its draft already stop at the first listing
 that shows a release, and the other polls after a write wait only for a tag to
 exist or for an asset listing to show what this run wrote or was told.
 
+One asset agreement rule holds for every run that can end `pass`: it may end
+`pass` only when every read that carries the release's assets agrees with the
+receipt. Those reads are GitHub's answer to the publication update, when there
+is one, each read of the release by its ID, the asset listing, and each record
+of the release in the releases listing, all of which carry the asset list that
+GitHub's published schema requires. The receipt is the draft receipt for
+`publish`, verify-only reruns included. `stage`, which writes the draft
+receipt, and `promote`, whose recovery restores a lost asset by hand under a
+new ID, compare the release's records with their own read of the asset listing,
+which must hold exactly the approved assets with the manifest's bytes. A read
+that disagrees, or that lacks the list or carries a malformed one, decides
+nothing alone: after a write, no revert is sent and the run ends `unknown`; a
+run that wrote nothing refuses. A change that the run's own reads of the assets
+confirm is still contained: `publish` returns the release to draft and ends
+`fail`. Reads that `stage` takes before its own uploads finish are not judged
+against the final state; its final pass, after them, is. `publish`'s first read
+of the records is judged with the final pass on a verify-only rerun; before a
+write, the pass just before it judges them, and a disagreement there refuses
+with no write. The publication polls also stop at the first record of the
+release whose asset list disagrees.
+
 `stage`, `publish`, and `promote` run only in the dispatched
 `fork-release-publish.yml` workflow on `main`. Outside it they refuse unless
 every API, upload, and download URL is a loopback test stub, and, for
@@ -709,10 +730,10 @@ list), one of the two was stale or faulty, so the run sends no revert, records
 a `revert-to-draft` effect `withheld`, and ends `unknown`, with the next action
 given below for a second read that agrees with the draft receipt. A change that
 the run's own reads confirm is returned to draft, as below, and ends `fail`.
-When GitHub's answer is lost, or on a verify-only rerun, there is no answer: the
-asset listing then decides alone, and a listing that lags can hide an asset
-added in this window, so the run can end `pass` with it published. The readback
-after the update detects the rest. It reads the
+When GitHub's answer is lost, or on a verify-only rerun, there is no answer, and
+the release's own records still carry its assets, so the asset agreement rule
+above keeps the asset listing from deciding alone. The readback after the
+update detects the rest. It reads the
 assets by release ID, then the release's own endpoint, and decides on
 containment before it reads the releases listing or the tag, so neither a
 listing that lags or shows another release nor a lagging tag read delays or
@@ -974,18 +995,13 @@ each a write this run did not make; each is accepted as a stated pass case:
   Nothing in this repository reads the fork's `/releases/latest` except the
   publisher's own check; whether a launcher outside it does is unobserved.
 
-One more case can end `pass` on another writer's work, and the owner has not
-accepted it: when GitHub's answer to the publication update is lost, the
-asset listing alone shows the published assets, and a listing that lags can
-hide an asset added just before the update (the asset window's row).
-
 A competing publication of the same draft ends `pass` only when it leaves the
 state this run writes; one that also marks the release latest, or that first
 creates an annotated tag, fails the run.
 
 | Window | Owner acceptance | What can change in it | What sees it |
 | --- | --- | --- | --- |
-| `publish`: the last read of the assets before the publication update, to the update | Accepted | An asset added, replaced, or removed is published with the release. | GitHub's answer to the update, whose asset IDs and names are compared with the draft receipt's (the asset listing is read back until it shows them); while the run's own read of the assets agrees with the draft receipt, an answer that differs, or that shows no complete asset list, gets no revert and ends the run `unknown` (`test_assets_in_the_publication_answer_are_judged_against_the_draft_receipt`, `test_an_answer_without_a_complete_asset_list_fails_closed`). With GitHub's answer lost there is no answer, and a lagging asset listing can hide an added asset, so the run can end `pass`. Then the readback after the update, which returns a release that is still this publication to draft on a confirmed change (a second read of the assets shows it too) and ends `fail`; when the second read agrees with the draft receipt, it sends no revert and ends `unknown`. |
+| `publish`: the last read of the assets before the publication update, to the update | Accepted | An asset added, replaced, or removed is published with the release. | GitHub's answer to the update, whose asset IDs and names are compared with the draft receipt's (the asset listing is read back until it shows them); while the run's own read of the assets agrees with the draft receipt, an answer that differs, or that shows no complete asset list, gets no revert and ends the run `unknown` (`test_assets_in_the_publication_answer_are_judged_against_the_draft_receipt`, `test_an_answer_without_a_complete_asset_list_fails_closed`). With GitHub's answer lost there is no answer, and the release's own records must still agree with the draft receipt (the asset agreement rule; `test_a_lost_answer_does_not_let_the_asset_listing_decide_alone`, `test_a_pass_needs_every_read_of_the_assets_to_agree`). Then the readback after the update, which returns a release that is still this publication to draft on a confirmed change (a second read of the assets shows it too) and ends `fail`; when the second read agrees with the draft receipt, it sends no revert and ends `unknown`. |
 | `publish`: the last pass's reads of the tag, the release, and the listing before the publication update, to the update | Accepted, on the owner's condition above | A tag created, moved, or replaced; the release's tag name or target edited; the release marked prerelease or deleted; or a second release naming the tag. | The readback after the update, which fails the run for a recorded tag that moved or a tag that no longer peels to the candidate, also when the read of the release's own endpoint fails. When the draft receipt records none, a lightweight tag created at the candidate is recorded as the publication's tag, and an annotated tag fails the run and is not recorded. A record retagged or retargeted, in GitHub's answer to the update or in the readback, gets no revert, and the run's next action escalates; a second release never passes. Committed tests drive these cases: `test_a_publication_that_no_longer_shows_this_release_escalates` (a retag or retarget acknowledged by the update: `fail`, escalating), `test_a_draft_retagged_while_its_publication_has_an_unknown_outcome_escalates` (a retag with the update's outcome unknown: `unknown`, escalating), `test_a_draft_retargeted_while_its_publication_answer_is_lost_escalates` (a retarget with GitHub's answer lost: `unknown`, escalating), `test_a_tag_replaced_during_publication_fails_the_publication` (`fail`), `test_an_annotated_tag_created_during_a_tagless_publication_is_not_adopted` (an annotated tag: `fail`, not recorded; a lightweight tag at the candidate: `pass`, recorded), `test_a_tag_created_at_another_commit_during_a_tagless_publication_fails_it` (`fail`), `test_a_draft_marked_prerelease_during_its_publication_fails_it` (`fail`), `test_a_draft_deleted_during_its_publication_never_passes` (deleted before the update applies: GitHub answers 404, and the run is `refused` with nothing written; deleted while the update is in flight: `unknown`, escalating), `test_a_second_release_created_during_publication_fails_it` (a second release: `fail`), and `test_a_second_release_after_publication_does_not_skip_the_revert` (a second release with a changed asset: `fail`, returned to draft). |
 | `publish`: the read of the release just before a revert, to the revert | Accepted | The record is retargeted to another tag or commit. | GitHub's answer to the revert, when it shows the change: the run ends `unknown` and escalates. Otherwise nothing in the run: the revert may reach a record that is no longer this publication. |
 | `publish`: GitHub's answer to a revert, to the readback after it | Not recorded as accepted | The record is retargeted to another tag or commit. | The readback, which ends the run `unknown` and escalates when the record no longer shows the release ID this run recorded, the manifest's tag, and the candidate as its target, even when a later read of the poll shows a draft that does (the readback rule); the revert is not resent (`test_a_revert_readback_keeps_the_first_read_that_no_longer_shows_this_publication`). |
@@ -1215,6 +1231,11 @@ These limits hold until a live run observes otherwise:
   the list required, and the stub's answer carries it. If live GitHub omits
   it, every publication ends `unknown` with no revert, and the first live run
   shows that.
+- Whether GitHub's reads of a release's assets converge within the poll
+  window. The asset agreement rule compares every read that carries them, but
+  if every read GitHub returns leaves out an asset, no client can see it. The
+  publisher assumes the reads converge within the poll window, and the first
+  live run checks that.
 - A published release's target as GitHub reports it after publish's readback
   is unobserved: `promote` does not judge it.
 - Whether a launcher outside this repository reads the fork's

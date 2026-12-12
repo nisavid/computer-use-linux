@@ -741,10 +741,13 @@ def readback(read, settled, stop=None):
     return value
 
 
-def stop_when_moved(manifest, release_id, records=lambda value: [value] if isinstance(value, dict) else []):
+def stop_when_moved(manifest, release_id, records=lambda value: [value] if isinstance(value, dict) else [], agree=None):
     """The readback rule (Publisher, in docs/agents/release-unit.md) as a `readback` stop: a read whose records
-    (`records(value)`) include one that no longer reads as this run's release ends the poll; one with none does not."""
-    return lambda value: not all(still_ours(record, manifest, release_id) for record in records(value))
+    (`records(value)`) include one that no longer reads as this run's release ends the poll; one with none does not.
+    Given `agree` (the expected `asset_keys`), so does a record of this release whose asset list differs (the asset
+    agreement rule)."""
+    return lambda value: not all(still_ours(record, manifest, release_id) and (
+        agree is None or asset_keys(record.get("assets")) == agree) for record in records(value))
 
 
 def asset_keys(assets):
@@ -945,6 +948,8 @@ UNREAD_ESCALATION = (f"The release was not read back as {THIS_RELEASE}. {READ_BY
                      "withheld.")
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
                       "docs/agents/release-unit.md).")
+ASSETS_DISAGREE = ("Read the release back with `observe` and compare the asset list each read shows with the receipts; "
+                   "run the step again once every read agrees. Promotion is withheld.")
 DOWNLOAD_WITHHELD = ("Promotion is withheld until ordinary public download works; record a failed public-download "
                      "receipt and repair the release.")
 UNREAD = object()  # a fact that a pass does not read
@@ -1070,7 +1075,8 @@ def anonymous_downloads(gh, manifest):
     return downloads
 
 
-def release_snapshot(gh, manifest, release_id, records_only=False, downloads=False, settle=False, contain=None):
+def release_snapshot(gh, manifest, release_id, records_only=False, downloads=False, settle=False, contain=None,
+                     agree=None):
     """Read the release's whole recorded state in one pass; decide nothing.
 
     The reads run in one fixed order: the assets (verified by their bytes) and, with `downloads`, each asset's
@@ -1080,6 +1086,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     (`settle`), a read that can lag the write is read back until it shows it: the endpoint until it shows the release
     published, the listing until it shows the endpoint's state, and the tag until it exists. `contain`, when given, is
     called with the pass so far (the assets and the endpoint) before the listing and tag reads, which can wait.
+    `agree`, the expected `asset_keys`, also stops those polls at a record whose asset list differs.
     """
     tag = tag_name(manifest)
     assets = public = current = UNREAD
@@ -1090,7 +1097,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     if settle:
         endpoint = attempt(lambda: readback(lambda: gh.release(release_id),
                                             lambda value: value is not None and value.get("draft") is False,
-                                            stop_when_moved(manifest, release_id)))
+                                            stop_when_moved(manifest, release_id, agree=agree)))
     else:
         endpoint = attempt(lambda: gh.release(release_id))
     if contain is not None:
@@ -1098,7 +1105,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     if settle and not isinstance(endpoint, Failed):
         listing = attempt(lambda: readback(lambda: gh.releases_for_tag(tag), lambda listed: any(
             release.get("id") == release_id and release_state(release) == release_state(endpoint)
-            for release in listed), stop_when_moved(manifest, release_id, lambda listed: listed)))
+            for release in listed), stop_when_moved(manifest, release_id, lambda listed: listed, agree)))
     else:
         listing = attempt(lambda: gh.releases_for_tag(tag))
     if not records_only:
@@ -1107,7 +1114,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     return Snapshot(assets, public, endpoint, listing, current)
 
 
-def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipted=None, tag=None):
+def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipted=None, tag=None, agree=False):
     """Judge a pass against the expected release; return {fact: problem} for each fact that fails.
 
     A problem is the `ApiError` of a failed read or a `Stop` that names the contradiction. Exactly the receipted
@@ -1118,7 +1125,8 @@ def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipte
     returns its problem or None, when given, peels to the candidate, and is the tag object the manifest binds. The
     facts are judged in the order listing, endpoint, assets, downloads, tag, and a pass before a write raises the first
     contradiction (naming any failed read beside it) or else the first failed read. A disagreement between the two
-    records names `operation` as the step to run again.
+    records names `operation` as the step to run again. With `agree`, each record of the release must also carry
+    the asset list of `receipted`, or else of the pass's own asset read (the asset agreement rule).
     """
     def read(value):
         if isinstance(value, Failed):
@@ -1177,8 +1185,22 @@ def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipte
             raise expected
         require_tag_at_candidate(manifest, current)
 
+    def agreement():
+        if receipted is None and not (isinstance(snapshot.assets, tuple) and isinstance(snapshot.assets[0], dict)):
+            return  # nothing to compare with: the asset read failed, and that fact reports it
+        expected = asset_keys(receipted if receipted is not None else
+                              [describe_asset(asset) for asset in snapshot.assets[0].values()])
+        listed = snapshot.listing if isinstance(snapshot.listing, list) else []
+        for where, release in (("at its own endpoint", snapshot.endpoint), *(("in the releases listing", record)
+                                                                             for record in listed)):
+            if isinstance(release, dict) and release.get("id") == release_id:
+                require(asset_keys(release.get("assets")) == expected, f"release {release_id}'s record {where} "
+                        "shows another asset list than the run's other reads, or none", ASSETS_DISAGREE)
+
     facts = {"listing": listing, "endpoint": endpoint, "assets": assets, "downloads": downloads, "tag": tag_fact}
-    problems = {fact: problem_of(check) for fact, check in facts.items() if getattr(snapshot, fact) is not UNREAD}
+    if agree:
+        facts["agreement"] = agreement
+    problems = {fact: problem_of(check) for fact, check in facts.items() if getattr(snapshot, fact, None) is not UNREAD}
     return {fact: problem for fact, problem in problems.items() if problem is not None}
 
 
@@ -1469,15 +1491,16 @@ def stage(ctx, record, gh, args):
     # (`finish` makes a refusal after a write `fail`); a run that wrote nothing refuses.
     final = release_snapshot(gh, manifest, release_id)
     uploaded = wrote_upload(record)
-    problems = snapshot_problems(final, manifest, release_id, "stage", draft=True)
+    problems = snapshot_problems(final, manifest, release_id, "stage", draft=True, agree=True)
     found = first_contradiction(problems, tuple(problems))
     if found is not None:
-        _, problem, note = found
+        fact, problem, note = found
         # This run's upload may have landed on a release published meanwhile: staging cannot repair that.
         action = problem.next_action
         if uploaded:
             action = staging_action(release_reads(final, release_id), manifest, release_id, action)
-        raise Stop(problem.status, f"after staging, {problem}{note}", action, problem.detail)
+        status = "unknown" if fact == "agreement" and uploaded else problem.status  # reads that disagree decide nothing
+        raise Stop(status, f"after staging, {problem}{note}", action, problem.detail)
     present = final.assets[0]
     record.observations["tag"] = record.identities["tag"] = final.tag
     record.identities["assets"] = [describe_asset(present[name]) for name in sorted(present)]
@@ -1511,14 +1534,17 @@ def publish(ctx, record, gh, args):
     # nothing, so the listing cannot stand in for it. When one read fails, the run escalates with no claim about the
     # release; when both fail, it refuses on the first failed read, which claims nothing either (an accepted limit).
     first = release_snapshot(gh, manifest, release_id, records_only=True)
-    problems = snapshot_problems(first, manifest, release_id, "publish", draft=None)
+    problems = snapshot_problems(first, manifest, release_id, "publish", draft=None, receipted=receipted, agree=True)
     for read in release_reads(first, release_id):  # its ID, tag, and target, before any other check of the pass
         require_ours(manifest, release_id, read, "first-pass", "refused", "on the run's first read",
                      failed_reads(problems))
     failed = [read for read in (first.endpoint, first.listing) if isinstance(read, Failed)]
     if len(failed) == 1 and not [read for read in release_reads(first, release_id) if read is not None]:
         conclude(manifest, release_id, failed[0], "first-pass", "refused", "on the run's first read")
-    require_snapshot(problems)  # with every record it read shown to be this run's release
+    # With every record it read shown to be this run's release. Records that disagree with the draft receipt's assets
+    # are judged with the final pass of a verify-only rerun; before a write, the pass just before it judges them.
+    early = problems.pop("agreement", None)
+    require_snapshot(problems)
     already = release_state(first.endpoint) == "published"
     answer = None  # GitHub's answer to the publication update, which no later read can show
     if already:
@@ -1534,7 +1560,7 @@ def publish(ctx, record, gh, args):
                                   "before publishing again. When the draft receipt records no tag, keeping the new tag "
                                   "means running stage again so that a new draft receipt records it.")
         require_snapshot(snapshot_problems(release_snapshot(gh, manifest, release_id), manifest, release_id, "publish",
-                                           draft=True, receipted=receipted, tag=moved_tag))
+                                           draft=True, receipted=receipted, tag=moved_tag, agree=True))
         # The write creates the tag only when none exists; it must not adopt one that appeared after staging.
         # (A verify-only rerun cannot tell its own earlier creation from a replacement, so it does not check this.)
         if draft.get("tag") is None and observed_tag is not None:
@@ -1562,10 +1588,12 @@ def publish(ctx, record, gh, args):
     if answered not in (None, asset_keys(receipted)):
         # GitHub's answer shows assets other than the draft receipt's: read the listing back until it shows them too.
         attempt(lambda: readback(lambda: asset_keys(gh.release_assets(release_id)), lambda shown: shown == answered))
-    final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain)
+    final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain, agree=asset_keys(receipted))
     problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
-                                 tag=tag_recorded(tag, draft.get("tag"), "draft"))
-    classify_publication(manifest, release_id, final, problems, entry["outcome"], answer)
+                                 tag=tag_recorded(tag, draft.get("tag"), "draft"), agree=True)
+    if already and early is not None:
+        problems.setdefault("agreement", early)  # a verify-only rerun's first records are judged too
+    classify_publication(record, manifest, release_id, final, problems, entry["outcome"], answer)
     latest = gh.latest_release_id()
     present = final.assets[0]
     # The tag observed at entry is replaced by the final pass's, which is the tag the receipt binds.
@@ -1635,7 +1663,7 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
         return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, assets.detail)
 
 
-def classify_publication(manifest, release_id, final, problems, outcome, answer):
+def classify_publication(record, manifest, release_id, final, problems, outcome, answer):
     """Decide the rest of publish's readback pass, once `contain_publication` returned; return only when every fact
     holds.
 
@@ -1649,7 +1677,7 @@ def classify_publication(manifest, release_id, final, problems, outcome, answer)
     """
     already = outcome == "already-published"
     failed = "refused" if already else "fail"
-    order = ("assets", "endpoint", "listing", "tag")
+    order = ("assets", "endpoint", "listing", "tag", "agreement")
     note = failed_reads(problems, order)
     require_ours(manifest, release_id, answer, "publish-answer", failed,
                  "after publication, GitHub's answer to the update", note)
@@ -1682,6 +1710,13 @@ def classify_publication(manifest, release_id, final, problems, outcome, answer)
         if fact == "tag":
             raise Stop(status, f"after publication, {problem}{note}", "Reconcile the tag; promotion is withheld.",
                        problem.detail)
+        if fact == "agreement":
+            # The run's reads of the assets disagree (the asset agreement rule): no one read decides, so no revert is
+            # sent; a verify-only rerun, which writes nothing, refuses.
+            if already:
+                conclude(manifest, release_id, endpoint, "confirm-before-revert", "refused", str(problem), note)
+            withhold_revert(record, manifest, release_id, f"after publication, {problem}{note}", None, endpoint,
+                            "no one read of the assets decides alone", "confirm-before-revert")
         raise Stop(status, f"after publication: {problem}{note}", problem.next_action, problem.detail)
 
 
@@ -1988,7 +2023,8 @@ def promote(ctx, record, gh, args):
     def promoted(problem_tag):
         """One pass over the published release: both records, its assets and their anonymous downloads, and the tag."""
         snapshot = release_snapshot(gh, manifest, release_id, downloads=True)
-        return snapshot, snapshot_problems(snapshot, manifest, release_id, "promote", draft=False, tag=problem_tag)
+        return snapshot, snapshot_problems(snapshot, manifest, release_id, "promote", draft=False, tag=problem_tag,
+                                           agree=True)
 
     first, problems = promoted(tag_unchanged(tag, observed_tag, "promote", reconcile_tag))
     require_snapshot(problems)

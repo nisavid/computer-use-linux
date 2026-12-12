@@ -501,6 +501,28 @@ class PublisherCase(unittest.TestCase):
     def effects(self, receipt):
         return [(e["action"], e.get("outcome")) for e in receipt["observations"]["effects"]]
 
+    EXTRA = {"id": 999999, "name": "unapproved.bin", "state": "uploaded", "size": 1, "digest": None}
+
+    def embeds(self, edit, methods=("release", "releases_for_tag"), when=lambda: True):
+        """Patch reads that embed the release's assets: while `when()`, each record naming the tag shows
+        `edit(assets)` as its asset list (None removes the list)."""
+        stack = contextlib.ExitStack()
+        for method in methods:
+            original = getattr(self.publisher.GitHub, method)
+
+            def patched(instance, key, original=original):
+                value = original(instance, key)
+
+                def one(record):
+                    if not (isinstance(record, dict) and record.get("tag_name") == TAG and when()):
+                        return record
+                    assets = edit(record.get("assets"))
+                    return {k: v for k, v in record.items() if k != "assets"} | (
+                        {} if assets is None else {"assets": assets})
+                return [one(record) for record in value] if isinstance(value, list) else one(value)
+            stack.enter_context(unittest.mock.patch.object(self.publisher.GitHub, method, patched))
+        return stack
+
     release_id = None  # the receipted release, in the cases that stage one
 
     def record_shows(self, record, after=None, skip=None, **fields):
@@ -534,6 +556,21 @@ class PublisherCase(unittest.TestCase):
 
 
 class StageTest(PublisherCase):
+    def test_a_staged_draft_needs_every_read_of_its_assets_to_agree(self):
+        # The asset agreement rule in stage's final pass: a record of the draft whose asset list lacks an asset the
+        # run's own asset listing shows decides nothing alone. After an upload the run ends unknown; a rerun that
+        # uploads nothing refuses. Reads before this run's uploads finish are not judged against the final state.
+        def stale(assets):
+            return assets[:-1] if assets else assets
+        with self.embeds(stale, ("release",)):
+            receipt, stderr = self.stage(expect=4)
+        self.assertEqual((receipt["status"], receipt["next_action"]), ("unknown", self.publisher.ASSETS_DISAGREE))
+        self.assertIn("at its own endpoint shows another asset list than the run's other reads, or none", stderr)
+        self.stage()  # the reads agree again: a rerun passes, uploading nothing
+        with self.embeds(stale, ("releases_for_tag",)):
+            receipt, _ = self.stage(expect=2)
+        self.assertEqual((receipt["status"], receipt["next_action"]), ("refused", self.publisher.ASSETS_DISAGREE))
+
     def test_no_request_to_the_loopback_stub_goes_through_a_proxy(self):
         # Every proxy variable points at a listener that records what reaches it. A whole stage, whose asset reads
         # redirect to another loopback host, still talks to the stub directly: no request, and no token, reaches the
@@ -2668,6 +2705,85 @@ class PublishTest(PublisherCase):
             return value
         return unittest.mock.patch.object(self.publisher.GitHub, method, once)
 
+    def test_a_pass_needs_every_read_of_the_assets_to_agree(self):
+        # The asset agreement rule: after the update, a record of the release that shows another asset list than the
+        # draft receipt, or none, at its own endpoint or in the releases listing, decides nothing alone, even though
+        # the run's asset listing and GitHub's answer agree. No revert is sent, and the run ends unknown.
+        extra = self.EXTRA
+        for label, methods, edit in (("the endpoint shows another asset", ("release",), lambda a: a + [extra]),
+                                     ("the listing shows another asset", ("releases_for_tag",), lambda a: a + [extra]),
+                                     ("the endpoint lacks an asset", ("release",), lambda a: a[1:]),
+                                     ("the endpoint carries no asset list", ("release",), lambda a: None),
+                                     ("the listing carries a malformed list", ("releases_for_tag",),
+                                      lambda a: [{"id": "1", "name": "a.zip"}])):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                with self.embeds(edit, methods, when=lambda: "publish" in self.stub.calls):
+                    receipt, stderr = self.publish(expect=4)
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
+                self.assertEqual((receipt["status"], receipt["next_action"]),
+                                 ("unknown", self.publisher.CONFIRM_BEFORE_REVERT))
+                self.assertIn("shows another asset list than the run's other reads, or none", stderr)
+                self.assertIn("no one read of the assets decides alone, so the publisher sent no revert", stderr)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_a_poll_keeps_the_first_read_whose_assets_disagree(self):
+        # The first read of a publication poll after the update shows the release still a draft (which does not settle
+        # the poll) with another asset list; every later read agrees. The poll keeps that read, so the run never
+        # passes: a draft kept at the endpoint leaves the publication unknown, and one kept in the listing disagrees
+        # with the endpoint on the release's state. No revert is sent.
+        for label, method, expect in (("the endpoint", "release", 4), ("the listing", "releases_for_tag", 3)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                with self.shows_once("publish", {"draft": True, "assets": [self.EXTRA]}, method):
+                    receipt, _ = self.publish(expect=expect)
+                self.assertEqual((self.effects(receipt), self.stub.count("unpublish")), ([("publish", "applied")], 0))
+
+    def test_a_disagreement_before_the_publication_write_refuses_it(self):
+        # The release's own endpoint shows another asset list than the draft receipt before the update: the pass just
+        # before the write refuses, and nothing is written.
+        with self.embeds(lambda a: a + [self.EXTRA], ("release",)):
+            receipt, _ = self.publish(expect=2)
+        self.assertEqual((receipt["status"], receipt["next_action"]), ("refused", self.publisher.ASSETS_DISAGREE))
+        self.assertEqual((self.effects(receipt), self.stub.count("publish")), ([], 0))
+
+    def test_a_lost_answer_does_not_let_the_asset_listing_decide_alone(self):
+        # GitHub's answer to the update is lost, an asset is added just before the update applies, and every asset
+        # listing hides it; the release's own records show it. The listing alone does not decide: no revert, unknown.
+        added = []
+        self.stub.faults["publish"] = "drop-after"
+        self.stub.before["publish"] = lambda stub: added.append(stub.add_asset(self.release_id, "unapproved.bin", b"x"))
+        listing = self.publisher.GitHub.release_assets
+
+        def stale(instance, released):
+            return [asset for asset in listing(instance, released) if asset.get("id") not in added]
+        with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", stale):
+            receipt, _ = self.publish(expect=4)
+        self.assertEqual(self.effects(receipt), [("publish", "unknown"), ("revert-to-draft", "withheld")])
+        self.assertEqual((receipt["status"], receipt["next_action"]),
+                         ("unknown", self.publisher.CONFIRM_BEFORE_REVERT))
+        self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+
+    def test_a_verify_only_rerun_needs_every_read_of_the_assets_to_agree(self):
+        # A verify-only rerun has no answer: a record of the release whose asset list differs from the draft receipt
+        # refuses it, with no write, whichever record shows it.
+        self.publish()
+        seen = []
+        for label, methods, when in (("the endpoint", ("release",), lambda: True),
+                                     ("the listing", ("releases_for_tag",), lambda: True),
+                                     ("the first pass's endpoint read only", ("release",),
+                                      lambda: not seen and not seen.append(1))):
+            with self.subTest(label), self.embeds(lambda a: a + [self.EXTRA], methods, when):
+                receipt, stderr = self.publish(expect=2)
+                self.assertEqual((receipt["status"], receipt["next_action"]),
+                                 ("refused", self.publisher.CONFIRM_BEFORE_REVERT))
+                self.assertIn("shows another asset list than the run's other reads, or none", stderr)
+        self.assertEqual((self.stub.count("publish"), self.stub.count("unpublish")), (1, 0))
+
     def test_a_poll_keeps_the_first_endpoint_read_that_no_longer_shows_this_publication(self):
         # The readback rule: the first read of the release's own endpoint after the update shows the record moved
         # (and still a draft, which does not settle the poll); every later read shows this run's publication. The
@@ -4757,6 +4873,16 @@ class PromoteTest(PublisherCase):
     def promote_receipts(self, public_status="pass"):
         return [self.publication, self.receipt("public-download", status=public_status),
                 self.receipt("route", route="account_zip"), self.receipt("route", route="catalog")]
+
+    def test_promotion_needs_every_read_of_the_assets_to_agree(self):
+        # The asset agreement rule before the push: a record of the release whose asset list differs from the run's
+        # asset listing refuses the promotion, with no push.
+        for label, methods in (("the endpoint", ("release",)), ("the listing", ("releases_for_tag",))):
+            with self.subTest(label), self.embeds(lambda a: a + [self.EXTRA], methods):
+                receipt, _ = self.promote(expect=2)
+                self.assertEqual((receipt["status"], receipt["next_action"]),
+                                 ("refused", self.publisher.ASSETS_DISAGREE))
+        self.assertEqual((self.pushes, self.stable()), ([], None))
 
     def promote(self, preimage="absent", expect=0, receipts=None, output=None):
         return self.operation("promote", "--stable-preimage", preimage, "--git-remote", self.remote,
