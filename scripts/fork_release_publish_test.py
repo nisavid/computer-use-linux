@@ -762,6 +762,17 @@ class StageTest(PublisherCase):
             self.assertEqual(receipt["next_action"], "Read the draft's assets back before any further write.")
             self.assertEqual(self.effects(receipt)[-1], ("upload", "unknown"))
 
+    def test_the_assets_of_a_deleted_release_answer_404(self):
+        # As on GitHub, listing the assets of a release that no longer exists answers 404, which the publisher's client
+        # raises as a failed read, never as an empty listing.
+        release_id = self.stage()[0]["identities"]["release_id"]
+        gh = self.publisher.GitHub(OWNER_REPO, TOKEN, self.stub.base, f"{self.stub.base}/uploads", self.stub.base)
+        self.assertTrue(gh.release_assets(release_id))
+        del self.stub.releases[release_id]
+        with self.assertRaises(self.publisher.ApiError) as raised:
+            gh.release_assets(release_id)
+        self.assertRegex(str(raised.exception), f"releases/{release_id}/assets.* returned HTTP 404")
+
     def test_an_upload_answer_that_does_not_name_the_asset_is_read_back(self):
         # GitHub answers an upload with a record that names no valid asset ID, another name, or an incomplete asset:
         # the upload is not taken as applied, it is read back, and it is never resent.

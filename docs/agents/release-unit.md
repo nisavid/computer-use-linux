@@ -921,7 +921,8 @@ each a write this run did not make; each is accepted as a stated pass case:
 
 - The same-bytes upload: in stage, another writer uploads an asset of the same
   name with the manifest's exact bytes. It is verified and recorded as the
-  draft's asset.
+  draft's asset. The adopted upload keeps whatever content type its uploader
+  sent: the publisher verifies the bytes, not the type.
 - The lightweight tag: in publish, when the draft receipt records no tag,
   another writer creates a lightweight tag at the candidate. It cannot be told
   from the tag the update creates, and it is recorded as the publication's
@@ -1163,6 +1164,10 @@ These limits hold until a live run observes otherwise:
   cancellation or timeout signal. Whether the runner sends a signal the
   publisher can catch, and waits long enough for it to write its `unknown`
   receipt, is unobserved.
+- Stage sends a content type for each asset, by its role, and no check reads
+  it back. Whether GitHub serves an asset's downloads with the content type it
+  stores for the asset, and whether that content type can change after upload,
+  is unobserved.
 - The run fields that select receipt artifacts (`path`, `head_branch`, and
   `status` of a workflow run), and the stub's fidelity to the release and asset
   endpoints, are checked against live GitHub on the first live run.
