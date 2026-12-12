@@ -153,6 +153,34 @@ notes = "Launcher template for the constructed packages. It replaces upstream's 
 
 [[local_surfaces]]
 kind = "script"
+path = ".agents/fork-release/publish.py"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Stages a reviewed release unit as a draft, publishes it unchanged with latest selection off, fast-forwards refs/heads/latest-stable from an authorized preimage to the catalog tree with a push leased on that preimage, and observes the release, tag, and assets; validates before every write and reads every write back. See docs/agents/release-unit.md (Publisher)."
+
+[[local_surfaces]]
+kind = "other"
+path = ".github/workflows/fork-release-publish.yml"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Manual workflow_dispatch from main only. A read-only validation job, then one contents-write job that runs the stage, publish, or promote step chosen by its input; inputs, logs, and artifacts carry only public-safe values."
+
+[[local_surfaces]]
+kind = "script"
+path = ".agents/fork-release/run-in-actions.sh"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Checks fork-release-publish.yml's inputs, downloads the unit artifact and named earlier runs' receipt artifacts, and runs the publisher with receipts selected by digest."
+
+[[local_surfaces]]
+kind = "script"
+path = "scripts/fork_release_publish_test.py"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Publisher regressions against an in-process GitHub stub and local Git remotes, plus static checks of the publisher workflow's permissions, guards, inputs, and pins."
+
+[[local_surfaces]]
+kind = "script"
 path = "scripts/fork_release_test.py"
 domain = "validation"
 portability_hint = "fork-specific"
@@ -163,7 +191,7 @@ kind = "other"
 path = ".github/workflows/fork-release.yml"
 domain = "validation"
 portability_hint = "fork-specific"
-notes = "Runs scripts/fork_release_test.py on pull requests and pushes to main."
+notes = "Runs scripts/fork_release_test.py and scripts/fork_release_publish_test.py on pull requests and pushes to main."
 
 [[local_surfaces]]
 kind = "doc"
