@@ -853,6 +853,19 @@ breaks fresh installs through the stable catalog, and nothing in the publisher
 sees it until a `promote` rerun for this release or an ordinary download fails,
 or an `observe` shows it. Recover gives the repair.
 
+Promote does not judge a published release's target, by design. It pushes
+`refs/heads/latest-stable` to a commit derived from the verified catalog bundle
+(the catalog commit itself, or, with a preimage, a commit that holds the
+catalog commit's tree with the preimage as its parent), never to the release's
+target. It checks the tag against the publication receipt and that it peels to
+the candidate, and it verifies every asset by its bytes and its anonymous
+download. Once the tag exists, the release's target is metadata that decides
+nothing the release serves, and a check of it at promote would add a dependency
+on GitHub leaving that field unchanged after publication, which no run has
+observed. Publish's identity check covers the target up to publication. So a
+release retargeted at any time after publication does not stop promotion, and
+what it serves is unaffected.
+
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
 429 response, a 2xx response with an unreadable body, or a draft creation or
 publication update whose answer names no valid release ID) is never sent again
@@ -912,7 +925,7 @@ release's name or body.
 | `publish`: GitHub's answer to a revert, to the readback after it | Not recorded as accepted | The record is retargeted to another tag or commit. | The readback, which ends the run `unknown` and escalates when the record no longer shows the release ID this run recorded, the manifest's tag, and the candidate as its target; the revert is not resent. |
 | `stage`: the reads of the tag and the listing before the draft is created, to the creation | Not recorded as accepted | Another release naming the tag, or the tag itself, appears. | The listing read after the creation, which fails the run when it shows another release naming the tag; when the creation's answer was lost, a listing that shows one release takes it as this run's draft once it passes the draft checks. The final pass checks the tag. |
 | `stage`: the read of the draft just before an upload, to the upload | Accepted, on the owner's condition above | The draft is published, retargeted, marked prerelease, or deleted, or a competing writer uploads an asset of the same name. | The read before the next upload, or the final pass. When the release reads as published there, or in a final pass that confirms it, the run fails; its next action is to make the release a draft by hand and reconcile its assets while it still shows the release ID this run recorded, the manifest's tag, and the candidate as its target, and otherwise to leave its visibility alone and escalate. Any other difference from the manifest stops the run, `fail` after an upload of this run and `refused` before one, and a confirmed difference is reported before a failed read. When a read in the final pass fails and no fact contradicts the draft, the run ends `unknown` with the usual readback next action. Committed tests drive these cases: `test_a_draft_published_while_staging_uploads_names_the_manual_repair` (published: `fail`), `test_a_staged_record_retargeted_and_published_is_not_named_for_a_manual_draft` (retagged and published: `fail`, escalating), `test_a_final_pass_contradiction_is_reported_before_a_failed_read` (marked prerelease: `fail`), `test_a_competing_upload_of_other_bytes_fails_and_is_preserved` (`fail`), and `test_a_competing_upload_of_the_same_bytes_is_reconciled` (the manifest's bytes: `pass`, recorded). |
-| `promote`: the last pass before the push, to the push | Not recorded as accepted | An asset or the tag changes, or a second release names the tag; the lease covers only the ref. | The pass after the push, which ends the run `fail` with the stable ref already naming the release. A confirmed change is reported first, naming any read of the pass that failed; with no confirmed change, a failed read ends the run `unknown`. A release retargeted in this gap ends `pass`: what it serves is still decided by the tag and the assets that the pass verifies, and the changed target field goes unnoticed. That needs no race: promote never judges a published release's target, so a release retargeted before promote starts also ends `pass`. |
+| `promote`: the last pass before the push, to the push | Not recorded as accepted | An asset or the tag changes, or a second release names the tag; the lease covers only the ref. | The pass after the push, which ends the run `fail` with the stable ref already naming the release. A confirmed change is reported first, naming any read of the pass that failed; with no confirmed change, a failed read ends the run `unknown`. A release retargeted at any time after publication, in this gap or before promote starts, does not stop promotion, and what it serves is unaffected: promote does not judge a published release's target, for the reasons given above, and publish's identity check covers the target up to publication. |
 | `stage` and `publish`: after the final pass | Not recorded as accepted | Any fact the receipt binds. | The next step's own checks; the receipt's `observed_at` dates the pass. |
 | `promote`: after the final pass | Accepted | An asset deleted or replaced breaks fresh installs through the stable catalog. | A `promote` rerun for this release, an ordinary download, or `observe`. |
 
