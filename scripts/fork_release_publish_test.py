@@ -2774,10 +2774,10 @@ class PublishTest(PublisherCase):
         # An asset is added just before the update applies. GitHub's answer lists it; the asset listing lags. The run
         # reads the listing back until it shows the answer's assets: when it never does, two reads disagree, so no
         # revert is sent and the run ends unknown; when it catches up, the change is contained. An answer that carries
-        # no asset list is no evidence, and the listing alone decides (an unobserved limit).
+        # no asset list fails closed (test_an_answer_without_a_complete_asset_list_fails_closed).
         for label, lag, keep_list, expect in (("the listing never catches up", 99, True, 4),
                                               ("the listing catches up", 1, True, 3),
-                                              ("an answer without assets", 99, False, 0)):
+                                              ("an answer without assets", 99, False, 4)):
             with self.subTest(label):
                 self.reset()
                 staged, _ = self.stage()
@@ -2804,14 +2804,54 @@ class PublishTest(PublisherCase):
                 if expect == 4:
                     self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
                     self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_BEFORE_REVERT)
-                    self.assertIn("GitHub's answer to the update shows assets that differ from the draft receipt; the "
-                                  "asset listing does not show them, so the publisher sent no revert", stderr)
-                elif expect == 3:
+                    self.assertIn("GitHub's answer to the update shows " + (
+                        "assets that differ from the draft receipt; the asset listing does not show them" if keep_list
+                        else "no complete asset list; the asset listing alone does not show that no asset changed") +
+                        ", so the publisher sent no revert", stderr)
+                else:
                     self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
                     self.assertIs(self.stub.releases[self.release_id]["draft"], True)
-                else:
-                    self.assertEqual(receipt["status"], "pass")
                 self.assertEqual(self.stub.count("unpublish"), 1 if expect == 3 else 0)
+
+    def test_an_answer_without_a_complete_asset_list_fails_closed(self):
+        # GitHub documents the asset list as required in its answer to the update. An answer without one, or with a
+        # malformed one, cannot show that no asset changed, and the listing alone is not trusted to: the run sends no
+        # revert and ends unknown, naming a confirmation before any revert. A change that both of the run's own asset
+        # reads confirm is still contained.
+        for label, assets, changed, expect in (("no asset list", "drop", False, 4),
+                                               ("not a list", {"id": 1}, False, 4),
+                                               ("an item that is not an object", ["asset"], False, 4),
+                                               ("an item without a name", [{"id": 1}], False, 4),
+                                               ("an item without a valid ID", [{"id": "1", "name": "a.zip"}], False, 4),
+                                               ("no asset list, and a confirmed change", "drop", True, 3)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                with contextlib.ExitStack() as stack:
+                    if changed:
+                        stack.enter_context(self.changes_assets_on_publication())
+                    update = self.publisher.GitHub.update_release  # the changing update, when there is one
+
+                    def answering(instance, released, payload, assets=assets, update=update):
+                        answer = update(instance, released, payload)
+                        if payload.get("draft") is not False:
+                            return answer
+                        answer = {key: value for key, value in answer.items() if key != "assets"}
+                        return answer if assets == "drop" else answer | {"assets": assets}
+                    stack.enter_context(unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering))
+                    receipt, stderr = self.publish(expect=expect)
+                if expect == 4:
+                    self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
+                    self.assertEqual((receipt["status"], receipt["next_action"]),
+                                     ("unknown", self.publisher.CONFIRM_BEFORE_REVERT))
+                    self.assertIn("GitHub's answer to the update shows no complete asset list; the asset listing alone "
+                                  "does not show that no asset changed, so the publisher sent no revert", stderr)
+                    self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+                else:
+                    self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+                    self.assertIs(self.stub.releases[self.release_id]["draft"], True)
+                self.assertEqual(self.stub.count("unpublish"), 0 if expect == 4 else 1)
 
     def test_an_asset_redirect_to_a_disallowed_location_is_a_failed_read(self):
         # After publication every asset download redirects to a location the client refuses (plain HTTP off the

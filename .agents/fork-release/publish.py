@@ -748,8 +748,10 @@ def stop_when_moved(manifest, release_id, records=lambda value: [value] if isins
 
 
 def asset_keys(assets):
-    """The sorted ID and name of each asset a list (an answer, a listing, or a receipt) shows, or None for no list."""
-    if not isinstance(assets, list) or not all(isinstance(asset, dict) for asset in assets):
+    """The sorted ID and name of each asset a list (an answer, a listing, or a receipt) shows, or None for no list or a
+    malformed one (an item that is not an object with a valid ID and a name)."""
+    if not isinstance(assets, list) or not all(isinstance(asset, dict) and api_id(asset.get("id")) is not None and
+                                               isinstance(asset.get("name"), str) for asset in assets):
         return None
     return sorted(repr((asset.get("id"), asset.get("name"))) for asset in assets)
 
@@ -1525,7 +1527,8 @@ def publish(ctx, record, gh, args):
     else:
         require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
         # The last pass before the write: the provider offers no conditional publication. An asset changed after its
-        # read is contained by the readback below, which returns the release to draft; nothing contains a tag, so the
+        # read is judged by the readback below: a change its two reads of the assets confirm returns the release to
+        # draft, and one only GitHub's answer shows ends the run unknown with no revert. Nothing contains a tag, so the
         # pass reads it last, and one that appeared or moved during the run's checks is not the tag they allowed.
         moved_tag = tag_unchanged(tag, observed_tag, "publish", "Read the tag back with `observe` and reconcile it "
                                   "before publishing again. When the draft receipt records no tag, keeping the new tag "
@@ -1609,11 +1612,14 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
                      f", and its assets differ from the draft receipt: {assets}", assets.detail)
         conclude(manifest, release_id, endpoint, "unconfirmed", "unknown", lead, failed_reads(problems))
     answered = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None
-    if assets is None and answered not in (None, asset_keys(receipted)):
-        # The answer and the listing disagree on the assets: one of the two was stale or faulty, so no revert is sent.
-        withhold_revert(record, manifest, release_id, "after publication, GitHub's answer to the update shows assets "
-                        "that differ from the draft receipt", None, endpoint, "the asset listing does not show them",
-                        "confirm-before-revert")
+    if isinstance(answer, dict) and assets is None and answered != asset_keys(receipted):
+        # The run's own asset read agrees with the draft receipt, but the answer does not, or shows no complete asset
+        # list (GitHub documents one as required): one of the two was stale or faulty, so no revert is sent.
+        listed = answered is not None
+        withhold_revert(record, manifest, release_id, "after publication, GitHub's answer to the update " + (
+            "shows assets that differ from the draft receipt" if listed else "shows no complete asset list"), None,
+            endpoint, "the asset listing does not show them" if listed else "the asset listing alone does not show "
+            "that no asset changed", "confirm-before-revert")
     if isinstance(assets, Stop):
         if already:
             # A verify-only rerun writes nothing: the containment write belongs to the run that published.
