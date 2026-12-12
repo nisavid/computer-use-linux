@@ -245,6 +245,8 @@ class Stub:
                     request = json.loads(payload)
 
                     def update(fault):
+                        if release_id not in stub.releases:  # deleted just before the write applies
+                            return 404, {"message": "Not Found"}, "json"
                         release = stub.releases[release_id]
                         stub.last_update = request
                         if request.get("draft") is True:
@@ -261,6 +263,8 @@ class Stub:
                     return result if len(result) == 3 else (*result, "json")
                 match = re.fullmatch(rf"{repo}/releases/(\d+)/assets", path)
                 if match:
+                    if int(match.group(1)) not in stub.releases:
+                        return 404, {"message": "Not Found"}, "json"
                     assets = stub.releases[int(match.group(1))]["assets"]
                     items = [stub.asset_json(a) for a in assets]
                     return 200, items[(page - 1) * 100:page * 100], "json"
@@ -269,6 +273,8 @@ class Stub:
                     release_id, name = int(match.group(1)), query["name"][0]
 
                     def upload(fault):
+                        if release_id not in stub.releases:  # deleted just before the upload applies
+                            return 404, {"message": "Not Found"}, "json"
                         if any(stub.assets[a]["name"] == name for a in stub.releases[release_id]["assets"]):
                             return 422, {"message": "already_exists"}, "json"
                         if fault == "starter":
@@ -724,16 +730,37 @@ class StageTest(PublisherCase):
                                  [("create-draft", "applied")] + [("upload", "applied")] * uploads)
                 self.assertTrue(all(release["draft"] for release in self.stub.releases.values()))
 
-    def test_a_draft_deleted_while_staging_uploads_ends_unknown(self):
-        # Just before the last upload, the draft is deleted: the upload's outcome is unknown, reading it back fails,
-        # and the run ends `unknown` with the readback as its next action.
+    def test_a_draft_deleted_while_staging_uploads_never_passes(self):
+        # Just before the last upload applies, the draft is deleted: GitHub answers the upload 404, and the final pass
+        # shows no release for the tag, so the run fails. Deleted while that upload is in flight, after it applied and
+        # with its answer lost, the upload's outcome is unknown, reading it back fails, and the run ends `unknown`.
         last = sorted(self.fixture.assets())[-1]
-        self.stub.before[f"upload:{last}"] = lambda stub: stub.releases.clear()
-        receipt, stderr = self.stage(expect=4)
-        self.assertEqual(receipt["status"], "unknown")
-        self.assertRegex(stderr, f"the upload of {re.escape(last)} has an unknown outcome, and reading it back failed")
-        self.assertEqual(receipt["next_action"], "Read the draft's assets back before any further write.")
-        self.assertEqual(self.effects(receipt)[-1], ("upload", "unknown"))
+        with self.subTest("before the upload applies"):
+            self.stub.before[f"upload:{last}"] = lambda stub: stub.releases.clear()
+            receipt, stderr = self.stage(expect=3)
+            self.assertEqual(receipt["status"], "fail")
+            self.assertRegex(stderr, f"after staging, the releases naming {re.escape(TAG)} are \\[\\], not exactly "
+                                     "the receipted")
+            self.assertEqual(receipt["next_action"], self.publisher.RECONCILE_RELEASES)
+            self.assertEqual(self.effects(receipt)[-1], ("upload", "rejected"))
+        self.reset()
+        with self.subTest("while the upload is in flight"):
+            original = self.publisher.GitHub.upload_asset
+
+            def applied_then_deleted(instance, released, name, data, content_type):
+                try:
+                    return original(instance, released, name, data, content_type)
+                finally:
+                    if name == last:
+                        self.stub.releases.clear()
+            self.stub.faults[f"upload:{last}"] = "drop-after"
+            with unittest.mock.patch.object(self.publisher.GitHub, "upload_asset", applied_then_deleted):
+                receipt, stderr = self.stage(expect=4)
+            self.assertEqual(receipt["status"], "unknown")
+            self.assertRegex(stderr, f"the upload of {re.escape(last)} has an unknown outcome, and reading it back "
+                                     "failed")
+            self.assertEqual(receipt["next_action"], "Read the draft's assets back before any further write.")
+            self.assertEqual(self.effects(receipt)[-1], ("upload", "unknown"))
 
     def test_an_upload_answer_that_does_not_name_the_asset_is_read_back(self):
         # GitHub answers an upload with a record that names no valid asset ID, another name, or an incomplete asset:
@@ -3454,15 +3481,38 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("publish", "applied")])
         self.assertEqual(self.stub.count("unpublish"), 0)
 
-    def test_a_draft_deleted_during_its_publication_ends_unknown_and_escalates(self):
-        self.stub.before["publish"] = lambda stub: stub.releases.pop(self.release_id)
-        receipt, stderr = self.publish(expect=4)
-        self.assertEqual(receipt["status"], "unknown")
-        self.assertRegex(stderr, f"release {self.release_id} is not shown to be this run's publication, since it "
-                                 "reads as absent")
-        self.assertEqual(receipt["next_action"], self.publisher.UNREAD_ESCALATION)
-        self.assertEqual(self.effects(receipt), [("publish", "unknown")])
-        self.assertEqual(self.stub.count("unpublish"), 0)
+    def test_a_draft_deleted_during_its_publication_never_passes(self):
+        # Just before the update applies, the draft is deleted: GitHub answers the update 404, and the run refuses
+        # with nothing written. Deleted while the update is in flight, after it applied and with its answer lost, the
+        # release reads as absent, so the run ends `unknown` and escalates.
+        with self.subTest("before the update applies"):
+            self.stub.before["publish"] = lambda stub: stub.releases.pop(self.release_id)
+            receipt, stderr = self.publish(expect=2)
+            self.assertEqual(receipt["status"], "refused")
+            self.assertRegex(stderr, f"the provider rejected publication: PATCH releases/{self.release_id} returned "
+                                     "HTTP 404")
+            self.assertEqual(receipt["next_action"], "Read the release back and reconcile before publishing again.")
+            self.assertEqual(self.effects(receipt), [("publish", "rejected")])
+        self.reset()
+        staged, _ = self.stage()
+        self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft-again.json")
+        with self.subTest("while the update is in flight"):
+            original = self.publisher.GitHub.update_release
+
+            def applied_then_deleted(instance, released, payload):
+                try:
+                    return original(instance, released, payload)
+                finally:
+                    self.stub.releases.pop(released, None)
+            self.stub.faults["publish"] = "drop-after"
+            with unittest.mock.patch.object(self.publisher.GitHub, "update_release", applied_then_deleted):
+                receipt, stderr = self.publish(expect=4)
+            self.assertEqual(receipt["status"], "unknown")
+            self.assertRegex(stderr, f"release {self.release_id} is not shown to be this run's publication, since "
+                                     "it reads as absent")
+            self.assertEqual(receipt["next_action"], self.publisher.UNREAD_ESCALATION)
+            self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+            self.assertEqual(self.stub.count("unpublish"), 0)
 
     def test_a_lagging_second_draft_refuses_publication_and_names_the_recovery(self):
         self.stub.add_release(target=self.fixture.candidate)  # an earlier create that the listing showed only now
