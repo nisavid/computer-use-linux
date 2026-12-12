@@ -1525,7 +1525,8 @@ def publish(ctx, record, gh, args):
                        "Read the release back and reconcile before publishing again.", error.detail) from None
     def contain(partial):
         contain_publication(gh, record, manifest, release_id, partial, snapshot_problems(
-            partial, manifest, release_id, "publish", draft=False, receipted=receipted), entry["outcome"], receipted)
+            partial, manifest, release_id, "publish", draft=False, receipted=receipted), entry["outcome"], receipted,
+            answer)
     final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain)
     problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
                                  tag=tag_recorded(tag, draft.get("tag"), "draft"))
@@ -1547,7 +1548,7 @@ def publish(ctx, record, gh, args):
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
 
 
-def contain_publication(gh, record, manifest, release_id, partial, problems, outcome, receipted):
+def contain_publication(gh, record, manifest, release_id, partial, problems, outcome, receipted, answer):
     """Decide containment from the first part of publish's readback pass: the assets and the endpoint.
 
     It runs before the listing and tag reads, which can wait for a lagging read, so that a changed release is returned
@@ -1555,7 +1556,7 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
     assets are read by release ID. It never ends the run on a failed read, which would leave the listing and the tag
     unread: a failed read of the assets or of the release's endpoint is left to `classify_publication`, which judges it
     with the whole pass, so that it hides no contradiction that another read confirms. `outcome` is the publication
-    write's (`already-published` on a verify-only rerun).
+    write's (`already-published` on a verify-only rerun), and `answer` GitHub's answer to it (None without one).
     """
     already = outcome == "already-published"
     endpoint, assets = partial.endpoint, problems.get("assets")
@@ -1580,8 +1581,14 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
             # A verify-only rerun writes nothing: the containment write belongs to the run that published.
             conclude(manifest, release_id, endpoint, "verify-changed", "refused",
                      f"the release's assets differ from the draft receipt: {assets}", detail=assets.detail)
-        return_to_draft(gh, record, manifest, release_id, receipted, endpoint, f"after publication, the release's "
-                        f"assets differ from the draft receipt: {assets}", assets.detail)
+        why = f"after publication, the release's assets differ from the draft receipt: {assets}"
+        # A record this run already read that no longer reads as its publication may now serve another release: no
+        # revert is sent to it, whatever the read just before the revert shows. No record is read again for this.
+        for read, kind in ((answer, "publish-answer"), (endpoint, "publish-readback")):
+            if isinstance(read, dict) and not still_ours(read, manifest, release_id):
+                withhold_revert(record, manifest, release_id, why, assets.detail, read,
+                                "a record of it this run read no longer shows this run's publication", kind)
+        return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, assets.detail)
 
 
 def classify_publication(manifest, release_id, final, problems, outcome, answer):

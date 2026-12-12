@@ -701,7 +701,10 @@ verify it when they match. When the second read fails or is interrupted, the
 revert is withheld the same way. The revert goes only to a record that still
 reads as this run's publication: a read of the release just before the revert
 must show the receipted release ID, the manifest's tag, and the candidate as
-its target. A record whose tag or target changed, or that reads as absent or
+its target, and so must every record of it the run already read, GitHub's
+answer to the update and the pass's read of the release's own endpoint, which
+are not read again for this. A record whose tag or target changed in any of
+these, or that reads as absent or
 whose read fails or is interrupted just before the revert, gets no revert; the
 run records a `revert-to-draft` effect `withheld`, ends `unknown`, and its next
 action is to read the release back, leave its visibility alone, and escalate
