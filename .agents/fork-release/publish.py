@@ -1187,11 +1187,18 @@ def tag_unchanged(tag, first, operation, next_action):
 
 
 def tag_recorded(tag, recorded, source):
-    """Expect the tag object that the `source` receipt records; with none recorded, the write created the tag."""
+    """Expect the tag object that the `source` receipt records; with none recorded, the write created the tag, which
+    is a lightweight tag: an annotated tag is another writer's, and is not adopted."""
     def problem(current):
         if recorded is None:
-            return None if current is not None else Stop("refused", f"tag {tag} is absent after the write that "
-                                                         "creates it", "Reconcile the tag; promotion is withheld.")
+            if current is None:
+                return Stop("refused", f"tag {tag} is absent after the write that creates it",
+                            "Reconcile the tag; promotion is withheld.")
+            if current["tag_object_type"] == "tag":
+                return Stop("refused", f"tag {tag} reads as {describe_tag(current)}, an annotated tag that the "
+                            f"{source} receipt does not record and that publication does not create",
+                            "Reconcile the tag; promotion is withheld.")
+            return None
         return problem_of(lambda: require_recorded_tag(tag, current, recorded, source))
     return problem
 

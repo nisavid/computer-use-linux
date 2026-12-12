@@ -454,9 +454,9 @@ accepted five windows: the asset window before publication, the window after
 promotion, the gap between the read before a revert and the revert, publish's
 last pass before its update, and stage's read of the draft before each upload.
 The last two are accepted on a condition the owner set: every lost race in the
-window is caught, the run never ends `pass` on it, and it ends `fail` or
-`unknown` with a named next action. Residual windows, below, lists the windows
-known to remain and whether the owner has accepted each.
+window is caught, and the run never ends `pass` on a state different from what
+this run would have written. Residual windows, below, lists the windows known
+to remain, whether the owner has accepted each, and the cases that end `pass`.
 
 Each write is checked by one verification pass: it reads the release's assets,
 verified by their bytes (with, for `promote`, their anonymous downloads); then
@@ -547,9 +547,13 @@ remains between that read and the write, since GitHub offers no conditional
 publication: a tag that changes there is seen only by the readback after the
 write, which fails the run for a recorded tag that moved, or for a tag that no
 longer peels to the candidate or to any commit. When the draft receipt records
-no tag, a tag created in that window at the candidate is recorded as the
-publication's tag. A verify-only `publish` rerun cannot tell
-its own earlier creation from a replacement, so it records the tag it reads.
+no tag, the write creates a lightweight tag at the candidate. A lightweight tag
+that another writer creates at the candidate in that window cannot be told from
+it, and is recorded as the publication's tag; an annotated tag created there is
+not one the write creates, so the readback fails the run and records no tag. A
+verify-only `publish` rerun cannot tell its own earlier creation from such a
+lightweight tag, so it records the lightweight tag it reads, and it refuses an
+annotated one.
 Binding a manifest release ID in `publish` and `promote` waits for the builder
 to bind existing identities (#69).
 
@@ -906,25 +910,28 @@ since GitHub offers no conditional release update or upload. The publisher
 guarantees nothing inside a window beyond what the last column says. The second
 column says whether the repository owner has accepted the window, on the basis
 of the threat model, which the Publisher section states once. Two windows are
-accepted on the owner's condition that every lost race in them is caught, the
-run never ends `pass` on it, and it ends `fail` or `unknown` with a named next
-action; their rows name the committed tests that drive some of those races, and
-what each of them shows. A competing write that leaves exactly the state that
-the receipt then records ends `pass` there, such as, in stage, an asset of the
-same name with the manifest's bytes, which is verified and recorded, and, in
-publish, a competing publication of the same draft, or a tag created at the
-candidate when the draft receipt records none, which is recorded as the
-publication's tag. So does an edit of a field that no check judges, such as the
-release's name or body.
+accepted on the owner's condition that every lost race in them is caught, and
+that the run never ends `pass` on a state different from what this run would
+have written; their rows name the committed tests that drive those races, and
+what each of them shows. Two cases in them end `pass`, and are stated here
+openly. In stage, another writer uploads an asset of the same name with the
+manifest's exact bytes; it is verified and recorded as the draft's asset. In
+publish, when the draft receipt records no tag, another writer creates a
+lightweight tag at the candidate; it cannot be told from the tag the update
+creates, and it is recorded as the publication's tag. A competing publication
+of the same draft ends `pass` when it leaves the state this run writes; one
+that also marks the release latest, or that first creates an annotated tag,
+fails the run. An edit of the release's name or body, which no check judges,
+also ends `pass`, in either window and at any other time.
 
 | Window | Owner acceptance | What can change in it | What sees it |
 | --- | --- | --- | --- |
 | `publish`: the last read of the assets before the publication update, to the update | Accepted | An asset added, replaced, or removed is published with the release. | The readback after the update, which returns a release that is still this publication to draft on a confirmed change (a second read of the assets shows it too) and ends `fail`; when the second read agrees with the draft receipt, it sends no revert and ends `unknown`. |
-| `publish`: the last pass's reads of the tag, the release, and the listing before the publication update, to the update | Accepted, on the owner's condition above | A tag created, moved, or replaced; the release's tag name or target edited; or a second release naming the tag. | The readback after the update, which fails the run for a recorded tag that moved or a tag that no longer peels to the candidate, also when the read of the release's own endpoint fails; a tag created at the candidate, when the draft receipt records none, is recorded as the publication's tag. A record retagged or retargeted, in GitHub's answer to the update or in the readback, gets no revert, and the run's next action escalates; a second release never passes. Committed tests drive these cases: `test_a_publication_that_no_longer_shows_this_release_escalates` (a retag or retarget acknowledged by the update: `fail`, escalating), `test_a_draft_retagged_while_its_publication_has_an_unknown_outcome_escalates` (a retag with the update's outcome unknown: `unknown`, escalating), `test_a_tag_replaced_during_publication_fails_the_publication` (`fail`), and `test_a_second_release_after_publication_does_not_skip_the_revert` (a second release with a changed asset: `fail`, returned to draft). |
+| `publish`: the last pass's reads of the tag, the release, and the listing before the publication update, to the update | Accepted, on the owner's condition above | A tag created, moved, or replaced; the release's tag name or target edited; the release marked prerelease or deleted; or a second release naming the tag. | The readback after the update, which fails the run for a recorded tag that moved or a tag that no longer peels to the candidate, also when the read of the release's own endpoint fails. When the draft receipt records none, a lightweight tag created at the candidate is recorded as the publication's tag, and an annotated tag fails the run and is not recorded. A record retagged or retargeted, in GitHub's answer to the update or in the readback, gets no revert, and the run's next action escalates; a second release never passes. Committed tests drive these cases: `test_a_publication_that_no_longer_shows_this_release_escalates` (a retag or retarget acknowledged by the update: `fail`, escalating), `test_a_draft_retagged_while_its_publication_has_an_unknown_outcome_escalates` (a retag with the update's outcome unknown: `unknown`, escalating), `test_a_draft_retargeted_while_its_publication_answer_is_lost_escalates` (a retarget with GitHub's answer lost: `unknown`, escalating), `test_a_tag_replaced_during_publication_fails_the_publication` (`fail`), `test_an_annotated_tag_created_during_a_tagless_publication_is_not_adopted` (an annotated tag: `fail`, not recorded; a lightweight tag at the candidate: `pass`, recorded), `test_a_tag_created_at_another_commit_during_a_tagless_publication_fails_it` (`fail`), `test_a_draft_marked_prerelease_during_its_publication_fails_it` (`fail`), `test_a_draft_deleted_during_its_publication_ends_unknown_and_escalates` (`unknown`, escalating), `test_a_second_release_created_during_publication_fails_it` (a second release: `fail`), and `test_a_second_release_after_publication_does_not_skip_the_revert` (a second release with a changed asset: `fail`, returned to draft). |
 | `publish`: the read of the release just before a revert, to the revert | Accepted | The record is retargeted to another tag or commit. | GitHub's answer to the revert, when it shows the change: the run ends `unknown` and escalates. Otherwise nothing in the run: the revert may reach a record that is no longer this publication. |
 | `publish`: GitHub's answer to a revert, to the readback after it | Not recorded as accepted | The record is retargeted to another tag or commit. | The readback, which ends the run `unknown` and escalates when the record no longer shows the release ID this run recorded, the manifest's tag, and the candidate as its target; the revert is not resent. |
 | `stage`: the reads of the tag and the listing before the draft is created, to the creation | Not recorded as accepted | Another release naming the tag, or the tag itself, appears. | The listing read after the creation, which fails the run when it shows another release naming the tag; when the creation's answer was lost, a listing that shows one release takes it as this run's draft once it passes the draft checks. The final pass checks the tag. |
-| `stage`: the read of the draft just before an upload, to the upload | Accepted, on the owner's condition above | The draft is published, retargeted, marked prerelease, or deleted, or a competing writer uploads an asset of the same name. | The read before the next upload, or the final pass. When the release reads as published there, or in a final pass that confirms it, the run fails; its next action is to make the release a draft by hand and reconcile its assets while it still shows the release ID this run recorded, the manifest's tag, and the candidate as its target, and otherwise to leave its visibility alone and escalate. Any other difference from the manifest stops the run, `fail` after an upload of this run and `refused` before one, and a confirmed difference is reported before a failed read. When a read in the final pass fails and no fact contradicts the draft, the run ends `unknown` with the usual readback next action. Committed tests drive these cases: `test_a_draft_published_while_staging_uploads_names_the_manual_repair` (published: `fail`), `test_a_staged_record_retargeted_and_published_is_not_named_for_a_manual_draft` (retagged and published: `fail`, escalating), `test_a_final_pass_contradiction_is_reported_before_a_failed_read` (marked prerelease: `fail`), `test_a_competing_upload_of_other_bytes_fails_and_is_preserved` (`fail`), and `test_a_competing_upload_of_the_same_bytes_is_reconciled` (the manifest's bytes: `pass`, recorded). |
+| `stage`: the read of the draft just before an upload, to the upload | Accepted, on the owner's condition above | The draft is published, retagged, retargeted, marked prerelease, or deleted, or a competing writer uploads an asset of the same name. | The read before the next upload, or the final pass. When the release reads as published there, or in a final pass that confirms it, the run fails; its next action is to make the release a draft by hand and reconcile its assets while it still shows the release ID this run recorded, the manifest's tag, and the candidate as its target, and otherwise to leave its visibility alone and escalate. Any other difference from the manifest stops the run, `fail` after an upload of this run and `refused` before one, and a confirmed difference is reported before a failed read. When a read in the final pass fails and no fact contradicts the draft, the run ends `unknown` with the usual readback next action. Committed tests drive these cases: `test_a_draft_published_while_staging_uploads_names_the_manual_repair` (published: `fail`), `test_a_staged_record_retargeted_and_published_is_not_named_for_a_manual_draft` (retagged and published: `fail`, escalating), `test_a_final_pass_contradiction_is_reported_before_a_failed_read` (marked prerelease: `fail`), `test_a_draft_retagged_or_retargeted_while_staging_uploads_fails` (retagged or retargeted, still a draft: `fail`), `test_a_draft_deleted_while_staging_uploads_ends_unknown` (`unknown`), `test_a_competing_upload_of_other_bytes_fails_and_is_preserved` (`fail`), and `test_a_competing_upload_of_the_same_bytes_is_reconciled` (the manifest's bytes: `pass`, recorded). |
 | `promote`: the last pass before the push, to the push | Not recorded as accepted | An asset or the tag changes, or a second release names the tag; the lease covers only the ref. | The pass after the push, which ends the run `fail` with the stable ref already naming the release. A confirmed change is reported first, naming any read of the pass that failed; with no confirmed change, a failed read ends the run `unknown`. A release retargeted at any time after publication, in this gap or before promote starts, does not stop promotion, and what it serves is unaffected: promote does not judge a published release's target, for the reasons given above, and publish's identity check covers the target up to publication. |
 | `stage` and `publish`: after the final pass | Not recorded as accepted | Any fact the receipt binds. | The next step's own checks; the receipt's `observed_at` dates the pass. |
 | `promote`: after the final pass | Accepted | An asset deleted or replaced breaks fresh installs through the stable catalog. | A `promote` rerun for this release, an ordinary download, or `observe`. |

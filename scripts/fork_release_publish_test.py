@@ -703,6 +703,38 @@ class StageTest(PublisherCase):
         self.assertRegex(stderr, f"after staging, release {release_id} is a prerelease \\(a read also failed: ")
         self.assertEqual(self.effects(receipt)[0], ("create-draft", "applied"))
 
+    def test_a_draft_retagged_or_retargeted_while_staging_uploads_fails(self):
+        # Just before the last upload, an ordinary edit retags or retargets the draft, which stays a draft: the final
+        # pass catches it and the run fails with a named next action, never `pass`.
+        last, uploads = sorted(self.fixture.assets())[-1], len(self.fixture.assets())
+        cases = (("retagged", {"tag_name": "v9.9.9"}, "the releases naming .* are \\[\\], not exactly the receipted",
+                  self.publisher.RECONCILE_RELEASES),
+                 ("retargeted", {"target_commitish": "e" * 40}, "draft \\d+ targets another commit than the candidate",
+                  "Reconcile the draft: it was staged for another source."))
+        for label, fields, pattern, action in cases:
+            with self.subTest(label):
+                self.reset()
+                self.stub.before[f"upload:{last}"] = lambda stub, fields=fields: [
+                    release.update(fields) for release in stub.releases.values()]
+                receipt, stderr = self.stage(expect=3)
+                self.assertEqual(receipt["status"], "fail")
+                self.assertRegex(stderr, f"after staging, {pattern}")
+                self.assertEqual(receipt["next_action"], action)
+                self.assertEqual(self.effects(receipt),
+                                 [("create-draft", "applied")] + [("upload", "applied")] * uploads)
+                self.assertTrue(all(release["draft"] for release in self.stub.releases.values()))
+
+    def test_a_draft_deleted_while_staging_uploads_ends_unknown(self):
+        # Just before the last upload, the draft is deleted: the upload's outcome is unknown, reading it back fails,
+        # and the run ends `unknown` with the readback as its next action.
+        last = sorted(self.fixture.assets())[-1]
+        self.stub.before[f"upload:{last}"] = lambda stub: stub.releases.clear()
+        receipt, stderr = self.stage(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, f"the upload of {re.escape(last)} has an unknown outcome, and reading it back failed")
+        self.assertEqual(receipt["next_action"], "Read the draft's assets back before any further write.")
+        self.assertEqual(self.effects(receipt)[-1], ("upload", "unknown"))
+
     def test_an_upload_answer_that_does_not_name_the_asset_is_read_back(self):
         # GitHub answers an upload with a record that names no valid asset ID, another name, or an incomplete asset:
         # the upload is not taken as applied, it is read back, and it is never resent.
@@ -3342,6 +3374,95 @@ class PublishTest(PublisherCase):
         receipt, stderr = self.publish(expect=2, receipts=self.publish_receipts(draft))
         self.assertRegex(stderr, "not the tag object a{40} \\(tag\\) that the draft receipt records")
         self.assertEqual(self.effects(receipt), [])
+
+    def test_an_annotated_tag_created_during_a_tagless_publication_is_not_adopted(self):
+        # With no tag in the draft receipt, the update creates a lightweight tag at the candidate, or takes the tag
+        # that exists. A tag created in the window before the update at the candidate is recorded when it is
+        # lightweight, as the update would create it; an annotated one is another writer's and fails the run.
+        self.assertIsNone(json.loads(self.draft.read_text())["identities"]["tag"])
+        with self.subTest("a lightweight tag at the candidate"):
+            self.stub.before["publish"] = lambda stub: stub.tags.__setitem__(
+                TAG, {"sha": self.fixture.candidate, "type": "commit"})
+            receipt, _ = self.publish()
+            self.assertEqual(self.effects(receipt), [("publish", "applied")])
+            self.assertEqual((receipt["identities"]["tag_object"], receipt["identities"]["tag_object_type"]),
+                             (self.fixture.candidate, "commit"))
+        self.reset()
+        staged, _ = self.stage()
+        self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft-again.json")
+        self.assertIsNone(staged["identities"]["tag"])
+        with self.subTest("an annotated tag at the candidate"):
+            self.stub.before["publish"] = lambda stub: self.annotate("d" * 40)
+            receipt, stderr = self.publish(expect=3)
+            self.assertEqual(receipt["status"], "fail")
+            self.assertRegex(stderr, f"after publication, tag {re.escape(TAG)} reads as d{{40}} \\(tag\\), an "
+                                     "annotated tag that the draft receipt does not record")
+            self.assertEqual(receipt["next_action"], "Reconcile the tag; promotion is withheld.")
+            self.assertEqual(self.effects(receipt), [("publish", "applied")])
+            self.assertNotIn("tag_object", receipt["identities"])
+            self.assertEqual(self.stub.count("unpublish"), 0)  # returning to draft contains no tag
+            # A verify-only rerun refuses it the same way, and records it no more than the first run did.
+            receipt, stderr = self.publish(expect=2)
+            self.assertRegex(stderr, "an annotated tag that the draft receipt does not record")
+            self.assertEqual(receipt["next_action"], "Reconcile the tag; promotion is withheld.")
+            self.assertEqual(self.effects(receipt), [("publish", "already-published")])
+            self.assertNotIn("tag_object", receipt["identities"])
+
+    def test_a_tag_created_at_another_commit_during_a_tagless_publication_fails_it(self):
+        self.stub.commits.add("c" * 40)
+        self.stub.before["publish"] = lambda stub: stub.tags.__setitem__(TAG, {"sha": "c" * 40, "type": "commit"})
+        receipt, stderr = self.publish(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, f"after publication, tag {re.escape(TAG)} peels to c{{40}}, not the candidate")
+        self.assertEqual(receipt["next_action"], "Reconcile the tag; promotion is withheld.")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertNotIn("tag_object", receipt["identities"])
+
+    # Lost races in the window from publish's last pass to its update: each is caught and never ends `pass`.
+    def test_a_draft_retargeted_while_its_publication_answer_is_lost_escalates(self):
+        self.stub.before["publish"] = lambda stub: stub.releases[self.release_id].update({"target_commitish": "e" * 40})
+        original = self.publisher.GitHub.update_release
+
+        def lost(instance, released, payload):
+            answer = original(instance, released, payload)
+            return {} if payload.get("draft") is False else answer  # an answer that names no release
+        with unittest.mock.patch.object(self.publisher.GitHub, "update_release", lost):
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, f"release {self.release_id} targets another commit than the candidate")
+        self.assertEqual(receipt["next_action"], self.publisher.PUBLISH_READBACK_MOVED)
+        self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_a_draft_marked_prerelease_during_its_publication_fails_it(self):
+        self.stub.before["publish"] = lambda stub: stub.releases[self.release_id].update({"prerelease": True})
+        receipt, stderr = self.publish(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, f"GitHub's answer to the update shows that release {self.release_id} is a prerelease")
+        self.assertEqual(receipt["next_action"], "Reconcile the published release by hand; promotion is withheld.")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_a_second_release_created_during_publication_fails_it(self):
+        # A second release naming the tag, with this run's assets unchanged: no revert, and never `pass`.
+        self.stub.before["publish"] = lambda stub: stub.add_release(target=self.fixture.candidate)
+        receipt, stderr = self.publish(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, f"after publication: the releases naming {re.escape(TAG)} are \\[\\d+, "
+                                 f"{self.release_id}\\], not exactly the receipted {self.release_id}")
+        self.assertEqual(receipt["next_action"], self.publisher.RECONCILE_RELEASES)
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_a_draft_deleted_during_its_publication_ends_unknown_and_escalates(self):
+        self.stub.before["publish"] = lambda stub: stub.releases.pop(self.release_id)
+        receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertRegex(stderr, f"release {self.release_id} is not shown to be this run's publication, since it "
+                                 "reads as absent")
+        self.assertEqual(receipt["next_action"], self.publisher.UNREAD_ESCALATION)
+        self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
 
     def test_a_lagging_second_draft_refuses_publication_and_names_the_recovery(self):
         self.stub.add_release(target=self.fixture.candidate)  # an earlier create that the listing showed only now
