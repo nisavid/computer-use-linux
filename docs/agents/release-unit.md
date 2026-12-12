@@ -916,7 +916,7 @@ of the threat model, which the Publisher section states once. Two windows are
 accepted on the owner's condition that every lost race in them is caught, and
 that the run never ends `pass` on a state different from what this run would
 have written; their rows name the committed tests that drive those races, and
-what each of them shows. Three cases of another writer's work end `pass`,
+what each of them shows. Four cases of another writer's work end `pass`,
 each a write this run did not make; each is accepted as a stated pass case:
 
 - The same-bytes upload: in stage, another writer uploads an asset of the same
@@ -936,6 +936,14 @@ each a write this run did not make; each is accepted as a stated pass case:
   The description that stage writes carries the manifest SHA-256 and the
   source commit, which an edit can alter, while the served assets themselves
   stay verified against the manifest.
+- The latest mark: after publish's check, a release that someone else marks
+  latest does not stop `promote`, which records GitHub's latest release before
+  the push as `latest_release_id` without judging it. `promote` requires the
+  public-download receipt and, before it pushes, downloads every approved
+  asset anonymously again and checks its bytes against the manifest, so a
+  promotion that passes has verified the bytes that a latest mark points at.
+  Nothing in this repository reads the fork's `/releases/latest` except the
+  publisher's own check; whether a launcher outside it does is unobserved.
 
 A competing publication of the same draft ends `pass` only when it leaves the
 state this run writes; one that also marks the release latest, or that first
