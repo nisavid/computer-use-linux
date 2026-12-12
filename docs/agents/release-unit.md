@@ -642,7 +642,12 @@ reads, no longer shows the release ID this run recorded, the manifest's tag,
 and the candidate as its target, the record may now serve another release: the
 run sends no revert, and its next action is to leave that record's visibility
 alone and escalate for a recorded maintainer decision, never to reconcile it by
-hand. Such a run ends `fail` after an acknowledged update; it ends `unknown`
+hand. `observe` lists only the releases that name the manifest's tag, so such a
+record, or one missing from that listing, is read by the release ID this run
+recorded, with a read-only authenticated lookup
+(`gh api repos/nisavid/computer-use-linux/releases/<release-id>`), while
+`observe` stays the way to read a release that still names the tag. Such a run
+ends `fail` after an acknowledged update; it ends `unknown`
 when the update's outcome is unknown (for a record in the readback), or when
 its assets changed too and the revert is withheld. A verify-only rerun has no
 answer to check: it refuses such a record at its first read or in the readback.

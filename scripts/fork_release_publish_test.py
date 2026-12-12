@@ -71,6 +71,7 @@ class Stub:
         self.latest_override = None
         self.reason = None  # a reason phrase for every response, in place of the standard one
         self.loop = None  # a Location that the releases listing, and the location itself, redirect to
+        self.asset_redirect = None  # a Location that every asset download redirects to, in place of the blob
         # operation -> "drop-before" | "drop-after" | "starter" | "garbage" | int status | (status, body) | "corrupt"
         self.faults = {}
         self.before = {}  # operation -> callable(stub), run once before the operation applies
@@ -282,7 +283,7 @@ class Stub:
                     asset_id = int(match.group(1))
                     if self.headers.get("Accept") == "application/octet-stream":
                         # Real downloads redirect to another host; the publisher must drop authorization there.
-                        return 302, f"http://localhost:{stub.port}/blob/{asset_id}", "redirect"
+                        return 302, stub.asset_redirect or f"http://localhost:{stub.port}/blob/{asset_id}", "redirect"
                     return 200, stub.asset_json(asset_id), "json"
                 match = re.fullmatch(r"/blob/(\d+)", path)
                 if match:
@@ -496,11 +497,12 @@ class PublisherCase(unittest.TestCase):
 
     release_id = None  # the receipted release, in the cases that stage one
 
-    def record_shows(self, record, after=None, **fields):
+    def record_shows(self, record, after=None, skip=None, **fields):
         """Make one record of the release, its own endpoint or the releases listing, show `fields` (once the stub has
-        seen the operation `after`, when given): an edit that the other record has not caught up with."""
+        seen the operation `after`, when given, and after the first `skip` reads of that record): an edit that the
+        other record has not caught up with."""
         method = "release" if record == "endpoint" else "releases_for_tag"
-        original = getattr(self.publisher.GitHub, method)
+        original, reads = getattr(self.publisher.GitHub, method), []
 
         def edited(release):
             if release is None or release.get("id") != self.release_id or (after and after not in self.stub.calls):
@@ -508,7 +510,10 @@ class PublisherCase(unittest.TestCase):
             return release | fields
 
         def read(instance, key):
+            reads.append(key)
             value = original(instance, key)
+            if len(reads) <= (skip or 0):
+                return value
             return [edited(release) for release in value] if isinstance(value, list) else edited(value)
         return unittest.mock.patch.object(self.publisher.GitHub, method, read)
 
@@ -2406,6 +2411,20 @@ class PublishTest(PublisherCase):
         with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answer):
             return self.publish(expect=expect)
 
+    def test_every_escalation_reads_the_release_by_its_recorded_id(self):
+        # `observe` lists only the releases that name the manifest's tag, so a retagged or missing record is read by
+        # the release ID this run recorded, with a read-only lookup; visibility is left alone.
+        names = ["UNREAD_ESCALATION"] + [name for name in dir(self.publisher) if name.endswith("_MOVED")]
+        self.assertGreaterEqual(len(names), 8)
+        for name in names:
+            with self.subTest(name):
+                text = getattr(self.publisher, name)
+                self.assertIn("Read it back by the release ID this run recorded, with a read-only authenticated "
+                              "lookup such as `gh api repos/<owner>/<repo>/releases/<release-id>` (`observe` lists "
+                              "only the releases that name the manifest's tag); do not change its visibility, and "
+                              "escalate for a recorded maintainer decision.", text)
+                self.assertNotIn("Read it back with `observe`", text)
+
     def test_an_answer_naming_another_release_fails_publication(self):
         receipt, _ = self.answered({"id": self.release_id + 1}, expect=3)
         self.assertEqual(receipt["status"], "fail")
@@ -2477,6 +2496,22 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
         self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_BEFORE_REVERT)
         self.assertIn("reading its assets again before the revert failed", stderr)
+
+    def test_an_asset_redirect_to_a_disallowed_location_is_a_failed_read(self):
+        # After publication every asset download redirects to a location the client refuses (plain HTTP off the
+        # loopback host). That is a failed read, not changed bytes: no revert is sent, the run ends unknown, and no
+        # asset is said to differ. The diagnostic names the request this client made, not the location.
+        disallowed = "http://example.invalid/blob/1"
+        self.stub.before["publish"] = lambda stub: setattr(stub, "asset_redirect", disallowed)
+        receipt, stderr = self.publish(expect=4)
+        self.assertEqual(receipt["status"], "unknown")
+        self.assertEqual(self.stub.count("unpublish"), 0)
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertNotIn("differ", receipt["observations"]["result"])
+        self.assertRegex(receipt["observations"]["result"],
+                         r"GET releases/assets/[0-9]+ returned a redirect to a disallowed location")
+        self.assertNotIn("example.invalid", json.dumps(receipt) + stderr)
+        self.assertIs(self.stub.releases[self.release_id]["draft"], False)
 
     def test_a_revert_answer_that_does_not_show_the_draft_leaves_containment_unknown(self):
         # Assets change before publication. GitHub answers the revert, but the answer does not show this release as a
@@ -3709,6 +3744,18 @@ class PublishTest(PublisherCase):
                     self.assertEqual(self.stub.count("publish"), 0)
                     self.assertTrue(self.stub.releases[self.release_id]["draft"])
                     self.assertNotIn(TAG, self.stub.tags)
+
+    def test_a_listing_edit_between_the_first_and_last_pass_withholds_the_write(self):
+        # The first pass reads matching records; every later read of the listing shows a prerelease that the release's
+        # own endpoint does not show yet. The last pass before the write still judges the listing's record in full, so
+        # the write is never sent.
+        with self.record_shows("listing", skip=1, prerelease=True):
+            receipt, stderr = self.publish(expect=2)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertRegex(stderr, f"release {self.release_id} is a prerelease")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
     def test_a_release_record_that_differs_after_the_publication_write_fails_it(self):
         original = self.publisher.GitHub.update_release

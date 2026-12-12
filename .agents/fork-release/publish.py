@@ -579,6 +579,10 @@ class GitHub:
                     payload = error.read()
                 if method == "GET" and error.code in (301, 302, 303, 307, 308) and error.headers.get("Location"):
                     url = urllib.parse.urljoin(url, error.headers["Location"])
+                    # A disallowed location is a failed read, named by the request this client made (no URL text).
+                    if problem_of(lambda: check_url(url, "a redirect location")) is not None:
+                        raise ApiError(method, self.label(requested), error.code, reason="a redirect to a disallowed "
+                                       "location")
                     continue
                 return error.code, error.headers, payload
         # The last location is the provider's text: name the request this client made.
@@ -910,8 +914,11 @@ PUBLISHED_DURING_STAGING = ("The release was published during staging and may ho
                             f"back with `observe`. If it still shows {THIS_RELEASE}, make it a draft by hand, outside "
                             f"the publisher, then reconcile its assets with the manifest. {NOT_THIS_RELEASE} "
                             "Promotion is withheld.")
-MOVED = (f"no longer shows {THIS_RELEASE}: it may now serve another release. Read it back with `observe`; "
-         f"{ESCALATE}. Promotion is withheld.")
+READ_BY_ID = ("Read it back by the release ID this run recorded, with a read-only authenticated lookup such as `gh api "
+              "repos/<owner>/<repo>/releases/<release-id>` (`observe` lists only the releases that name the manifest's "
+              "tag)")
+MOVED = (f"no longer shows {THIS_RELEASE}: it may now serve another release. {READ_BY_ID}; {ESCALATE}. Promotion is "
+         "withheld.")
 STAGED_RELEASE_MOVED = f"The release this run staged is published and {MOVED}"
 REVERT_ANSWER_MOVED = f"In GitHub's answer to the revert, the release {MOVED}"
 REVERT_READBACK_MOVED = f"After the revert, the release {MOVED}"
@@ -919,8 +926,8 @@ PUBLISH_ANSWER_MOVED = f"In GitHub's answer to the publication, the release {MOV
 PUBLISH_READBACK_MOVED = f"After publication, the release {MOVED}"
 PUBLISH_FIRST_PASS_MOVED = f"On the run's first read, the release {MOVED}"
 REVERT_CHECK_MOVED = f"Just before the revert, the release {MOVED}"
-UNREAD_ESCALATION = (f"The release was not read back as {THIS_RELEASE}. Read it back with `observe`; {ESCALATE}. "
-                     "Promotion is withheld.")
+UNREAD_ESCALATION = (f"The release was not read back as {THIS_RELEASE}. {READ_BY_ID}; {ESCALATE}. Promotion is "
+                     "withheld.")
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
                       "docs/agents/release-unit.md).")
 DOWNLOAD_WITHHELD = ("Promotion is withheld until ordinary public download works; record a failed public-download "
@@ -1414,8 +1421,9 @@ def stage(ctx, record, gh, args):
             visible = [asset for asset in assets if asset.get("name") == name]
             if not visible:
                 raise Stop("unknown", f"{unknown} and the asset is not visible",
-                           "Read the draft's assets back again; stage again only once the asset's absence is "
-                           "confirmed.") from None
+                           "Read the draft's assets back again. If the draft holds an asset under a name the "
+                           "manifest does not approve, reconcile its assets by hand before staging again; otherwise "
+                           "stage again only once the asset's absence is confirmed.") from None
             # Judge the visible asset before any further write: a name alone does not show its state or bytes.
             reason = resolve(lambda: verify_asset(gh, visible[0], expected[name]), lambda value: True, unknown,
                              "Read the draft's assets back before any further write.")
