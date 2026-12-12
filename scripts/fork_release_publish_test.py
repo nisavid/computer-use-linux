@@ -2751,6 +2751,67 @@ class PublishTest(PublisherCase):
         self.assertEqual((receipt["status"], receipt["next_action"]), ("refused", self.publisher.ASSETS_DISAGREE))
         self.assertEqual((self.effects(receipt), self.stub.count("publish")), ([], 0))
 
+    def test_the_same_change_on_two_reads_of_the_asset_listing_returns_the_release_to_draft(self):
+        # Containment is not governed by the asset agreement rule: when the run's asset listing shows the same
+        # unapproved asset on two reads, the release is returned to draft, even though GitHub's answer and the
+        # release's records show the draft receipt's list, or the answer shows no list. The run never ends pass.
+        listing, extra = self.publisher.GitHub.release_assets, dict(self.EXTRA)
+
+        def listed(instance, released):
+            return listing(instance, released) + ([extra] if "publish" in self.stub.calls else [])
+        for label, drop in (("the answer shows the receipt's list", False), ("the answer shows no list", True)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                update = self.publisher.GitHub.update_release
+
+                def answering(instance, released, fields, update=update):
+                    answer = update(instance, released, fields)
+                    return {k: v for k, v in answer.items() if k != "assets"} if drop else answer
+                with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", listed), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering):
+                    receipt, stderr = self.publish(expect=3)
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+                self.assertIn("the release holds an unapproved asset (ID 999999)", stderr)
+                self.assertIs(self.stub.releases[self.release_id]["draft"], True)
+
+    def test_a_revert_needs_the_same_change_on_both_reads_of_the_asset_listing(self):
+        # The second read of the assets before a revert shows another change than the first: another unapproved asset,
+        # the asset re-uploaded again (the same message, another listing), or other bytes (the same message, another
+        # asset). The change is not confirmed, so no revert is sent and the run ends unknown.
+        listing, calls = self.publisher.GitHub.release_assets, []
+        name = sorted(self.fixture.assets())[0]
+
+        def swap():
+            (asset_id,) = [a for a in self.stub.releases[self.release_id]["assets"]
+                           if self.stub.assets[a]["name"] == name]
+            data = b"one" * len(calls)  # the same size message on both reads, another size in each
+            self.stub.assets[asset_id].update(data=data, size=len(data), digest=None)
+        for label, change in (("another unapproved asset", None), ("re-uploaded again", self.reupload_asset),
+                              ("other bytes", swap)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                calls.clear()
+
+                def listed(instance, released, change=change):
+                    if "publish" not in self.stub.calls:
+                        return listing(instance, released)
+                    calls.append(1)
+                    if change is not None:
+                        change()
+                        return listing(instance, released)
+                    return listing(instance, released) + [dict(self.EXTRA, id=999999 - len(calls),
+                                                               name=f"other{len(calls)}")]
+                with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", listed):
+                    receipt, stderr = self.publish(expect=4)
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
+                self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_BEFORE_REVERT)
+                self.assertIn("a second read of its assets shows another change", stderr)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+
     def test_a_lost_answer_does_not_let_the_asset_listing_decide_alone(self):
         # GitHub's answer to the update is lost, an asset is added just before the update applies, and every asset
         # listing hides it; the release's own records show it. The listing alone does not decide: no revert, unknown.
@@ -4883,6 +4944,43 @@ class PromoteTest(PublisherCase):
                 self.assertEqual((receipt["status"], receipt["next_action"]),
                                  ("refused", self.publisher.ASSETS_DISAGREE))
         self.assertEqual((self.pushes, self.stable()), ([], None))
+
+    def test_an_asset_disagreement_after_the_push_leaves_the_promotion_unknown(self):
+        # After the push, a record of the release shows another asset list than promote's own asset listing: the reads
+        # decide nothing, so the run ends unknown, not fail, with the ref already naming the release.
+        pushed = []
+        with self.lose_asset_during_the_push(lambda: pushed.append(1)), \
+                self.embeds(lambda a: a + [self.EXTRA], ("release",), when=lambda: bool(pushed)):
+            receipt, stderr = self.promote(expect=4)
+        self.assertEqual(self.effects(receipt), [("push", "applied")])
+        self.assertEqual(receipt["next_action"], f"{self.publisher.STABLE_REF} already names this release. "
+                                                 f"{self.publisher.ASSETS_DISAGREE_READ}")
+        self.assertIn("shows another asset list than the run's other reads, or none", stderr)
+        self.assertEqual(self.stable(), self.fixture.manifest["catalog"]["commit"])
+
+    def test_a_same_bytes_upload_passes_promotion(self):
+        # Promote judges each asset by its bytes and its anonymous download, never by its ID: an asset re-uploaded with
+        # the manifest's exact bytes, before promote or between its last pass before the push and the push, passes.
+        def reupload():
+            name, data = self.delete_published_asset()
+            self.stub.add_asset(self.release_id, name, data)
+        with self.subTest("before promote"):
+            reupload()
+            receipt, _ = self.promote()
+            self.assertEqual(self.effects(receipt), [("push", "applied")])
+        with self.subTest("before the push"):
+            self.reset()
+            shutil.rmtree(self.remote)  # a fresh stable ref, as the first subtest promoted it
+            self.prepare()
+            pushing = self.publisher.GIT
+
+            def reupload_then_push(command, env):
+                if "push" in command:
+                    reupload()
+                return pushing(command, env)
+            with unittest.mock.patch.object(self.publisher, "GIT", reupload_then_push):
+                receipt, _ = self.promote()
+            self.assertEqual(self.effects(receipt), [("push", "applied")])
 
     def promote(self, preimage="absent", expect=0, receipts=None, output=None):
         return self.operation("promote", "--stable-preimage", preimage, "--git-remote", self.remote,

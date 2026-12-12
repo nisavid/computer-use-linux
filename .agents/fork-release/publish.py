@@ -948,8 +948,9 @@ UNREAD_ESCALATION = (f"The release was not read back as {THIS_RELEASE}. {READ_BY
                      "withheld.")
 RECONCILE_RELEASES = ("Reconcile the releases for this tag before continuing (Publisher, Recover, in "
                       "docs/agents/release-unit.md).")
-ASSETS_DISAGREE = ("Read the release back with `observe` and compare the asset list each read shows with the receipts; "
-                   "run the step again once every read agrees. Promotion is withheld.")
+ASSETS_DISAGREE_READ = ("Read the release back with `observe` and compare the asset list each read shows with the "
+                        "receipts; run the step again once every read agrees.")
+ASSETS_DISAGREE = f"{ASSETS_DISAGREE_READ} Promotion is withheld."
 DOWNLOAD_WITHHELD = ("Promotion is withheld until ordinary public download works; record a failed public-download "
                      "receipt and repair the release.")
 UNREAD = object()  # a fact that a pass does not read
@@ -1553,9 +1554,10 @@ def publish(ctx, record, gh, args):
     else:
         require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
         # The last pass before the write: the provider offers no conditional publication. An asset changed after its
-        # read is judged by the readback below: a change its two reads of the assets confirm returns the release to
-        # draft, and one only GitHub's answer shows ends the run unknown with no revert. Nothing contains a tag, so the
-        # pass reads it last, and one that appeared or moved during the run's checks is not the tag they allowed.
+        # read is judged by the readback below: the same change on two reads of the assets returns the release to
+        # draft, and one only GitHub's answer or a release record shows ends the run unknown with no revert. Nothing
+        # contains a tag, so the pass reads it last, and one that appeared or moved during the run's checks is not the
+        # tag they allowed.
         moved_tag = tag_unchanged(tag, observed_tag, "publish", "Read the tag back with `observe` and reconcile it "
                                   "before publishing again. When the draft receipt records no tag, keeping the new tag "
                                   "means running stage again so that a new draft receipt records it.")
@@ -1660,7 +1662,8 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
             if isinstance(read, dict) and not still_ours(read, manifest, release_id):
                 withhold_revert(record, manifest, release_id, why, assets.detail, read,
                                 "a record of it this run read no longer shows this run's publication", kind)
-        return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, assets.detail)
+        return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, assets.detail,
+                        asset_change(partial, assets))
 
 
 def classify_publication(record, manifest, release_id, final, problems, outcome, answer):
@@ -1797,7 +1800,14 @@ def withhold_revert(record, manifest, release_id, why, detail, read, reason=None
              detail=detail)
 
 
-def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, detail) -> typing.NoReturn:
+def asset_change(snapshot, problem):
+    """The change a pass's asset read shows: its problem, and the assets it listed when the listing was judged whole."""
+    listed = snapshot.assets
+    return str(problem), problem.detail, None if isinstance(listed, Failed) else [
+        describe_asset(listed[0][name]) for name in sorted(listed[0])]
+
+
+def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, detail, change) -> typing.NoReturn:
     """Contain a published release whose assets differ from the draft receipt: set it back to draft, then stop.
 
     This is the one write the publisher makes to undo another, and it is sent only for a confirmed change to a record
@@ -1822,6 +1832,9 @@ def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, 
     if not isinstance(assets, Stop):
         withhold_revert(record, manifest, release_id, why, detail, endpoint, f"reading its assets again before the "
                         f"revert failed ({assets})", "confirm-before-revert")
+    if asset_change(confirm, assets) != change:  # a revert needs the same unapproved change on two reads
+        withhold_revert(record, manifest, release_id, why, detail, endpoint, "a second read of its assets shows "
+                        f"another change ({assets})", "confirm-before-revert")
     # The record is read again just before the revert, which is sent only while it is still this run's publication.
     # GitHub offers no conditional update, so an edit between this read and the revert is not seen.
     try:
@@ -2148,8 +2161,12 @@ def promote(ctx, record, gh, args):
         if found is not None:
             fact, problem, note = found
             repair = {"tag": RESTORE_PROMOTED_TAG, "assets": REPAIR_PROMOTED_RELEASE,
-                      "downloads": REPAIR_PROMOTED_RELEASE}.get(fact, problem.next_action)
-            raise Stop("fail", f"{but} {problem}{note}", repair, problem.detail)
+                      "downloads": REPAIR_PROMOTED_RELEASE,
+                      "agreement": f"{STABLE_REF} already names this release. {ASSETS_DISAGREE_READ}"}.get(
+                fact, problem.next_action)
+            # Reads that disagree decide nothing, as in stage: unknown after the push, refused when it wrote nothing.
+            status = ("unknown" if record.wrote else problem.status) if fact == "agreement" else "fail"
+            raise Stop(status, f"{but} {problem}{note}", repair, problem.detail)
         present = final.assets[0]
         record.observations["assets_after_push"] = {
             "published_assets": [describe_asset(present[name]) for name in sorted(present)],
