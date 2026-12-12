@@ -1469,9 +1469,9 @@ def publish(ctx, record, gh, args):
     # The release's own endpoint and the listing decide together whether an earlier run published it, and only while
     # both still read as this release: when either shows another release or the two disagree on its state, the run
     # refuses before any check that only a write needs, and a failed read of one hides no contradiction the other shows.
-    # The exception: a failed or absent endpoint read settles nothing, so the listing cannot stand in for it. When one
-    # read fails and no record of the release was read, the run escalates with no claim about the release; when both
-    # fail, it refuses on the first failed read, which claims nothing either (an accepted limit).
+    # The exception is a pass that read no record of the release: there a failed or absent endpoint read settles
+    # nothing, so the listing cannot stand in for it. When one read fails, the run escalates with no claim about the
+    # release; when both fail, it refuses on the first failed read, which claims nothing either (an accepted limit).
     first = release_snapshot(gh, manifest, release_id, records_only=True)
     problems = snapshot_problems(first, manifest, release_id, "publish", draft=None)
     for read in release_reads(first, release_id):  # its ID, tag, and target, before any other check of the pass

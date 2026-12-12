@@ -606,16 +606,24 @@ its target: one that does not refuses the run before any write and before any
 other check of the pass, with the escalation below, and the pass's failed
 reads named beside it. Both records must also show no prerelease, and when one
 read fails, a contradiction that the other shows is reported first, with the
-failed read beside it. A failed or absent endpoint read settles nothing, so
-the listing cannot stand in for it: when one read fails and no record of the
-release was read (the endpoint read fails and the listing does not name the
+failed read beside it. In a pass that read no record of the release, a failed
+or absent endpoint read settles nothing, so the listing cannot stand in for it:
+when one read fails (the endpoint read fails and the listing does not name the
 release, or the endpoint reads as absent and the listing read fails), the run
 refuses with the escalation below and no claim about the release. A release
-absent at its endpoint and missing from a listing that was read is refused
-with the way out for the releases naming the tag. When both reads fail, the
-run refuses on the first failed read, with no claim about the release and the
-usual readback next action; this is an accepted limit, since neither read
-shows anything to escalate. When
+absent at its endpoint and missing from a listing that was read is refused with
+the way out for the releases naming the tag. When both reads fail, the run
+refuses on the first failed read, with no claim about the release and the usual
+readback next action; this is an accepted limit, since neither read shows
+anything to escalate. Three other cases keep a failed read beside their result:
+when one read fails and the other shows this run's release unmoved, the run
+refuses on the failed read with no claim and the readback next action, as when
+both fail; when the other read shows the release ID, tag, or target moved, the
+run escalates as above, naming what moved, with the failed read beside it; and
+when a record that passed the identity check is a prerelease, the run refuses
+with "release N is a prerelease", the failed read beside it, and the usual next
+action to correct the state and run the operation again, which is safe because
+the rerun reads everything again before any write. When
 the listing names the release in another
 state than its endpoint (as when one of them lags), `publish` refuses before
 any check that only a write needs, and its next action is to dispatch again
