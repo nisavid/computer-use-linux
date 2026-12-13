@@ -908,8 +908,8 @@ looks the same), or the run is interrupted while
 sending it, the run ends `unknown`, and its next action says
 to make the release a draft by hand if it still shows the release ID this run
 recorded, the manifest's tag, and the candidate as its target, then reconcile.
-The revert is due once the second read of the assets confirms the change and
-the read just before the revert shows this run's release. A signal from then
+The revert is marked due once the second read of the assets confirms the change
+and the read just before the revert shows this run's release. A signal from then
 until the revert's write is recorded, including a first signal whose exception
 was swallowed earlier and which the write's check raises again, sends no
 revert: the run records a `revert-to-draft` effect `withheld`, ends `unknown`,
@@ -919,8 +919,12 @@ recorded, the manifest's tag, and the candidate as its target, then reconcile
 its assets with the manifest
 (`test_a_due_revert_stopped_by_a_signal_is_withheld`). This is the only place
 that next action applies. An interruption during the second read of the
-assets, or during the read just before the revert, comes before the revert is
-due and keeps the outcomes above.
+assets, or during the read just before the revert, keeps the outcomes above.
+Two narrow windows fall outside both: a signal delivered at the identity check
+after that read or before the revert is marked due, which sends no revert, and
+one delivered after the revert is recorded `sent` but before its request goes
+out. Each ends `unknown` with the generic readback next action, not the manual
+draft, and neither lets the run pass.
 Four exits make no revert, or lose its next action: an interruption between the
 update and the read of the release just before the revert, outside the two
 reads that withhold it, and a failed read of the release or its assets in the
