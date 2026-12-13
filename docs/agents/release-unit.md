@@ -920,11 +920,12 @@ its assets with the manifest
 (`test_a_due_revert_stopped_by_a_signal_is_withheld`). This is the only place
 that next action applies. An interruption during the second read of the
 assets, or during the read just before the revert, keeps the outcomes above.
-Two narrow windows fall outside both: a signal delivered at the identity check
-after that read or before the revert is marked due, which sends no revert, and
-one delivered after the revert is recorded `sent` but before its request goes
-out. Each ends `unknown` with the generic readback next action, not the manual
-draft, and neither lets the run pass.
+Two narrow windows fall outside both, and no revert is sent in either: a signal
+delivered at the identity check after that read, or on the line that marks the
+revert due; and one delivered after the revert is recorded `sent` but before the
+publisher starts the update, where the receipt keeps the revert `sent`. Each
+ends `unknown` with the generic readback next action, not the manual draft, and
+neither lets the run pass.
 Four exits make no revert, or lose its next action: an interruption between the
 update and the read of the release just before the revert, outside the two
 reads that withhold it, and a failed read of the release or its assets in the
