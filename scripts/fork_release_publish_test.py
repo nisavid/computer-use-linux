@@ -31,6 +31,14 @@ import urllib.parse
 import warnings
 from pathlib import Path
 
+# Git's repository-location variables, as a hook or wrapper may export them, would point the fixture's Git commands
+# (`git -C <scratch repository>` included) at the caller's repository: they are dropped before any fixture is built.
+GIT_LOCATION = subprocess.run(
+    ["git", "rev-parse", "--local-env-vars"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+    env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")}).stdout.decode().split()
+for variable in GIT_LOCATION:
+    os.environ.pop(variable, None)
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import fork_release_test as builder_tests  # noqa: E402
@@ -1309,6 +1317,28 @@ class WorkflowFilesTest(PublisherCase):
         self.assertEqual(status, 2)
         self.assertRegex(stderr, "carries other .github/workflows files")
         self.assertEqual(self.stub.requests, [])
+
+    def test_the_checkout_is_read_without_the_callers_git_location_variables(self):
+        # A hook or wrapper may export Git's repository-location variables for another repository: the publisher still
+        # reads its own checkout, records its revision, and compares its workflow files. The other repository shares
+        # no object with the checkout, so each of those Git calls fails or differs if it reads that repository.
+        repo, decoy = self.fixture.repo, self.tmp / "decoy"
+        head = builder_tests.sh("git", "-C", repo, "rev-parse", "HEAD").stdout.decode().strip()
+        tree = builder_tests.sh("git", "-C", repo, "rev-parse", f"{self.fixture.candidate}:.github/workflows")
+        builder_tests.sh("git", "init", "--quiet", decoy, env=builder_tests.git_env())
+        builder_tests.commit_all(decoy, "decoy: another repository")
+        paths = [self.receipt("construction")]
+        for label, work_tree in (("the decoy's", decoy), ("this checkout's", repo)):
+            with self.subTest(work_tree=label), unittest.mock.patch.dict(
+                    os.environ, {"GIT_DIR": str(decoy / ".git"), "GIT_WORK_TREE": str(work_tree)}):
+                self.assertEqual(self.publisher.publisher_identity(), head)
+                status, stdout, stderr = self.run_cli("check", "--operation", "stage", *self.common()[6:],
+                                                      *sum((["--receipt", path] for path in paths), []))
+                self.assertEqual(status, 0, stderr)
+                checked = json.loads(stdout)
+                self.assertEqual((checked["procedure_revision"], checked["workflows_tree"]),
+                                 (head, tree.stdout.decode().strip()))
+        self.assertLessEqual(set(GIT_LOCATION), set(self.publisher.GIT_LOCATION))
 
 
 def change_workflows(case, repo):
@@ -2968,6 +2998,7 @@ class PublishTest(PublisherCase):
             self.stub.before["publish"] = lambda stub: stub.assets[asset_id].update(digest="sha256:" + "0" * 64)
             receipt, stderr = self.publish(expect=3)
             self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+            self.assertTrue(receipt["next_action"].startswith("Reconcile the draft's assets with the draft receipt"))
             self.assertIn("its provider digest differs from sha256:", stderr)
             self.assertIs(self.stub.releases[self.release_id]["draft"], True)
 
@@ -3000,22 +3031,73 @@ class PublishTest(PublisherCase):
                 self.assertEqual(sorted(asset["id"] for asset in raised.exception.change[1]),
                                  sorted(set(listing) - {stray}))
 
+    def test_a_refused_asset_read_names_every_read_that_failed_whichever_asset_it_names(self):
+        # The refusal of a read of the assets names every read of bytes that failed, also one that failed after the
+        # asset it names, whatever kind of refusal it is.
+        gh = self.publisher.GitHub(OWNER_REPO, TOKEN, self.stub.base, f"{self.stub.base}/uploads", self.stub.base)
+        listing = self.stub.releases[self.release_id]["assets"]
+        first, middle, last = listing[0], listing[1], listing[-1]
+        error, read = self.publisher.ApiError("GET", "releases/assets", 503), self.publisher.GitHub.asset_bytes
+
+        def failing(instance, asset_id):
+            if asset_id == last:
+                raise error
+            return read(instance, asset_id)
+        wrong, doubled = self.stub.assets[first], self.stub.assets[middle]
+        wrong.update(data=b"w" * wrong["size"], digest=None)
+        for label, move, message in (
+                ("an asset that differs", lambda: None, f"asset {wrong['name']!r} (ID {first}) differs from the"),
+                ("an asset listed twice",
+                 lambda: self.stub.add_asset(self.release_id, doubled["name"], doubled["data"]),
+                 f"the release holds asset {doubled['name']!r} twice"),
+                ("an unapproved asset", lambda: listing.insert(0, self.stub.add_asset(self.release_id, "x.bin", b"x")),
+                 "the release holds an unapproved asset (ID ")):
+            with self.subTest(label), unittest.mock.patch.object(self.publisher.GitHub, "asset_bytes", failing):
+                move()
+                with self.assertRaises(self.publisher.Stop) as raised:
+                    self.publisher.verify_release_assets(gh, self.release_id, self.fixture.manifest)
+                self.assertTrue(str(raised.exception).startswith(message), raised.exception)
+                self.assertTrue(str(raised.exception).endswith(f" (a read also failed: {error})"), raised.exception)
+
     def test_a_draft_receipt_must_bind_each_approved_asset_once_as_an_object(self):
         # Each read of the assets is compared with the draft receipt field by field, and a change keys only the assets a
         # read lists, so publish refuses, writing nothing, a receipt whose asset list is empty or holds anything but
         # objects, and one that does not bind each approved asset once: one missing, one twice, or one unapproved.
+        # `check --operation publish` refuses it too, and each refusal sends the operator back to stage.
         none, unbound = "the draft receipt binds no assets", "the draft receipt does not bind each approved asset once"
         for index, (edit, message) in enumerate((
                 (lambda assets: [], none), (lambda assets: ["x"], none), (lambda assets: assets[:1] + [1], none),
                 (lambda assets: assets[1:], unbound), (lambda assets: assets + assets[:1], unbound),
-                (lambda assets: assets + [dict(assets[0], id=999999, name="unapproved.bin")], unbound))):
+                (lambda assets: assets + [dict(assets[0], id=999999, name="unapproved.bin")], unbound),
+                (None, "the draft receipt binds no release_id"))):
             with self.subTest(index):
                 staged = json.loads(Path(self.draft).read_text())
-                staged["identities"]["assets"] = edit(staged["identities"]["assets"])
+                if edit is None:
+                    del staged["identities"]["release_id"]
+                else:
+                    staged["identities"]["assets"] = edit(staged["identities"]["assets"])
                 receipts = self.publish_receipts(self.save(staged, f"draft-{index}.json"))
                 receipt, stderr = self.publish(expect=2, receipts=receipts)
                 self.assertIn(message, stderr)
+                self.assertEqual(receipt["next_action"],
+                                 "Run stage again and publish with the draft receipt it writes.")
                 self.assertEqual((self.effects(receipt), self.stub.count("publish")), ([], 0))
+                status, _, stderr = self.run_cli("check", "--operation", "publish", *self.common()[6:],
+                                                 *sum((["--receipt", path] for path in receipts), []))
+                self.assertEqual(status, 2)
+                self.assertIn(message, stderr)
+
+    def test_check_refuses_a_publication_receipt_that_binds_no_release_id(self):
+        # Promotion takes the release from the publication receipt, so `check --operation promote` refuses one that
+        # names none, as promote does, before any request.
+        publication, _ = self.publish()
+        del publication["identities"]["release_id"]
+        paths = [self.save(publication, "publication.json"), self.receipt("public-download"),
+                 self.receipt("route", route="account_zip"), self.receipt("route", route="catalog")]
+        status, _, stderr = self.run_cli("check", "--operation", "promote", *self.common()[6:],
+                                         *sum((["--receipt", path] for path in paths), []))
+        self.assertEqual(status, 2)
+        self.assertIn("the publication receipt binds no release_id", stderr)
 
     def test_an_asset_change_is_empty_only_for_a_read_that_shows_no_difference(self):
         # Containment reverts only when a read's assets fact stops the pass, and keys the revert by `asset_change`.
@@ -3062,6 +3144,47 @@ class PublishTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("publish", "unknown"), ("revert-to-draft", "withheld")])
         self.assertEqual((receipt["status"], receipt["next_action"]),
                          ("unknown", self.publisher.CONFIRM_BEFORE_REVERT))
+        self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+
+    def another_writer_publishes(self, extra):
+        """This run's update never applies and its answer is lost, while another writer publishes the release (same
+        ID, tag, and target) just before it, with an unapproved asset when `extra`."""
+        def publish(stub):
+            if extra:
+                stub.add_asset(self.release_id, "unapproved.bin", b"x")
+            release = stub.releases[self.release_id]
+            release["draft"] = False
+            stub.tags.setdefault(release["tag_name"], {"sha": release["target_commitish"], "type": "commit"})
+        self.stub.before["publish"], self.stub.faults["publish"] = publish, "drop-before"
+
+    def test_a_lost_answer_returns_another_writers_publication_of_this_release_to_draft(self):
+        # Containment goes by the release's identity, not by who published it: with the answer lost, the run cannot
+        # tell, so it returns this run's release to draft on the same change on two reads, ends `fail`, never `pass`,
+        # and says that another writer may have published it.
+        self.another_writer_publishes(extra=True)
+        receipt, stderr = self.publish(expect=3)
+        self.assertEqual((receipt["status"], self.effects(receipt)),
+                         ("fail", [("publish", "unknown"), ("revert-to-draft", "applied")]))
+        self.assertIn("another writer may have published it. It is now a draft, and it is published again only once "
+                      "its assets are reconciled with the manifest", receipt["next_action"])
+        self.assertIn("the release holds an unapproved asset", stderr)
+        self.assertEqual(self.stub.last_update, {"draft": True})  # the only update the stub applied was the revert
+        self.assertIs(self.stub.releases[self.release_id]["draft"], True)
+
+    def test_another_writers_unchanged_publication_passes_and_a_verify_only_rerun_never_reverts(self):
+        # The controls: another writer's publication with the receipted assets is the state this run would have
+        # written, so it passes with no revert, and a verify-only rerun that finds the assets changed afterwards
+        # writes nothing.
+        self.another_writer_publishes(extra=False)
+        receipt, _ = self.publish()
+        self.assertEqual((receipt["status"], self.effects(receipt)), ("pass", [("publish", "unknown")]))
+        self.stub.before.clear()
+        self.stub.faults.clear()
+        self.stub.add_asset(self.release_id, "unapproved.bin", b"x")
+        receipt, _ = self.publish(expect=2)
+        self.assertEqual((receipt["status"], self.effects(receipt), receipt["next_action"]),
+                         ("refused", [("publish", "already-published")], self.publisher.MAKE_DRAFT_BY_HAND))
+        self.assertEqual(self.stub.count("unpublish"), 0)
         self.assertIs(self.stub.releases[self.release_id]["draft"], False)
 
     def test_a_verify_only_rerun_needs_every_read_of_the_assets_to_agree(self):
@@ -6122,10 +6245,33 @@ class ObserveTest(PublisherCase):
         with self.record_shows("endpoint", draft=False):
             listed = release()
         self.assertTrue(listed["draft"])
-        self.assertEqual(listed["endpoint"], {"draft": False, "prerelease": False, "tag_name": TAG,
-                                              "target_commitish": self.fixture.candidate})
+        self.assertEqual({key: value for key, value in listed["endpoint"].items() if key != "assets"},
+                         {"draft": False, "prerelease": False, "tag_name": TAG,
+                          "target_commitish": self.fixture.candidate})
         with unittest.mock.patch.object(self.publisher.GitHub, "release", lambda instance, release_id: None):
             self.assertIsNone(release()["endpoint"])
+
+    def test_observation_shows_the_asset_list_of_every_read_publish_compares(self):
+        # A next action that names `observe` to compare asset lists can see every read the asset agreement rule
+        # judges, apart from GitHub's answer to an update: the asset listing, the releases listing's record, and the
+        # release's own endpoint, each apart; a record that lists none, or a malformed list, is told from an empty one.
+        self.stage()
+
+        def shown(edit=lambda assets: assets, methods=()):
+            with self.embeds(edit, methods):
+                (release,) = self.observe()["releases"]
+            return ([{"id": asset["id"], "name": asset["name"]} for asset in release["assets"]],
+                    release["listing_assets"], release["endpoint"]["assets"])
+        listed, in_listing, at_endpoint = shown()
+        self.assertEqual([sorted(shows, key=repr) for shows in (in_listing, at_endpoint)],
+                         [sorted(listed, key=repr)] * 2)
+        self.assertEqual(shown(lambda assets: assets[1:], ("release",)), (listed, in_listing, at_endpoint[1:]))
+        self.assertEqual(shown(lambda assets: assets[1:], ("releases_for_tag",)), (listed, in_listing[1:], at_endpoint))
+        for edit, expected in ((lambda assets: None, None), (lambda assets: [], []),
+                               (lambda assets: assets + [{"id": "x", "name": "y"}], "malformed"),
+                               (lambda assets: "assets", "malformed")):
+            with self.subTest(expected=expected):
+                self.assertEqual(shown(edit, ("release", "releases_for_tag"))[1:], (expected, expected))
 
     def test_an_ambiguous_state_refuses_a_publication_state_record(self):
         self.stub.add_release(target=self.fixture.candidate)

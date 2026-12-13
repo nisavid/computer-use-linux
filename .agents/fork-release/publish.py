@@ -279,18 +279,31 @@ def run(command, what, *, env=None):
     return result.stdout.decode("utf-8", "replace").strip()
 
 
+# What `git rev-parse --local-env-vars` lists. A hook or wrapper that exports them would point `git -C` at another
+# repository, so the publisher's Git calls on its own checkout run without them.
+GIT_LOCATION = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE",
+                "GIT_NO_REPLACE_OBJECTS", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_REPLACE_REF_BASE",
+                "GIT_SHALLOW_FILE", "GIT_WORK_TREE")
+
+
+def checkout_env():
+    return {key: value for key, value in os.environ.items() if key not in GIT_LOCATION}
+
+
 def repository_top():
-    return run(["git", "-C", str(PUBLISHER_DIR), "rev-parse", "--show-toplevel"], "locating the checkout")
+    return run(["git", "-C", str(PUBLISHER_DIR), "rev-parse", "--show-toplevel"], "locating the checkout",
+               env=checkout_env())
 
 
 def publisher_identity():
     """Return the clean revision the publisher and builder are committed at."""
     top = repository_top()
     revision = object_id(run(["git", "-C", top, "rev-parse", "--verify", "HEAD^{commit}"],
-                             "reading the checkout revision"), "reading the checkout revision")
+                             "reading the checkout revision", env=checkout_env()), "reading the checkout revision")
     for name in PUBLISHER_FILES:
         path = (PUBLISHER_DIR / name).relative_to(top).as_posix()
-        committed = subprocess.run(["git", "-C", top, "cat-file", "blob", f"{revision}:{path}"],
+        committed = subprocess.run(["git", "-C", top, "cat-file", "blob", f"{revision}:{path}"], env=checkout_env(),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
         require((PUBLISHER_DIR / name).read_bytes() == committed,
                 f"publisher file {path} differs from revision {revision}; run only committed, reviewed source")
@@ -299,7 +312,7 @@ def publisher_identity():
 
 def workflows_tree(top, commit):
     result = subprocess.run(["git", "-C", top, "rev-parse", "--verify", "--quiet", f"{commit}:{WORKFLOWS_DIR}"],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                            env=checkout_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     tree = result.stdout.decode("utf-8", "replace").strip()
     return object_id(tree, f"reading the {WORKFLOWS_DIR} tree") if tree else None
 
@@ -315,7 +328,7 @@ def check_workflows(candidate, revision, operation):
     base = os.environ.get("GITHUB_SHA") or revision
     require(HEX40.fullmatch(base or "") is not None, "GITHUB_SHA is not a full commit ID")
     for commit, what in ((candidate, "the candidate"), (base, "the dispatched revision")):
-        present = subprocess.run(["git", "-C", top, "cat-file", "-e", f"{commit}^{{commit}}"],
+        present = subprocess.run(["git", "-C", top, "cat-file", "-e", f"{commit}^{{commit}}"], env=checkout_env(),
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0
         require(present, f"{what} {commit} is not in this checkout",
                 "Fetch the repository's branches (the workflow checks out full history), then run again.")
@@ -460,7 +473,24 @@ def receipt_inputs(args):
     return found
 
 
-def load_receipts(blobs, operation, digest, runtime_sha256):
+STAGE_AGAIN = "Run stage again and publish with the draft receipt it writes."
+
+
+def require_identities(kind, identities, manifest):
+    """Refuse a publisher receipt whose identities the operation that takes it cannot use, so that `check` refuses it
+    too. The operation still compares them with what it reads."""
+    if kind in ("draft", "publication"):
+        require(api_id(identities.get("release_id")) is not None, f"the {kind} receipt binds no release_id",
+                STAGE_AGAIN if kind == "draft" else None)
+    if kind == "draft":
+        receipted = identities.get("assets")
+        require(isinstance(receipted, list) and receipted and all(isinstance(asset, dict) for asset in receipted),
+                "the draft receipt binds no assets", STAGE_AGAIN)
+        require(sorted(repr(asset.get("name")) for asset in receipted) == sorted(map(repr, expected_assets(manifest))),
+                "the draft receipt does not bind each approved asset once", STAGE_AGAIN)
+
+
+def load_receipts(blobs, operation, digest, manifest):
     """Load receipts, require the operation's set, and return (by requirement, evidence list)."""
     required = OPERATIONS[operation].receipts
     found, evidence = {}, []
@@ -504,6 +534,7 @@ def load_receipts(blobs, operation, digest, runtime_sha256):
         require(receipt["status"] == "pass", f"the {what} status is {receipt['status']!r}, not 'pass'",
                 f"Resolve the {what} first: a failed or unknown result (an account partial write included) "
                 "withholds this operation until a passing receipt replaces it.")
+        require_identities(kind, receipt["identities"], manifest)
         # A receipt's digest identifies its bytes, not the evidence in them. The kind's field names come with its
         # producer (#106); until then a qualification receipt must at least hold observations, and a native receipt
         # must name the runtime it qualified. The messages are fixed: the receipt's own values are never repeated.
@@ -515,7 +546,7 @@ def load_receipts(blobs, operation, digest, runtime_sha256):
             require(isinstance(named, str) and HEX64.fullmatch(named) is not None,
                     f"the {what} lacks a well-formed observations.runtime_sha256",
                     "Supply a native receipt that names the runtime digest it qualified.")
-            require(named == runtime_sha256, f"the {what} qualified another runtime than the manifest's",
+            require(named == manifest["runtime"]["sha256"], f"the {what} qualified another runtime than the manifest's",
                     "Qualify this release unit's runtime; evidence for another runtime does not carry over.")
     return found, evidence
 
@@ -896,8 +927,9 @@ def verify_release_assets(gh, release_id, manifest):
     approved name are read, so that no refusal hides another asset that is unapproved, listed twice, or different, and
     the listing's order changes nothing but which one the message names. A refusal names the first unapproved asset,
     else the first listed twice, else the first that differs, and carries, as its `change`, every such asset and every
-    missing name, with every listing of an approved name (`asset_change`). A failed read is returned, not raised: the
-    caller judges the missing names first, and an asset whose read failed is not verified.
+    missing name, with every listing of an approved name (`asset_change`), and names every read that failed. Without a
+    refusal, a failed read is returned, not raised: the caller judges the missing names first, and an asset whose read
+    failed is not verified.
     """
     expected, listed = expected_assets(manifest), gh.release_assets(release_id)
     names = [asset["name"] for asset in listed]
@@ -923,11 +955,12 @@ def verify_release_assets(gh, release_id, manifest):
             continue
         if reason is not None:
             change.add((asset["id"], name, "differs"))
-            refusals.append((2, f"asset {name!r} (ID {asset['id']}) differs from the manifest: {reason}"
-                                f"{also_failed(failed)}", RECONCILE_ASSET, detail))
+            refusals.append((2, f"asset {name!r} (ID {asset['id']}) differs from the manifest: {reason}",
+                             RECONCILE_ASSET, detail))
     try:
-        if refusals:
-            refuse(*min(refusals, key=lambda refusal: refusal[0])[1:])
+        if refusals:  # the first refusal by kind, with every read that failed, wherever it came in the listing
+            _, message, *rest = min(refusals, key=lambda refusal: refusal[0])
+            refuse(message + also_failed(failed), *rest)
     except Stop as stop:
         stop.change = frozenset(change), approved
         raise
@@ -1339,7 +1372,7 @@ def prepare(args, operation, scratch):
     unit = unit_directory(args, scratch)
     manifest, digest = load_unit(unit, args.manifest_sha256, args.repository)
     workflows = check_workflows(manifest["candidate_commit"], revision, operation)
-    receipts, evidence = load_receipts(receipt_inputs(args), operation, digest, manifest["runtime"]["sha256"])
+    receipts, evidence = load_receipts(receipt_inputs(args), operation, digest, manifest)
     return Context(unit, manifest, digest, receipts, evidence, revision, workflows)
 
 
@@ -1533,12 +1566,7 @@ def publish(ctx, record, gh, args):
     manifest = ctx.manifest
     tag, candidate = tag_name(manifest), manifest["candidate_commit"]
     draft = ctx.receipts[("draft", None)]["identities"]
-    release_id, receipted = draft.get("release_id"), draft.get("assets")
-    require(api_id(release_id) is not None, "the draft receipt binds no release_id")
-    require(isinstance(receipted, list) and receipted and all(isinstance(asset, dict) for asset in receipted),
-            "the draft receipt binds no assets")
-    require(sorted(repr(asset.get("name")) for asset in receipted) == sorted(map(repr, expected_assets(manifest))),
-            "the draft receipt does not bind each approved asset once")
+    release_id, receipted = draft["release_id"], draft["assets"]  # their shape is checked as the receipt loads
     record.identities["release_id"] = release_id
     record.limitations += [
         "Latest selection is observed through the provider's latest-release endpoint.",
@@ -1681,7 +1709,7 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
                 withhold_revert(record, manifest, release_id, why, assets.detail, read,
                                 "a record of it this run read no longer shows this run's publication", kind)
         return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, assets.detail,
-                        asset_change(partial, receipted))
+                        asset_change(partial, receipted), outcome == "unknown")
 
 
 def classify_publication(record, manifest, release_id, final, problems, outcome, answer):
@@ -1759,6 +1787,11 @@ def still_ours(release, manifest, release_id):
     return moved_reason(release, manifest, release_id) is None
 
 
+REVERTED = ("by hand (the publisher never deletes or replaces an asset); promotion is withheld. Then publish again on "
+            "the same receipts, or stage again and requalify, as Publisher, Recover, in docs/agents/release-unit.md "
+            "describes.")
+
+
 def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=None) -> typing.NoReturn:
     """End a run with a conclusion about this run's release: the one way `contain_publication`,
     `classify_publication`, `withhold_revert`, `return_to_draft`, and publish's first pass say what the release is or
@@ -1786,10 +1819,12 @@ def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=Non
         "still-published": (", the release still reads as published", MAKE_DRAFT_BY_HAND, REVERT_READBACK_MOVED),
         "revert-unknown": (", and a read that shows a draft cannot tell the revert from the release before "
                            "publication", MAKE_DRAFT_BY_HAND, REVERT_READBACK_MOVED),
-        "draft-again": ("; it is a draft again", "Reconcile the draft's assets with the draft receipt by hand (the "
-                        "publisher never deletes or replaces an asset); promotion is withheld. Then publish again on "
-                        "the same receipts, or stage again and requalify, as Publisher, Recover, in "
-                        "docs/agents/release-unit.md describes.", REVERT_READBACK_MOVED),
+        "draft-again": ("; it is a draft again", f"Reconcile the draft's assets with the draft receipt {REVERTED}",
+                        REVERT_READBACK_MOVED),
+        "draft-again-unacknowledged": ("; it is a draft again", "GitHub did not acknowledge this run's request to "
+                                       "publish the release, so another writer may have published it. It is now a "
+                                       "draft, and it is published again only once its assets are reconciled with "
+                                       f"the manifest {REVERTED}", REVERT_READBACK_MOVED),
     }[kind]
     if isinstance(read, dict) and still_ours(read, manifest, release_id) and claim is not None:
         raise Stop(status, f"{lead}{claim}{tail}", action, detail)
@@ -1847,14 +1882,17 @@ def asset_change(snapshot, receipted):
     return frozenset(change) | {(asset["id"], asset["name"], "differs") for asset in unreceipted(assets, receipted)}
 
 
-def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, detail, change) -> typing.NoReturn:
+def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, detail, change,
+                    unacknowledged) -> typing.NoReturn:
     """Contain a published release whose assets differ from the draft receipt: set it back to draft, then stop.
 
     This is the one write the publisher makes to undo another, and it is sent only for a confirmed change to a record
     that is still this run's publication. It sends only `draft: true`: it deletes nothing and sends no change to a
     tag or asset. It ends `fail` when GitHub acknowledged the revert and a readback shows this run's release as a
     draft, and `unknown` otherwise; `conclude` gives the next action from the latest read of the release (`endpoint`,
-    the pass's, until the run reads it again).
+    the pass's, until the run reads it again). The release is this run's by its identity, not by who published it:
+    when GitHub did not acknowledge this run's publication (`unacknowledged`), another writer may have published it,
+    and the revert is sent all the same, which the `fail` says.
     """
     # A second read of the assets, judged as the pass judges them, confirms the change; one that agrees with the draft
     # receipt shows that one of the two reads was stale or faulty, and which one is unknown, so no revert is sent.
@@ -1932,7 +1970,8 @@ def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, 
         record.effect("revert-to-draft-readback", release_id=release_id, outcome="visible")
         conclude(manifest, release_id, observed, "revert-unknown", "unknown",
                  f"{why}; returning it to draft has an unknown outcome", detail=detail)
-    conclude(manifest, release_id, observed, "draft-again", "fail", why, detail=detail)
+    conclude(manifest, release_id, observed, "draft-again-unacknowledged" if unacknowledged else "draft-again", "fail",
+             why, detail=detail)
 
 
 # --------------------------------------------------------------------------
@@ -2057,8 +2096,7 @@ def promote(ctx, record, gh, args):
     expected_pre = None if preimage == "absent" else preimage
     tag, full_version = tag_name(manifest), manifest["allocation"]["full_version"]
     catalog = manifest["catalog"]
-    release_id = ctx.receipts[("publication", None)]["identities"].get("release_id")
-    require(api_id(release_id) is not None, "the publication receipt binds no release_id")
+    release_id = ctx.receipts[("publication", None)]["identities"]["release_id"]
     record.identities.update({"ref": STABLE_REF, "authorized_preimage": expected_pre,
                               "catalog_commit": catalog["commit"], "catalog_tree": catalog["tree"],
                               "release_id": release_id})
@@ -2279,6 +2317,26 @@ def release_fields(release):
     return None if release is None else {key: release.get(key) for key in RELEASE_FACTS}
 
 
+def listed_assets(record):
+    """The asset IDs and names that one record of a release lists: None when it lists none, and "malformed" when its
+    list does not hold assets with an ID and a name."""
+    assets = record.get("assets")
+    if assets is not None and asset_keys(assets) is None:
+        return "malformed"
+    return None if assets is None else [{"id": asset["id"], "name": asset["name"]} for asset in assets]
+
+
+def observed_release(gh, release):
+    """What `observe` shows of one release: each read whose asset list `publish` compares, beside the listing's."""
+    shown = {**{key: release.get(key) for key in ("id", "draft", "prerelease", "target_commitish")},
+             "assets": [describe_asset(asset) for asset in gh.release_assets(release.get("id"))],
+             "listing_assets": listed_assets(release)}
+    # The release's own endpoint beside the listing: publish refuses while their states or asset lists differ.
+    endpoint = gh.release(release.get("id"))
+    fields = release_fields(endpoint)
+    return {**shown, "endpoint": None if fields is None else {**fields, "assets": listed_assets(endpoint)}}
+
+
 def observe(args):
     """Read the version's release destination; writes nothing."""
     publisher_identity()
@@ -2300,11 +2358,7 @@ def observe(args):
                 "tag_ref": f"refs/tags/{tag}", **{key: observed[key] for key in PUBLICATION_IDENTITIES}}
     return {
         "observed_at": now(), "repository": args.repository, "tag_ref": f"refs/tags/{tag}", "tag": observed_tag,
-        "releases": [{**{key: release.get(key) for key in ("id", "draft", "prerelease", "target_commitish")},
-                      "assets": [describe_asset(asset) for asset in gh.release_assets(release.get("id"))],
-                      # The release's own endpoint beside the listing: publish refuses while their states differ.
-                      "endpoint": release_fields(gh.release(release.get("id")))}
-                     for release in releases],
+        "releases": [observed_release(gh, release) for release in releases],
         "latest_release_id": gh.latest_release_id(),
     }
 

@@ -531,6 +531,25 @@ reverts never ends `pass`; after the revert the readback rule decides between
 readback shows it. A revert of this run's own release can be undone and ends
 the exposure sooner, while an unapproved asset left public waits on a person.
 
+Identity, not authorship, decides what this run's release is: the release ID it
+staged, with the manifest's tag and the candidate as its target. When GitHub's
+answer to the publish request is lost, the run cannot know who published the
+release, so it contains any publication of that release whose asset listing
+shows the same change on two reads, after the identity check, and the revert
+may return another writer's publication of this run's release to draft. The run
+then ends `fail`, so it never ends `pass` on a state other than the one it
+would have written, and its next action says that another writer may have
+published the release, that it is now a draft, and that it is published again
+only once its assets are reconciled with the manifest
+(`test_a_lost_answer_returns_another_writers_publication_of_this_release_to_draft`).
+The read-backs exist for the integrity of the operation (see the threat model),
+not against other writers with write access, and the revert can be undone,
+while withholding it would leave a release this run staged serving an asset no
+receipt qualified. Another writer's publication with the receipted assets is
+the state this run would have written, so it passes with no revert, and a
+verify-only rerun never reverts
+(`test_another_writers_unchanged_publication_passes_and_a_verify_only_rerun_never_reverts`).
+
 `stage`, `publish`, and `promote` run only in the dispatched
 `fork-release-publish.yml` workflow on `main`. Outside it they refuse unless
 every API, upload, and download URL is a loopback test stub, and, for
@@ -563,7 +582,12 @@ workflow files match the candidate's again. The prologue also refuses unless
 each receipt has exactly the receipt fields with the right types and passes
 the shape check (see Public-safe records), and the operation's required
 receipts are present,
-`pass`, and bound to the same manifest digest. A route receipt
+`pass`, and bound to the same manifest digest. A draft or publication receipt
+must also bind a release ID, and a draft receipt must bind each approved asset
+once, by name, as an object. These checks run as the receipts load, before any
+request, so `check` refuses such a receipt too; a draft receipt's refusal says
+to run `stage` again and publish with the draft receipt it writes. The
+operation still compares those identities with what it reads. A route receipt
 names its route in `identities.route` (`account_zip` or `catalog`). A route
 receipt whose status is `fail` or `unknown`, such as one recording an account
 partial write, withholds the operation like a missing one. Every operation
@@ -758,7 +782,8 @@ and the tag, so a contradiction they confirm (a tag that moved, for instance)
 is reported before the failed read, and the release is never taken for a draft.
 When the assets already differ, the run ends at once, naming them and the
 failed read, with the escalation for a release that was not read.
-The run that published
+A run that sent the publish request and reads the release as published,
+whether GitHub's answer came back or was lost,
 then reads the assets once more, judged the same way, bytes included, since the
 first read may have found the change only in the bytes, and only on a confirmed
 change (the same change that the second read shows too) sets the release back
@@ -769,7 +794,11 @@ ones. A listing of an approved name differs when it differs from the manifest
 or when the draft receipt does not record it with the same ID, name, size, and
 state. A read finds all of them even when it refuses: no asset it finds stops
 it from judging the others, and it reads the bytes of every listing of an
-approved name. A digest is judged against the manifest alone, and an asset is
+approved name. Its refusal names the first unapproved asset, else the first
+listed twice, else the first that differs, and every read of bytes that failed,
+also one after the asset it names
+(`test_a_refused_asset_read_names_every_read_that_failed_whichever_asset_it_names`).
+A digest is judged against the manifest alone, and an asset is
 verified by its downloaded bytes whatever its digest: a non-null digest that
 differs from the manifest's is wrong bytes, and a digest that is null at
 staging and the manifest's later, the manifest's at staging and null later, or
@@ -1306,9 +1335,18 @@ These limits hold until a live run observes otherwise:
 
 After a `fail` or `unknown` receipt, or an interrupted run, read the
 destination back and compare it with the manifest and the last receipt before
-any further write. `observe` reads the release, tag, and assets. It does not
-read `refs/heads/latest-stable`: read that ref back with `git ls-remote` and
-compare it with the authorized preimage and the derived promotion commit.
+any further write. `observe` reads the release, tag, and assets. For each
+release it shows the asset listing, and the asset IDs and names that the
+releases listing's record (`listing_assets`) and the release's own record
+(`endpoint.assets`) list: `null` when a record lists none, and `"malformed"`
+when its list does not hold assets with an ID and a name. So it shows every
+read the asset agreement rule judges apart from GitHub's answer to an update,
+and a next action that names `observe` to compare asset lists names only what
+it shows
+(`test_observation_shows_the_asset_list_of_every_read_publish_compares`). It
+does not read `refs/heads/latest-stable`: read that ref back with
+`git ls-remote` and compare it with the authorized preimage and the derived
+promotion commit.
 Dispatching `promote` again with the same preimage is a retry, not a read: it
 verifies a ref already at the derived promotion commit without a write, and
 pushes a ref still at the preimage.
@@ -1346,9 +1384,17 @@ fails. The way out is by hand:
    names. When no passing draft receipt names either draft, either may be
    kept; the other is usually empty.
 3. Have the repository owner, or someone with push access, delete the other
-   draft by its release ID, outside the publisher, for example with
-   `gh api -X DELETE repos/nisavid/computer-use-linux/releases/<id>`. The
-   publisher never deletes a release.
+   draft by its release ID, outside the publisher. Immediately before the
+   delete, read that ID again
+   (`gh api repos/nisavid/computer-use-linux/releases/<id>`), and delete it
+   (for example with
+   `gh api -X DELETE repos/nisavid/computer-use-linux/releases/<id>`) only
+   while it is still a draft, names the manifest's tag, targets the candidate,
+   and holds no asset that a receipt names. Otherwise leave it and escalate for
+   a recorded maintainer decision. GitHub offers no conditional delete, so an
+   edit between that read and the delete is not seen: that window remains, as
+   the one between the read before a revert and the revert does, and it is not
+   recorded as accepted. The publisher never deletes a release.
 4. Run `observe` again and confirm that only the kept release names the tag.
 5. Dispatch again the step that refused or failed:
    - While the kept release is still a draft, run `stage` again. It
@@ -1387,11 +1433,16 @@ them by hand. `publish` refuses that draft while its assets differ from the
 draft receipt. Once they are exactly the receipted assets again, and the draft
 receipt recorded the tag, dispatch `publish` again with the same receipts;
 otherwise, including a draft receipt that recorded no tag (the first
-publication created it), run `stage` again and requalify. A `publish` that
-withheld its revert because a second read of the assets agreed with the draft
-receipt, or failed, needs the assets read back first, and is not made a draft
-before that: when they match the draft receipt, dispatch `publish` again to
-verify the publication without a write; when they differ, treat it as below.
+publication created it), run `stage` again and requalify. When GitHub did not
+acknowledge the publication, that `fail` says another writer may have published
+the release: it is reconciled with the manifest the same way before it is
+published again. A `publish` whose next action is to read the assets back and
+compare them with the draft receipt (its revert withheld because no read, or no
+two reads, confirmed a change: a second read that agreed with the draft
+receipt, showed another change, failed, or was interrupted, among others) needs
+the assets read back first, and is not made a draft before that: when they
+match the draft receipt, dispatch `publish` again to verify the publication
+without a write; when they differ, treat it as below.
 Any other `publish` that ended `unknown` around the revert, unless its next
 action escalates, or a rerun that
 found the published assets differing, needs the release made a draft by hand
