@@ -613,11 +613,12 @@ the comparison. `promote` never touches the release, the tag, or the candidate,
 so it records the comparison in its receipt instead. A `publish` rerun that
 finds the release already published, and `promote`, are therefore not blocked
 by a later workflow change on `main`. Every `stage` run, even one that would
-write nothing, and a `publish` write that is still pending wait until `main`'s
-workflow files match the candidate's again. A candidate that predates the
-publisher, with no `.github/workflows/fork-release-publish.yml`, never matches
-`main` while the publisher runs: the refusal's next action is to cut a new
-candidate from `main` and requalify it. The prologue also refuses unless
+write nothing, and a `publish` write that is still pending refuse a difference,
+and every such refusal's next action is to cut a new candidate from `main` and
+requalify it, whether or not the candidate carries
+`.github/workflows/fork-release-publish.yml`. No refusal says to restore,
+delete, or roll back workflow files: `main`'s hold the workflow that runs the
+publisher. The prologue also refuses unless
 each receipt has exactly the receipt fields with the right types and passes
 the shape check (see Public-safe records), and the operation's required
 receipts are present,
@@ -708,12 +709,13 @@ of a complete stage writes nothing. After a `stage` run whose outcome is
 unknown, read the draft and its assets back with `observe`, run locally, which
 writes nothing and is not blocked by a workflow change on `main`. Run `stage`
 again when `observe` shows the draft with assets missing, or the complete
-draft, which still needs the passing draft receipt that only `stage` issues,
-and only once `main`'s workflow files match the candidate's again; the rerun
-verifies the assets that already match without uploading them. When `observe`
-shows no release for the tag and the receipt records no draft-creation write,
-run `stage` again, likewise once the workflow files match: it creates the
-draft. A draft-creation write without a release ID (`sent` or `unknown`) may
+draft, which still needs the passing draft receipt that only `stage` issues;
+the rerun verifies the assets that already match without uploading them. When
+`observe` shows no release for the tag and the receipt records no
+draft-creation write, run `stage` again: it creates the draft. Either rerun
+refuses while `main`'s workflow files differ from the candidate's, and its next
+action is then to cut a new candidate from `main` and requalify it. A
+draft-creation write without a release ID (`sent` or `unknown`) may
 have applied while the listing lags, so one empty `observe` does not prove that
 no draft exists. A run that left no receipt at all (SIGKILL) may have sent that
 write too, so treat it the same way. Recover gives the wait, the second read,
@@ -1126,9 +1128,10 @@ rather than the manifest.
 
 ### Residual windows
 
-This register lists the windows known to remain in the publisher. Each is a gap
-between a read and a write, or after a run's last read, that no read can close,
-since GitHub offers no conditional release update or upload. The publisher
+This register lists the windows known to remain in the publisher and in its
+manual recovery. Each is a gap between a read and a write, or after a run's last
+read, that no read can close, since GitHub offers no conditional release update,
+upload, or delete. The publisher
 guarantees nothing inside a window beyond what the last column says. The second
 column says whether the repository owner has accepted the window, on the basis
 of the threat model, which the Publisher section states once. Two windows are
@@ -1185,6 +1188,7 @@ creates an annotated tag, fails the run.
 | `promote`: the last pass before the push, to the push | Not recorded as accepted | An asset or the tag changes, or a second release names the tag (a same-name upload with the manifest's exact bytes is the same-bytes upload above and passes, `test_a_same_bytes_upload_passes_promotion`); the lease covers only the ref. | The pass after the push, which ends the run `fail` with the stable ref already naming the release, or `unknown` when the release's reads of its assets disagree (the asset agreement rule; `refused` before the push or after a push that wrote nothing, `test_an_asset_disagreement_after_the_push_leaves_the_promotion_unknown`, `test_an_asset_disagreement_after_a_push_that_wrote_nothing_refuses`). A confirmed change is reported first, naming any read of the pass that failed; with no confirmed change, a failed read ends the run `unknown`. A release retargeted after publish's readback, in this gap or before promote starts, does not stop promotion, and what it serves is unaffected: promote does not judge a published release's target, for the reasons given above, and publish's identity check judges it through publish's readback. |
 | `stage` and `publish`: after the final pass | Not recorded as accepted | Any fact the receipt binds. | The next step's own checks; the receipt's `observed_at` dates the pass. |
 | `promote`: after the final pass | Accepted | An asset deleted or replaced breaks fresh installs through the stable catalog. | A `promote` rerun for this release, an ordinary download, or `observe`. |
+| Recover step 3, by hand: the fresh read of the other draft by its release ID, to its delete, done right after that read by someone with push access, with no conditional delete available | Accepted, by the owner's recorded decision | The release is published, retagged, or retargeted, or gains an asset that a receipt names, and the delete removes it anyway. | Nothing: GitHub applies the delete without a condition, and the `observe` run of step 4 shows only what remains, not what the deleted release had become. |
 
 ### Public-safe records
 
@@ -1454,12 +1458,13 @@ After an unknown `stage` result, read the draft and its assets back with
 `observe`, run locally; a workflow change on `main` does not block it.
 When it shows the draft with assets missing, or the complete draft, which
 still needs the passing draft receipt that only `stage` issues, run `stage`
-again once `main`'s workflow files match the candidate's again (every `stage`
-run needs them to): it resumes a partial upload by uploading only what is
-missing, and it verifies a complete draft without a write and records the
-draft receipt. When it shows no release for the tag and the receipt records no
-draft-creation write, run `stage` again, likewise once the workflow files
-match: it creates the draft. After a draft-creation write without a release ID
+again: it resumes a partial upload by uploading only what is missing, and it
+verifies a complete draft without a write and records the draft receipt. When
+it shows no release for the tag and the receipt records no draft-creation
+write, run `stage` again: it creates the draft. Every `stage` run refuses while
+`main`'s workflow files differ from the candidate's, and its next action is
+then to cut a new candidate from `main` and requalify it. After a
+draft-creation write without a release ID
 (`sent` or `unknown`), or a `stage` run that left no receipt at all (SIGKILL,
 so whether it sent the write is unknown), wait at least a minute, and stage
 again only if a second `observe` still shows no release: the write may have
@@ -1492,9 +1497,10 @@ fails. The way out is by hand:
    while it is still a draft, names the manifest's tag, targets the candidate,
    and holds no asset that a receipt names. Otherwise leave it and escalate for
    a recorded maintainer decision. GitHub offers no conditional delete, so an
-   edit between that read and the delete is not seen: that window remains, as
-   the one between the read before a revert and the revert does, and it is not
-   recorded as accepted. The publisher never deletes a release.
+   edit between that read and the delete is not seen. The repository owner has
+   accepted that window, from the fresh read by release ID to the delete, done
+   by hand right after that read by someone with push access; Residual windows
+   records it. The publisher never deletes a release.
 4. Run `observe` again and confirm that only the kept release names the tag.
 5. Dispatch again the step that refused or failed:
    - While the kept release is still a draft, run `stage` again. It

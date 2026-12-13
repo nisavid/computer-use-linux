@@ -1354,6 +1354,12 @@ class StageTest(PublisherCase):
         self.assertRegex(stderr, "refused")
 
 
+def assert_new_candidate(case, action):
+    """A workflow mismatch's next action is a new candidate from main, never a change to workflow files."""
+    case.assertTrue(action.startswith("Cut a new candidate from main and requalify it."), action)
+    case.assertNotRegex(action.lower(), "restor|remov|delet|revert|roll|drop|hold workflow")
+
+
 class WorkflowFilesTest(PublisherCase):
     """stage refuses a candidate whose workflow files differ from the dispatched revision, before any request."""
 
@@ -1362,6 +1368,7 @@ class WorkflowFilesTest(PublisherCase):
         change_workflows(self, self.fixture.repo)
         receipt, stderr = self.operation("stage", receipts=paths, expect=2)
         self.assertRegex(stderr, "carries other .github/workflows files than the dispatched revision")
+        assert_new_candidate(self, receipt["next_action"])
         self.assertEqual(self.effects(receipt), [])
         status, _, stderr = self.run_cli("check", "--operation", "stage", *self.common()[6:],
                                          *sum((["--receipt", path] for path in paths), []))
@@ -1369,10 +1376,10 @@ class WorkflowFilesTest(PublisherCase):
         self.assertRegex(stderr, "carries other .github/workflows files")
         self.assertEqual(self.stub.requests, [])
 
-    def test_a_candidate_that_predates_the_publisher_is_sent_to_a_new_candidate(self):
-        # A candidate with no publisher workflow never matches main while the publisher runs: its refusal says to cut a
-        # new candidate from main and requalify it, never to make main's workflow files the candidate's, which would
-        # delete the workflow that runs the publisher. A candidate that carries it keeps the other next action.
+    def test_every_workflow_mismatch_is_sent_to_a_new_candidate(self):
+        # Every refusal of a candidate whose workflow files differ from main's, in stage and before publish's write, and
+        # whether or not the candidate carries the publisher's workflow, says to cut a new candidate from main and
+        # requalify it. None says to restore, delete, or roll back workflow files: main's hold the publisher's own.
         repo, env = self.tmp / "workflows", builder_tests.git_env()
         builder_tests.sh("git", "init", "--quiet", repo, env=env)
         workflows = repo / ".github/workflows"
@@ -1382,19 +1389,17 @@ class WorkflowFilesTest(PublisherCase):
             (workflows / name).write_text(f"name: {name}\non: workflow_dispatch\n")
             builder_tests.commit_all(repo, f"add {name}")
             commits.append(builder_tests.sh("git", "-C", repo, "rev-parse", "HEAD").stdout.decode().strip())
-        cases = (("a candidate older than the publisher", commits[0], commits[1], False),
-                 ("a candidate with the publisher", commits[1], commits[2], True))
-        for label, candidate, dispatched, has_publisher in cases:
-            with self.subTest(label), unittest.mock.patch.object(self.publisher, "repository_top", lambda: str(repo)), \
+        cases = (("a candidate older than the publisher", commits[0], commits[1]),
+                 ("a candidate with the publisher", commits[1], commits[2]))
+        for (label, candidate, dispatched), operation in itertools.product(cases, ("stage", "publish")):
+            with self.subTest(label, operation=operation), \
+                    unittest.mock.patch.object(self.publisher, "repository_top", lambda: str(repo)), \
                     unittest.mock.patch.dict(os.environ, {"GITHUB_SHA": dispatched}):
                 with self.assertRaises(self.publisher.Stop) as caught:
-                    self.publisher.check_workflows(candidate, dispatched, "stage")
-                action = caught.exception.next_action
-                if has_publisher:
-                    self.assertIn("restore main's workflow files to the candidate's", action)
-                else:
-                    self.assertIn("Cut a new candidate from main and requalify it.", action)
-                    self.assertNotRegex(action.lower(), "restore|remove|delete|revert|drop")
+                    # stage refuses as it compares; publish records the comparison and refuses just before its write.
+                    workflows = self.publisher.check_workflows(candidate, dispatched, operation)
+                    self.publisher.require_workflows_match(workflows, candidate)
+                assert_new_candidate(self, caught.exception.next_action)
 
     def test_the_checkout_is_read_without_the_callers_git_location_variables(self):
         # A hook or wrapper may export Git's repository-location variables for another repository: the publisher still
@@ -4848,6 +4853,7 @@ class PublishTest(PublisherCase):
         self.assertIs(json.loads(stdout)["workflows_match"], False)
         receipt, stderr = self.publish(expect=2)
         self.assertRegex(stderr, "carries other .github/workflows files than the dispatched revision")
+        assert_new_candidate(self, receipt["next_action"])
         self.assertEqual(receipt["status"], "refused")
         self.assertEqual(self.effects(receipt), [])
         self.assertEqual(self.stub.count("publish"), 0)

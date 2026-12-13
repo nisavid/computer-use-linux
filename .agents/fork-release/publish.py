@@ -378,20 +378,16 @@ def check_workflows(candidate, revision, operation):
     return workflows
 
 
+WORKFLOWS_DIFFER = ("Cut a new candidate from main and requalify it. The workflow token cannot create or update a "
+                    "release whose target changes a workflow file.")
+
+
 def require_workflows_match(workflows, candidate):
     """Refuse a write at a candidate whose workflow files differ from the dispatched revision's."""
     if not workflows["workflows_match"]:
-        # A candidate without the publisher's workflow never matches main while the publisher runs from main; taking
-        # main's workflow files to the candidate's would delete it.
-        predates = subprocess.run(["git", "-C", repository_top(), "cat-file", "-e", f"{candidate}:{WORKFLOW_PATH}"],
-                                  env=checkout_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode != 0
+        # The remedy never changes main's workflow files: they hold the publisher's own workflow.
         refuse(f"the candidate {candidate} carries other {WORKFLOWS_DIR} files than the dispatched revision "
-               f"{workflows['dispatched_revision']}",
-               "Write only while main's workflow files match the candidate's: the workflow token cannot create or "
-               "update a release whose target changes a workflow file. Hold workflow changes to main, or restore "
-               "main's workflow files to the candidate's, then dispatch again." if not predates
-               else f"The candidate predates the publisher: it has no {WORKFLOW_PATH}, so main's workflow files, "
-               "which must hold it, never match the candidate's. Cut a new candidate from main and requalify it.")
+               f"{workflows['dispatched_revision']}", WORKFLOWS_DIFFER)
 
 
 def loopback(url):

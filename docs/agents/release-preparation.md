@@ -213,21 +213,22 @@ reviewed manifest digest and the passing receipts of the steps before it,
 named by digest, reads every write back, and emits that stage's receipt.
 Every staging run, even one that would write nothing, and a publication write
 that is still pending refuse a candidate whose workflow files differ from
-`main`, and wait until `main`'s workflow files match the candidate's again. A
-candidate that predates the publisher, with no
-`.github/workflows/fork-release-publish.yml`, never matches: cut a new
-candidate from `main` and requalify it. A
+`main`. Every such refusal, whether or not the candidate carries
+`.github/workflows/fork-release-publish.yml`, says to cut a new candidate from
+`main` and requalify it; none says to restore, delete, or roll back workflow
+files. A
 publication rerun that finds the release already published, and promotion,
 record the comparison instead, so a later workflow change on `main` does not
 block them. After a staging run with an unknown outcome, read the draft and its
 assets back with `observe`, run locally, which writes nothing and is not
 blocked by a workflow change on `main`. Stage again when `observe` shows the
 draft with assets missing, or the complete draft, which still needs the
-passing draft receipt that only `stage` issues, once `main`'s workflow files
-match the candidate's again; the rerun verifies the assets that already match
-without uploading them. When `observe` shows no release for the tag and the
-receipt records no draft-creation write, stage again, likewise once the
-workflow files match: it creates the draft. After a draft-creation write
+passing draft receipt that only `stage` issues; the rerun verifies the assets
+that already match without uploading them. When `observe` shows no release for
+the tag and the receipt records no draft-creation write, stage again: it
+creates the draft. Either rerun refuses while `main`'s workflow files differ
+from the candidate's, and its next action is then a new candidate from `main`,
+requalified. After a draft-creation write
 without a release ID (`sent` or `unknown`), or a staging run that left no
 receipt at all (SIGKILL, so whether it sent the write is unknown), follow the
 release-unit interfaces' Publisher, Recover: wait at least a minute, stage
