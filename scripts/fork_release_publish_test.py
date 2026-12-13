@@ -1851,7 +1851,7 @@ class PublicTextTest(unittest.TestCase):
         instructions = {name: value for name, value in vars(self.publisher).items()
                         if isinstance(value, str) and re.search(r"draft[^.]* by hand", value)}
         self.assertEqual(set(instructions), {"MAKE_DRAFT_BY_HAND", "MAY_BE_PUBLIC", "PUBLISHED_DURING_STAGING",
-                                             "CONFIRM_BEFORE_REVERT"})
+                                             "CONFIRM_BEFORE_REVERT", "INTERRUPTED_BEFORE_REVERT"})
         for name, value in instructions.items():
             with self.subTest(name):
                 self.assertIn(self.publisher.THIS_RELEASE, value)
@@ -2618,6 +2618,15 @@ class ClassCheckTest(unittest.TestCase):
                 parents[child] = node
         return parents
 
+    # The outcomes a recorded effect other than a sent write may carry: readbacks, and writes not sent.
+    UNSENT = {"visible", "present-before-write", "already-published", "withheld", "already-promoted"}
+
+    def suppressions(self):
+        """Each use of `suppress` in the publisher: `contextlib.suppress` swallows what it names, with no handler."""
+        return [getattr(node, "lineno", None) for node in ast.walk(self.code.tree)
+                if "suppress" in (getattr(node, "attr", None), getattr(node, "id", None))
+                or (isinstance(node, ast.alias) and "suppress" in (node.name, node.asname))]
+
     def calls(self, name):
         """Every call in the publisher of the function or method `name`, with the definition holding it."""
         owner = enclosing(self.code.tree)
@@ -2697,12 +2706,14 @@ class ClassCheckTest(unittest.TestCase):
     def test_the_signal_boundary_is_the_one_place_a_signal_raises(self):
         """Signal boundary: every handler is installed in `main`, which installs the run's `Boundary`; only
         `Boundary.__call__` and `Boundary.check` raise `KeyboardInterrupt` or `Interrupted`, built in
-        `Boundary.exception`; an interruption is caught only where `INTERRUPT_HANDLERS` pins it; `Record.write` checks
-        the boundary before it records any write; and `finish` reads the boundary's sticky signal. Covered: another
-        handler, another raise of a signal's exception, another catch of one (which could swallow it), a write sent
-        without the check, and an outcome decided without the flag. Not covered: where `main` decides (a behavior test
-        delivers a signal there), a swallow outside the publisher's own code (a finalizer or a library callback, which
-        the sticky flag covers), and a broad handler written as a tuple held in a name."""
+        `Boundary.exception`; an interruption is caught only where `INTERRUPT_HANDLERS` pins it, and nothing uses
+        `suppress`; `Record.write` checks the boundary before it records any write, and `readback` before each wait; no
+        effect outside `Record.write` carries an outcome outside `UNSENT`; and `finish` reads the boundary's sticky
+        signal. Covered: another handler, another raise of a signal's exception, another catch of one or a `suppress`
+        (which could swallow it), a write sent, recorded around `Record.write`, or a poll's wait made without the check,
+        and an outcome decided without the flag. Not covered: where `main` decides (a behavior test delivers a signal
+        there), a swallow outside the publisher's own code (a finalizer or a library callback, which the sticky flag
+        covers), and a broad handler written as a tuple held in a name."""
         installs = self.calls("signal")
         self.assertEqual({owner for _, owner in installs}, {"main"})
         self.assertIn("boundary", [ast.unparse(call.args[1]) for call, _ in installs if len(call.args) > 1])
@@ -2726,8 +2737,16 @@ class ClassCheckTest(unittest.TestCase):
         first = method.body[1] if isinstance(method.body[0], ast.Expr) and isinstance(
             method.body[0].value, ast.Constant) else method.body[0]
         self.assertEqual(ast.unparse(first), "self.boundary.check()")
+        wait = [ast.unparse(statement) for statement in ast.walk(self.code.functions["readback"])
+                if isinstance(statement, ast.For)][0]
+        self.assertIn("check_boundary()\n    time.sleep(READBACK_DELAY)", wait)
         self.assertIn("status == 'pass' and record.boundary.signum is not None",
                       ast.unparse(self.code.functions["finish"]))
+        self.assertEqual(self.suppressions(), [])
+        sent = [(owner, ast.unparse(call)) for call, owner in self.calls("effect") if owner != "Record.write" and not (
+            any(keyword.arg == "outcome" and isinstance(keyword.value, ast.Constant) and keyword.value.value
+                in self.UNSENT for keyword in call.keywords))]
+        self.assertEqual(sent, [])
 
     def test_every_receipt_identity_an_operation_reads_is_validated_at_load(self):
         """`check`: operations read receipt identities only through `receipt_identities`, and every field they read
@@ -2764,9 +2783,10 @@ class ClassCheckTest(unittest.TestCase):
 
     def test_every_upload_is_gated_on_the_uploads_whose_outcome_is_unknown(self):
         """Uploads: every `upload_asset` call lies in a loop whose body calls `judge_uploads` earlier, on the listing
-        read before it, and every handler of a `try` around that gate ends by raising, so that no upload follows an
-        uncertain upload whose asset is listed twice. Covered: an upload sent without the gate, the gate moved after
-        it, and its refusal swallowed. Not covered: which names and listing the gate is given (the behavior test)."""
+        read before it, every handler of a `try` around that gate ends by raising, and nothing uses `suppress`, so that
+        no upload follows an uncertain upload whose asset is listed twice. Covered: an upload sent without the gate, the
+        gate moved after it, and its refusal swallowed by a handler or a `suppress`. Not covered: which names and
+        listing the gate is given (the behavior test)."""
         parents = self.parents()
         uploads = [call for call, _ in self.calls("upload_asset") if isinstance(call.func, ast.Attribute)]
         self.assertTrue(uploads)
@@ -2787,6 +2807,7 @@ class ClassCheckTest(unittest.TestCase):
                             self.assertTrue(node.handlers)
                             self.assertEqual([ast.unparse(handler) for handler in node.handlers
                                               if not isinstance(handler.body[-1], ast.Raise)], [])
+        self.assertEqual(self.suppressions(), [])
 
 
 class PublishTest(PublisherCase):
@@ -5029,6 +5050,106 @@ class PublishTest(PublisherCase):
                 self.assertRegex(stderr, "interrupted while returning it to draft")
                 self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "sent")])
                 self.assertEqual(receipt["next_action"], self.publisher.MAKE_DRAFT_BY_HAND)
+
+    def test_a_swallowed_signal_stops_a_poll_before_its_next_wait(self):
+        # The release's own endpoint still shows a draft after the publication update, so the poll would read it
+        # READBACK_ATTEMPTS times. A finalizer swallows a signal during its first read: the poll stops before its
+        # next wait, and the run ends interrupted, not with the still-draft conclusion the full poll would reach.
+        publisher, original, reads = self.publisher, self.publisher.GitHub.release, []
+        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
+
+        class Finalized:
+            def __del__(self):
+                signal.raise_signal(signal.SIGINT)  # the handler runs here, and the finalizer swallows its exception
+                sum(range(10))
+
+        def stale(instance, release_id):
+            value = original(instance, release_id)
+            if "publish" in self.stub.calls and isinstance(value, dict):
+                reads.append(release_id)
+                if len(reads) == 1:
+                    Finalized()
+                    sum(range(10))
+                return value | {"draft": True}
+            return value
+        with unittest.mock.patch.object(publisher.GitHub, "release", stale):
+            receipt, _ = self.publish(expect=4)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(receipt["observations"]["result"], "the run was interrupted after a write was sent")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+
+    def test_a_due_revert_stopped_by_a_signal_is_withheld(self):
+        # The revert is due once a second read confirmed the change and the read just before it shows this run's
+        # release. A signal swallowed earlier (then a second signal) stops it at its write, and a signal delivered at
+        # that line stops it too: the run records the revert withheld, ends unknown, and names the manual draft.
+        # Before it is due, a signal delivered during the second read of the assets or during that last read keeps
+        # those reads' own outcomes: the change unconfirmed, or the identity unread. After the write, no revert is
+        # recorded withheld.
+        publisher, original = self.publisher, self.publisher.GitHub.release
+        source, code = Path(self.fixture.publisher_path).read_text().splitlines(), publisher.return_to_draft.__code__
+
+        def line(start):  # the line in `return_to_draft` that starts with `start`
+            first = code.co_firstlineno
+            return next(number for number, text in enumerate(source, 1) if number > first
+                        and text.strip().startswith(start))
+        write = line('entry, moved, answer = record.write("revert-to-draft"')
+        lines = {"a delivered signal": write, "during the second read of the assets": line("confirm = Snapshot("),
+                 "during the read just before the revert": line("current = gh.release(release_id)"),
+                 "after the revert's write": line('lead = f"{why}; after returning it to draft"')}
+        actions = {"during the second read of the assets": publisher.CONFIRM_BEFORE_REVERT,
+                   "during the read just before the revert": publisher.UNREAD_ESCALATION}
+        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
+
+        class Finalized:
+            def __del__(self):
+                signal.raise_signal(signal.SIGINT)  # the handler runs here, and the finalizer swallows its exception
+                sum(range(10))
+
+        for label in ("a swallowed signal", *lines):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                self.stub.before["publish"] = lambda stub: self.swap_asset()
+                swallowed, delivered = [], []
+
+                def reading(instance, release_id):
+                    if label == "a swallowed signal" and "publish" in self.stub.calls and not swallowed:
+                        swallowed.append(True)
+                        Finalized()
+                        signal.raise_signal(signal.SIGTERM)  # the boundary is spent: this changes nothing
+                        sum(range(10))
+                    return original(instance, release_id)
+
+                def local(frame, event, arg, target=lines.get(label)):
+                    if event == "line" and frame.f_lineno == target and not delivered:
+                        delivered.append(target)
+                        os.kill(os.getpid(), signal.SIGINT)
+                    return local
+                with unittest.mock.patch.object(publisher.GitHub, "release", reading):
+                    if label in lines:
+                        sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
+                    try:
+                        receipt, stderr = self.publish(expect=4)
+                    finally:
+                        sys.settrace(None)
+                self.assertEqual((swallowed, delivered), ([True], []) if label == "a swallowed signal"
+                                 else ([], [lines[label]]))
+                sent = label == "after the revert's write"
+                self.assertEqual(self.stub.count("unpublish"), int(sent))
+                self.assertEqual(self.effects(receipt), [("publish", "applied"),
+                                                         ("revert-to-draft", "applied" if sent else "withheld")])
+                self.assertEqual(receipt["status"], "unknown")
+                if sent:
+                    self.assertEqual(receipt["observations"]["result"],
+                                     "the run was interrupted after a write was sent")
+                    continue
+                self.assertEqual(receipt["next_action"], actions.get(label, publisher.INTERRUPTED_BEFORE_REVERT))
+                if label not in actions:
+                    self.assertIn("the run was interrupted before the revert was sent, so the publisher sent no "
+                                  "revert", receipt["observations"]["result"])
 
     def test_an_interrupted_revert_readback_ends_unknown_and_escalates(self):
         original = self.publisher.GitHub.release

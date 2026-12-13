@@ -908,6 +908,19 @@ looks the same), or the run is interrupted while
 sending it, the run ends `unknown`, and its next action says
 to make the release a draft by hand if it still shows the release ID this run
 recorded, the manifest's tag, and the candidate as its target, then reconcile.
+The revert is due once the second read of the assets confirms the change and
+the read just before the revert shows this run's release. A signal from then
+until the revert's write is recorded, including a first signal whose exception
+was swallowed earlier and which the write's check raises again, sends no
+revert: the run records a `revert-to-draft` effect `withheld`, ends `unknown`,
+and its next action says that the release may be serving an unapproved change,
+and to make it a draft by hand if it still shows the release ID this run
+recorded, the manifest's tag, and the candidate as its target, then reconcile
+its assets with the manifest
+(`test_a_due_revert_stopped_by_a_signal_is_withheld`). This is the only place
+that next action applies. An interruption during the second read of the
+assets, or during the read just before the revert, comes before the revert is
+due and keeps the outcomes above.
 Four exits make no revert, or lose its next action: an interruption between the
 update and the read of the release just before the revert, outside the two
 reads that withhold it, and a failed read of the release or its assets in the
@@ -1064,6 +1077,10 @@ The first signal stays recorded whether or not the exception raised for it
 reaches a handler, since a finalizer or a library callback can swallow it: the
 run sends no write after it, and a run that would pass ends interrupted instead
 (`test_a_swallowed_signal_ends_the_run_interrupted_and_sends_no_further_write`).
+Every poll checks for that signal before each wait, so a cancelled run does not
+read on until it is killed before its receipt: the run ends as an interruption
+at that point does
+(`test_a_swallowed_signal_stops_a_poll_before_its_next_wait`).
 An interruption that a handler records keeps that handler's outcome
 (`test_an_interrupted_revert_ends_unknown_and_names_the_manual_draft`).
 A receipt that cannot be written (a full disk,

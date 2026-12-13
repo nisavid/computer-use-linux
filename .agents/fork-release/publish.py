@@ -165,6 +165,14 @@ class Boundary:
         self.decided = True
 
 
+def check_boundary():
+    """Raise the signal the run's boundary recorded and its exception swallowed, outside a write too: `readback` calls
+    this before each wait, so that a cancelled run does not read on until it is killed before its receipt."""
+    handler = signal.getsignal(signal.SIGTERM)
+    if isinstance(handler, Boundary):
+        handler.check()
+
+
 
 
 def now():
@@ -814,6 +822,7 @@ def readback(read, settled, judge):
     for _ in range(READBACK_ATTEMPTS - 1):
         if settled(value) or (value is not None and problem_of(lambda: judge(value)) is not None):
             break
+        check_boundary()
         time.sleep(READBACK_DELAY)
         value = read()
     return value
@@ -1005,6 +1014,10 @@ CONFIRM_BEFORE_REVERT = ("Read the release back with `observe` and compare its a
                          f"and the release still shows {THIS_RELEASE}, make it a draft by hand, outside the publisher, "
                          "then reconcile its assets with the draft receipt; if they differ and it does not, "
                          f"{ESCALATE}. Promotion is withheld.")
+INTERRUPTED_BEFORE_REVERT = ("The release may be serving an unapproved change: the run was interrupted before it "
+                             "returned the release to draft. Read it back now with `observe`. If it still shows "
+                             f"{THIS_RELEASE}, make it a draft by hand, outside the publisher, then reconcile its "
+                             f"assets with the manifest. {NOT_THIS_RELEASE} Promotion is withheld.")
 MAY_BE_PUBLIC = ("The release may be public with changed assets. Read it back now with `observe`. If it is published "
                  f"and still shows {THIS_RELEASE}, make it a draft by hand, outside the publisher, then reconcile its "
                  f"assets with the draft receipt; if it is published and does not, {ESCALATE}; if it is a draft, "
@@ -1409,6 +1422,9 @@ class Record:
         self.prerequisites = []
         self.limitations = []
         self.boundary = Boundary()  # main installs it as the run's signal handler
+        # (release ID, why, detail) once a containment revert is due (confirmed, and its record read as this run's
+        # release just before it): an interrupted run that then records no revert sent records it withheld (`finish`).
+        self.revert_due: tuple | None = None
         self.invocation = {
             "operation": operation,
             "repository": REPOSITORY if getattr(args, "repository", None) == REPOSITORY else UNRECOGNIZED,
@@ -2051,6 +2067,8 @@ def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, 
         withhold_revert(record, manifest, release_id, why, detail, Failed(error))
     if not still_ours(current, manifest, release_id):
         withhold_revert(record, manifest, release_id, why, detail, current)
+    # The revert is due: a second read confirmed the change, and the read just before it shows this run's release.
+    record.revert_due = (release_id, why, detail)
     entry, moved, answer = record.write("revert-to-draft", release_id=release_id), False, None
     try:
         answer, acknowledged = answer_record(gh.update_release(release_id, {"draft": True}), release_id)
@@ -2653,6 +2671,14 @@ def finish(args, record, status, next_action, message, detail, interrupted=False
         status = "unknown" if record.wrote else "refused"
         message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
         next_action, detail = readback_action(args.command), None
+        effects = record.observations["effects"]
+        if record.revert_due and not any(entry["action"] == "revert-to-draft" for entry in effects):
+            # Interrupted, or stopped by a swallowed signal, between the revert becoming due and its write being
+            # recorded.
+            release_id, why, detail = record.revert_due
+            record.effect("revert-to-draft", release_id=release_id, outcome="withheld")
+            status, next_action = "unknown", INTERRUPTED_BEFORE_REVERT
+            message = f"{why}; the run was interrupted before the revert was sent, so the publisher sent no revert"
     if message:
         record.observations["result"] = message
         # A refusal after this run's first write is a failed operation, not a clean refusal.
