@@ -214,6 +214,9 @@ named by digest, reads every write back, and emits that stage's receipt.
 Every staging run, even one that would write nothing, and a publication write
 that is still pending refuse a candidate whose workflow files differ from
 `main`, and wait until `main`'s workflow files match the candidate's again. A
+candidate that predates the publisher, with no
+`.github/workflows/fork-release-publish.yml`, never matches: cut a new
+candidate from `main` and requalify it. A
 publication rerun that finds the release already published, and promotion,
 record the comparison instead, so a later workflow change on `main` does not
 block them. After a staging run with an unknown outcome, read the draft and its

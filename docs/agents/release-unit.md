@@ -491,14 +491,18 @@ reads until a read settles what it waits for, or shows a fact that the run's
 checks of that read refuse, or the attempts run out, and the run's checks judge
 the read it stopped at. A later read that shows this run's release again never
 erases the contradiction an earlier read showed. A read that shows no record
-(the release reads as absent) neither settles a poll nor stops it. Each poll
+(the release reads as absent) neither settles a poll nor stops it. After a
+draft creation or an upload whose outcome is unknown, a read that the judge
+refuses fails the run before anything tests what the poll waited for, so a
+duplicate is not reported as an asset or a release not yet visible. Each poll
 passes the judge of the read it returns, as follows.
 
 - The release's own endpoint and the releases listing after publication stop
   at the first record that no longer reads as this run's release (the release
   ID this run recorded, the manifest's tag, and the candidate as its target),
   that fails another fact the final pass judges (a prerelease, for instance),
-  or whose asset list disagrees with the draft receipt.
+  or whose asset list disagrees with the draft receipt, and the listing at one
+  that names the release more than once.
 - The release's own endpoint after a revert stops at a record that no longer
   reads as this run's release; it judges identity alone.
 - The listing after stage creates its draft stops at the first listing that
@@ -557,8 +561,11 @@ the run ends `unknown`. And the revert can reach a release that a person
 repaired between the second read of the assets and the fresh read of the
 release just before the revert: that read checks identity only, since checking
 the assets again would only move the window to the next read. The run then
-ends `fail` with the release a draft again, and publishing again on the same
-receipts restores it.
+ends `fail` with the release a draft again. If the draft receipt recorded the
+tag, publishing again on the same receipts restores it. Otherwise the
+publication created the tag, which the draft receipt does not record, so a
+retry on the same receipts refuses: run `stage` again and requalify, as Recover
+describes (`test_a_returned_tagless_draft_refuses_the_same_receipts`).
 
 Identity, not authorship, decides what this run's release is: the release ID it
 staged, with the manifest's tag and the candidate as its target. When GitHub's
@@ -607,13 +614,18 @@ so it records the comparison in its receipt instead. A `publish` rerun that
 finds the release already published, and `promote`, are therefore not blocked
 by a later workflow change on `main`. Every `stage` run, even one that would
 write nothing, and a `publish` write that is still pending wait until `main`'s
-workflow files match the candidate's again. The prologue also refuses unless
+workflow files match the candidate's again. A candidate that predates the
+publisher, with no `.github/workflows/fork-release-publish.yml`, never matches
+`main` while the publisher runs: the refusal's next action is to cut a new
+candidate from `main` and requalify it. The prologue also refuses unless
 each receipt has exactly the receipt fields with the right types and passes
 the shape check (see Public-safe records), and the operation's required
 receipts are present,
 `pass`, and bound to the same manifest digest. A draft or publication receipt
 must also bind a release ID, and a draft receipt must bind each approved asset
-once, by name, as an object. These checks run as the receipts load, before any
+once, by name, as an object, with each field that `publish` compares with the
+release as staging verified it: a valid ID, the manifest's size, and the
+`uploaded` state. These checks run as the receipts load, before any
 request, so `check` refuses such a receipt too; a draft receipt's refusal says
 to run `stage` again and publish with the draft receipt it writes. The
 operation still compares those identities with what it reads. A route receipt
@@ -685,8 +697,9 @@ other answer leaves its outcome unknown for a readback, as a lost answer does,
 and the upload is not resent. Once an upload's outcome is unknown, no later
 upload is sent while the release lists that asset more than once, since which
 of its listings the upload wrote is unknown: the upload gate checks the
-readback of that upload and the asset listing read before every later upload,
-and the run fails with the next action to reconcile the asset by hand
+readback of every upload whose outcome is unknown, before that upload's own
+asset is judged visible or not, and the asset listing read before every later
+upload, and the run fails with the next action to reconcile the asset by hand
 (`test_no_upload_follows_an_uncertain_upload_whose_asset_is_listed_twice`).
 The final pass reads the assets before both
 release records, so a draft published while its bytes are verified is not
@@ -1061,7 +1074,8 @@ release retargeted after publish's readback does not stop promotion, and what
 it serves is unaffected.
 
 A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
-429 response, a 2xx response with an unreadable body, or a draft creation or
+429 response, a redirect to a location that cannot be parsed, a 2xx response
+with an unreadable body, or a draft creation or
 publication update whose answer names no valid release ID) is never sent again
 in the same run. The publisher reads the destination back: when the effect is
 visible it continues; otherwise, or when the readback itself fails, it stops

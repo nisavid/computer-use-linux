@@ -381,11 +381,17 @@ def check_workflows(candidate, revision, operation):
 def require_workflows_match(workflows, candidate):
     """Refuse a write at a candidate whose workflow files differ from the dispatched revision's."""
     if not workflows["workflows_match"]:
+        # A candidate without the publisher's workflow never matches main while the publisher runs from main; taking
+        # main's workflow files to the candidate's would delete it.
+        predates = subprocess.run(["git", "-C", repository_top(), "cat-file", "-e", f"{candidate}:{WORKFLOW_PATH}"],
+                                  env=checkout_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode != 0
         refuse(f"the candidate {candidate} carries other {WORKFLOWS_DIR} files than the dispatched revision "
                f"{workflows['dispatched_revision']}",
                "Write only while main's workflow files match the candidate's: the workflow token cannot create or "
                "update a release whose target changes a workflow file. Hold workflow changes to main, or restore "
-               "main's workflow files to the candidate's, then dispatch again.")
+               "main's workflow files to the candidate's, then dispatch again." if not predates
+               else f"The candidate predates the publisher: it has no {WORKFLOW_PATH}, so main's workflow files, "
+               "which must hold it, never match the candidate's. Cut a new candidate from main and requalify it.")
 
 
 def loopback(url):
@@ -512,6 +518,15 @@ def receipt_inputs(args):
 
 
 STAGE_AGAIN = "Run stage again and publish with the draft receipt it writes."
+# The fields of a receipted asset that publish compares with the release (`unreceipted`), each with the value staging
+# verified (`verify_asset`): a draft receipt whose asset holds another value in any of them is refused as it loads, by
+# `check` too, since no release could then match it.
+RECEIPT_ASSET_FIELDS = {
+    "id": lambda value, expected: api_id(value) is not None,
+    "name": lambda value, expected: value == expected["name"],
+    "size": lambda value, expected: value == expected["size"],
+    "state": lambda value, expected: value == "uploaded",
+}
 
 
 def require_identities(kind, identities, manifest):
@@ -527,7 +542,10 @@ def require_identities(kind, identities, manifest):
                 "the draft receipt binds no assets", STAGE_AGAIN)
         require(sorted(repr(asset.get("name")) for asset in receipted) == sorted(map(repr, expected_assets(manifest))),
                 "the draft receipt does not bind each approved asset once", STAGE_AGAIN)
-        require(asset_keys(receipted) is not None, "the draft receipt binds an asset without a valid ID", STAGE_AGAIN)
+        require(all(verified(asset.get(field), expected_assets(manifest)[asset["name"]]) for asset in receipted
+                    for field, verified in RECEIPT_ASSET_FIELDS.items()),
+                "the draft receipt binds an asset with another ID, name, size, or state than staging verified",
+                STAGE_AGAIN)
     # A draft receipt records no tag when staging saw none; a publication receipt records the tag it published.
     tag = identities.get("tag") if kind == "draft" else identities if kind == "publication" else None
     if tag is not None:
@@ -613,6 +631,11 @@ def check_url(url, what):
     return parts
 
 
+class MalformedRedirect(http.client.HTTPException):
+    """A response urllib could not follow because it failed to parse its redirect location: a failed read, or an
+    unknown write outcome, like any transport failure (`GitHub._call`). It carries no URL text."""
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -657,11 +680,17 @@ class GitHub:
             try:
                 with opener.open(request, timeout=self.timeout) as response:
                     return response.status, response.headers, response.read()
+            except ValueError:
+                # urllib parses a redirect's location before `NoRedirect` sees it; a malformed one fails here.
+                raise MalformedRedirect("a malformed redirect location") from None
             except urllib.error.HTTPError as error:
                 with error:
                     payload = error.read()
                 if method == "GET" and error.code in (301, 302, 303, 307, 308) and error.headers.get("Location"):
-                    url = urllib.parse.urljoin(url, error.headers["Location"])
+                    try:
+                        url = urllib.parse.urljoin(url, error.headers["Location"])
+                    except ValueError:
+                        raise MalformedRedirect("a malformed redirect location") from None
                     # A disallowed location is a failed read, named by the request this client made (no URL text).
                     if problem_of(lambda: check_url(url, "a redirect location")) is not None:
                         raise ApiError(method, self.label(requested), error.code, reason="a redirect to a disallowed "
@@ -675,9 +704,11 @@ class GitHub:
         try:
             status, response_headers, payload = self._send(method, url, body, headers, auth)
         except (OSError, http.client.HTTPException, socket.timeout) as error:
+            # Only a malformed redirect's text is the client's own (`MalformedRedirect`); other errors may quote a URL.
+            reason = str(error) if isinstance(error, MalformedRedirect) else None
             if write:
-                raise UnknownOutcome(f"{method} {self.label(url)}: {type(error).__name__}") from None
-            raise ApiError(method, self.label(url), 0, str(error).encode()) from None
+                raise UnknownOutcome(f"{method} {self.label(url)}: {reason or type(error).__name__}") from None
+            raise ApiError(method, self.label(url), 0, str(error).encode(), reason=reason) from None
         if write and (status >= 500 or status in (408, 429)):
             raise UnknownOutcome(f"{method} {self.label(url)} returned HTTP {status}")
         return status, response_headers, payload
@@ -833,13 +864,16 @@ def judge_records(manifest, release_id, records=lambda value: [value] if isinsta
     """A poll's judge of the release's records (`records(value)`): each must still read as this run's release (the
     readback rule, in docs/agents/release-unit.md) and, with `facts`, pass every fact `check_release` judges apart
     from the state the poll waits for; given `agree` (the expected `asset_keys`), each record of this release must carry
-    that asset list (the asset agreement rule)."""
+    that asset list (the asset agreement rule). No read may list the release more than once."""
     def judge(value):
         for record in records(value):
             require(still_ours(record, manifest, release_id), str(moved_reason(record, manifest, release_id)))
             if facts:
                 check_release(record, manifest, None, release_id)
             require(agree is None or asset_keys(record.get("assets")) == agree, "another asset list")
+        # Every record is this release, so a second one lists it twice, which the pass refuses (`snapshot_problems`).
+        require(len(records(value)) <= 1, f"the releases naming {tag_name(manifest)} list release {release_id} more "
+                "than once")
     return judge
 
 
@@ -897,13 +931,19 @@ def answer_record(answer, release_id):
     return (answer if acknowledged else {**answer, "id": release_id}), acknowledged
 
 
-def resolve(read, settled, judge, message, next_action, stop: typing.Callable[..., Stop] = Stop):
-    """Read back an unknown write; a failed read leaves the outcome unknown, never fail or refused."""
+def resolve(read, settled, judge, message, next_action, stop: typing.Callable[..., Stop] = Stop) -> typing.Any:
+    """Read back an unknown write; a failed read leaves the outcome unknown, never fail or refused. A read that `judge`
+    refuses fails the run here, before the caller tests what `settled` waits for: the poll stops at that read whether or
+    not it settles, and a confirmed fact outranks an unsettled one."""
     try:
-        return readback(read, settled, judge)
+        value = readback(read, settled, judge)
     except (ApiError, Stop) as error:
         raise stop("unknown", f"{message}, and reading it back failed: {error}", next_action,
                    getattr(error, "detail", None)) from None
+    refused = None if value is None else problem_of(lambda: judge(value))
+    if isinstance(refused, Stop):
+        raise stop("fail", f"{message}, and {refused}", refused.next_action, refused.detail)
+    return value
 
 
 # --------------------------------------------------------------------------
@@ -1554,16 +1594,11 @@ def stage(ctx, record, gh, args):
             entry.update(outcome="unknown", error=str(error))
             found = resolve(lambda: gh.releases_for_tag(tag), lambda value: len(value) > 0, judge_one_release(tag),
                             f"draft creation for {tag} has an unknown outcome", readback_action("stage"))
+            # `resolve` failed the run on a second release: which one this run created is unknown, and a later
+            # listing that shows one is no proof of the other's absence.
             if not found:
                 raise Stop("unknown", f"draft creation for {tag} has an unknown outcome, and no release is visible",
                            readback_action("stage")) from None
-            # Which one this run created is unknown, and a later listing that shows one is no proof of the other's
-            # absence.
-            try:
-                judge_one_release(tag)(found)
-            except Stop as competing:
-                raise Stop("fail", f"draft creation for {tag} has an unknown outcome, and {competing}",
-                           competing.next_action) from None
             created = found[0]
             record.effect("create-draft-readback", release_id=created["id"], outcome="visible")
         except ApiError as error:
@@ -1644,16 +1679,13 @@ def stage(ctx, record, gh, args):
                              lambda value: any(asset.get("name") == name and asset.get("state") == "uploaded"
                                                for asset in value), judge_uploads(uncertain), unknown, again,
                              upload_stop)
+            # `resolve` failed the run on an uncertain upload's asset listed twice, before this asset's absence.
             visible = [asset for asset in assets if asset.get("name") == name]
             if not visible:
                 raise upload_stop("unknown", f"{unknown} and the asset is not visible",
                                   "Read the draft's assets back again. If the draft holds an asset under a name "
                                   "the manifest does not approve, reconcile its assets by hand before staging again; "
                                   "otherwise stage again only once the asset's absence is confirmed.") from None
-            try:
-                judge_uploads(uncertain)(assets)
-            except Stop as twice:
-                raise upload_stop("fail", str(twice), twice.next_action) from None
             # Judge the visible asset before any further write: a name alone does not show its state or bytes.
             try:
                 reason = verify_asset(gh, visible[0], expected[name])
@@ -1930,9 +1962,9 @@ def still_ours(release, manifest, release_id):
     return moved_reason(release, manifest, release_id) is None
 
 
-REVERTED = ("by hand (the publisher never deletes or replaces an asset); promotion is withheld. Then publish again on "
-            "the same receipts, or stage again and requalify, as Publisher, Recover, in docs/agents/release-unit.md "
-            "describes.")
+REVERTED = ("by hand (the publisher never deletes or replaces an asset); promotion is withheld. Then, if the draft "
+            "receipt recorded the tag, publish again on the same receipts; otherwise, since the publication created "
+            "the tag, stage again and requalify, as Publisher, Recover, in docs/agents/release-unit.md describes.")
 
 
 def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=None) -> typing.NoReturn:
@@ -2002,7 +2034,7 @@ def unreceipted(assets, receipted):
     approved asset once, as `publish` requires, none of a listing that holds each approved name once is unreceipted
     exactly when that listing shows the receipt's assets."""
     def key(record):
-        return repr(tuple(record.get(field) for field in ("id", "name", "size", "state")))
+        return repr(tuple(record.get(field) for field in RECEIPT_ASSET_FIELDS))
     kept = {key(record) for record in receipted or ()}
     return [] if receipted is None else [asset for asset in assets if key(asset) not in kept]
 

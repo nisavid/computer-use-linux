@@ -892,6 +892,28 @@ class StageTest(PublisherCase):
                 self.assertEqual(receipt["next_action"], self.publisher.RECONCILE_ASSET)
                 self.assertIn(f"the release lists {name!r}, whose upload had an unknown outcome, more than once",
                               stderr)
+        with self.subTest("in a later upload's readback that does not show that upload's asset"):
+            # The gate outranks the later upload's own unsettled readback: a duplicate fails the run, not the asset's
+            # absence.
+            self.reset()
+            first, later = names[0], names[1]
+            self.stub.faults.update({f"upload:{first}": "drop-after", f"upload:{later}": "drop-before"})
+            listing = self.publisher.GitHub.release_assets
+
+            def doubled_later(instance, released):
+                listed = listing(instance, released)
+                mine = [asset for asset in listed if asset.get("name") == first]
+                if f"upload:{later}" in self.stub.calls and mine:
+                    listed = listed + [dict(mine[0], id=999990)]
+                return listed
+            with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", doubled_later):
+                receipt, stderr = self.stage(expect=3)
+            self.assertEqual([call for call in self.stub.calls if call.startswith("upload:")],
+                             [f"upload:{first}", f"upload:{later}"])
+            self.assertEqual(receipt["status"], "fail")
+            self.assertEqual(receipt["next_action"], self.publisher.RECONCILE_ASSET)
+            self.assertIn(f"the release lists {first!r}, whose upload had an unknown outcome, more than once", stderr)
+            self.assertNotIn("is not visible", stderr)
 
     def test_a_draft_published_before_the_pre_upload_read_withholds_the_upload(self):
         # A publication between the upload loop's asset listing and its read of the draft withholds the upload. With
@@ -1346,6 +1368,33 @@ class WorkflowFilesTest(PublisherCase):
         self.assertEqual(status, 2)
         self.assertRegex(stderr, "carries other .github/workflows files")
         self.assertEqual(self.stub.requests, [])
+
+    def test_a_candidate_that_predates_the_publisher_is_sent_to_a_new_candidate(self):
+        # A candidate with no publisher workflow never matches main while the publisher runs: its refusal says to cut a
+        # new candidate from main and requalify it, never to make main's workflow files the candidate's, which would
+        # delete the workflow that runs the publisher. A candidate that carries it keeps the other next action.
+        repo, env = self.tmp / "workflows", builder_tests.git_env()
+        builder_tests.sh("git", "init", "--quiet", repo, env=env)
+        workflows = repo / ".github/workflows"
+        workflows.mkdir(parents=True)
+        commits = []
+        for name in ("ci.yml", "fork-release-publish.yml", "extra.yml"):
+            (workflows / name).write_text(f"name: {name}\non: workflow_dispatch\n")
+            builder_tests.commit_all(repo, f"add {name}")
+            commits.append(builder_tests.sh("git", "-C", repo, "rev-parse", "HEAD").stdout.decode().strip())
+        cases = (("a candidate older than the publisher", commits[0], commits[1], False),
+                 ("a candidate with the publisher", commits[1], commits[2], True))
+        for label, candidate, dispatched, has_publisher in cases:
+            with self.subTest(label), unittest.mock.patch.object(self.publisher, "repository_top", lambda: str(repo)), \
+                    unittest.mock.patch.dict(os.environ, {"GITHUB_SHA": dispatched}):
+                with self.assertRaises(self.publisher.Stop) as caught:
+                    self.publisher.check_workflows(candidate, dispatched, "stage")
+                action = caught.exception.next_action
+                if has_publisher:
+                    self.assertIn("restore main's workflow files to the candidate's", action)
+                else:
+                    self.assertIn("Cut a new candidate from main and requalify it.", action)
+                    self.assertNotRegex(action.lower(), "restore|remove|delete|revert|drop")
 
     def test_the_checkout_is_read_without_the_callers_git_location_variables(self):
         # A hook or wrapper may export Git's repository-location variables for another repository: the publisher still
@@ -2526,6 +2575,18 @@ IDENTITY_CORRUPTIONS = {
     ("publication", "tag_object_type"): (lambda value: None, lambda value: "blob"),
 }
 
+# A corruption of each field of a receipted asset that publish compares with the release (`RECEIPT_ASSET_FIELDS`):
+# `check` must refuse each, since no release could match the receipt.
+ASSET_CORRUPTIONS = {
+    "id": (lambda asset: {k: v for k, v in asset.items() if k != "id"},
+           lambda asset: {**asset, "id": str(asset["id"])}),
+    "name": (lambda asset: {**asset, "name": "other.zip"},),
+    "size": (lambda asset: {k: v for k, v in asset.items() if k != "size"},
+             lambda asset: {**asset, "size": asset["size"] + 1}),
+    "state": (lambda asset: {k: v for k, v in asset.items() if k != "state"},
+              lambda asset: {**asset, "state": "starter"}),
+}
+
 
 def enclosing(tree):
     """{node: the innermost function or class definition holding it, by qualified name}."""
@@ -2637,9 +2698,13 @@ class ClassCheckTest(unittest.TestCase):
         """Polls: `readback` is the only code that waits between reads, its `judge` has no default, and every call of
         `readback` or `resolve` (outside `resolve`'s own) passes a call of a `judge_*` factory, never a lambda, a
         constant, or nothing; the factories are the pinned `JUDGES`, and each refuses a fact (it calls `require`,
-        `refuse`, `check_release`, or `require_tag_at_candidate`, or raises). Covered: a hand-written poll, a poll
-        without a judge, a judge that is not a pinned factory, and a factory that refuses nothing. Not covered: which
-        factory a site needs, which facts a factory refuses, and the arguments a site gives it (the behavior tests)."""
+        `refuse`, `check_release`, or `require_tag_at_candidate`, or raises). `resolve`, the poll after a write whose
+        outcome is unknown, judges the read it returns and fails the run on a refusal before it returns that read, so
+        no caller can test what the poll waited for first. Covered: a hand-written poll, a poll without a judge, a
+        judge that is not a pinned factory, a factory that refuses nothing, and `resolve` returning a read it has not
+        judged or judging it after the return. Not covered: which factory a site needs, which facts a factory refuses,
+        and the arguments a site gives it (the behavior tests); and the callers of `readback` itself, whose reads
+        the pass's own judges decide (`snapshot_problems`, and in publish the endpoint first, by design)."""
         self.assertEqual([owner for _, owner in self.calls("sleep")], ["readback"])
         readback = self.code.functions["readback"]
         self.assertEqual(([arg.arg for arg in readback.args.args], readback.args.defaults),
@@ -2655,6 +2720,10 @@ class ClassCheckTest(unittest.TestCase):
                 self.assertIn(getattr(judge.func, "id", ""), self.JUDGES)
         self.assertEqual({name for name in self.code.functions if name.startswith("judge_") and "." not in name},
                          self.JUDGES)
+        body = [ast.unparse(statement) for statement in self.code.functions["resolve"].body[1:]]
+        judged = next(index for index, line in enumerate(body) if "problem_of(lambda: judge(value))" in line)
+        failed = next(index for index, line in enumerate(body) if "raise stop('fail'" in line)
+        self.assertEqual((judged + 1, failed, body[-1]), (failed, len(body) - 2, "return value"), body)
         for name in sorted(self.JUDGES):
             refusals = [node for node in ast.walk(self.code.functions[name]) if isinstance(node, ast.Raise) or (
                 isinstance(node, ast.Call) and getattr(node.func, "id", None) in (
@@ -2750,9 +2819,12 @@ class ClassCheckTest(unittest.TestCase):
 
     def test_every_receipt_identity_an_operation_reads_is_validated_at_load(self):
         """`check`: operations read receipt identities only through `receipt_identities`, and every field they read
-        there has a corruption in `IDENTITY_CORRUPTIONS` that `check` refuses (a behavior test runs each). Covered: a
-        field read without validation, and a read of a receipt outside `receipt_identities`. Not covered: a field read
-        through a non-constant key, which the check rejects as a use it cannot follow."""
+        there has a corruption in `IDENTITY_CORRUPTIONS` that `check` refuses (a behavior test runs each). A receipted
+        asset's fields that `unreceipted` compares with the release are one table, `RECEIPT_ASSET_FIELDS`, which
+        `require_identities` validates too, and each has a corruption in `ASSET_CORRUPTIONS`. Covered: a field read
+        without validation, a read of a receipt outside `receipt_identities`, and an asset field compared but not
+        validated. Not covered: a field read through a non-constant key, which the check rejects as a use it cannot
+        follow, and what each entry of the table accepts (the behavior test)."""
         owner, parents = enclosing(self.code.tree), {}
         for node in ast.walk(self.code.tree):
             for child in ast.iter_child_nodes(node):
@@ -2780,6 +2852,13 @@ class ClassCheckTest(unittest.TestCase):
                         uses.append(ast.unparse(use))
         self.assertEqual(uses, [])
         self.assertEqual(fields, set(IDENTITY_CORRUPTIONS))
+        # A receipted asset's fields: the ones `unreceipted` compares are the ones `require_identities` validates.
+        publisher = load_module(ROOT / ".agents/fork-release/publish.py", "asset_fields_publisher")
+        self.assertEqual(set(ASSET_CORRUPTIONS), set(publisher.RECEIPT_ASSET_FIELDS))
+        for name in ("unreceipted", "require_identities"):
+            with self.subTest(name):
+                self.assertIn("RECEIPT_ASSET_FIELDS", ast.unparse(self.code.functions[name]))
+        self.assertNotIn("'size'", ast.unparse(self.code.functions["unreceipted"]))
 
     def test_every_upload_is_gated_on_the_uploads_whose_outcome_is_unknown(self):
         """Uploads: every `upload_asset` call lies in a loop whose body calls `judge_uploads` earlier, on the listing
@@ -3628,6 +3707,25 @@ class PublishTest(PublisherCase):
                     self.assertEqual(status, 2, stderr)
                     self.assertIn(f"the {kind} receipt", stderr)
 
+    def test_check_refuses_a_receipted_asset_field_that_staging_did_not_verify(self):
+        # Each field of a receipted asset that publish compares with the release must hold what staging verified, or
+        # no release matches the receipt: `check` refuses it, and publish refuses it with no request.
+        draft = json.loads(Path(self.draft).read_text())
+        for field, corruptions in ASSET_CORRUPTIONS.items():
+            for index, corrupt in enumerate(corruptions):
+                with self.subTest(field=field, index=index):
+                    receipt = json.loads(json.dumps(draft))
+                    receipt["identities"]["assets"][0] = corrupt(receipt["identities"]["assets"][0])
+                    paths = self.publish_receipts(self.save(receipt, f"draft-asset-{field}-{index}.json"))
+                    status, _, stderr = self.run_cli("check", "--operation", "publish", *self.common()[6:],
+                                                     *sum((["--receipt", path] for path in paths), []))
+                    self.assertEqual(status, 2, stderr)
+                    self.assertIn("the draft receipt", stderr)
+                    self.stub.requests.clear()
+                    receipt, _ = self.publish(expect=2, receipts=paths)
+                    self.assertEqual(self.effects(receipt), [])
+                    self.assertEqual(self.stub.requests, [])
+
     def test_an_asset_change_is_empty_only_for_a_read_that_shows_no_difference(self):
         # Containment reverts only when a read's assets fact stops the pass, and keys the revert by `asset_change`.
         # Every listed asset the comparison with the draft receipt flags is in the change as differing, so no empty
@@ -3929,19 +4027,82 @@ class PublishTest(PublisherCase):
 
     def test_an_asset_redirect_to_a_disallowed_location_is_a_failed_read(self):
         # After publication every asset download redirects to a location the client refuses (plain HTTP off the
-        # loopback host). That is a failed read, not changed bytes: no revert is sent, the run ends unknown, and no
-        # asset is said to differ. The diagnostic names the request this client made, not the location.
-        disallowed = "http://example.invalid/blob/1"
-        self.stub.before["publish"] = lambda stub: setattr(stub, "asset_redirect", disallowed)
-        receipt, stderr = self.publish(expect=4)
-        self.assertEqual(receipt["status"], "unknown")
-        self.assertEqual(self.stub.count("unpublish"), 0)
-        self.assertEqual(self.effects(receipt), [("publish", "applied")])
-        self.assertNotIn("differ", receipt["observations"]["result"])
-        self.assertRegex(receipt["observations"]["result"],
-                         r"GET releases/assets/[0-9]+ returned a redirect to a disallowed location")
-        self.assertNotIn("example.invalid", json.dumps(receipt) + stderr)
-        self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+        # loopback host), or to one urllib cannot parse. That is a failed read, not changed bytes: no revert is sent,
+        # the run ends unknown, and no asset is said to differ. The diagnostic names the request this client made,
+        # not the location.
+        for location, reason in (("http://example.invalid/blob/1", "a redirect to a disallowed location"),
+                                 ("http://[::1/blob", "a malformed redirect location")):
+            with self.subTest(location):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                self.stub.before["publish"] = lambda stub, location=location: setattr(stub, "asset_redirect", location)
+                receipt, stderr = self.publish(expect=4)
+                self.stub.asset_redirect = None
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.effects(receipt), [("publish", "applied")])
+                self.assertNotIn("differ", receipt["observations"]["result"])
+                self.assertIn(reason, receipt["observations"]["result"])
+                self.assertRegex(receipt["observations"]["result"], r"GET releases/assets/[0-9]+")
+                self.assertNotIn("unexpected", receipt["observations"]["result"])
+                self.assertNotIn(location.split("//")[1], json.dumps(receipt) + stderr)
+                self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+
+    def test_a_malformed_redirect_location_is_a_failed_read_or_an_unknown_write(self):
+        # urllib parses a redirect's location before the client's own redirect handling: a malformed one is a failed
+        # read for a read and an unknown outcome for a write, never another exception, and it names no URL text.
+        location = "http://[::1/blob"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(302)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            do_GET = do_POST = do_PATCH = answer
+
+            def log_message(self, format, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        gh = self.publisher.GitHub(OWNER_REPO, TOKEN, base, base, base)
+        url = f"{base}/repos/{OWNER_REPO}/releases/1"
+        for method, write, expected in (("GET", False, self.publisher.ApiError),
+                                        ("PATCH", True, self.publisher.UnknownOutcome),
+                                        ("POST", True, self.publisher.UnknownOutcome)):
+            with self.subTest(method):
+                with self.assertRaises(expected) as caught:
+                    gh._call(method, url, body=None if method == "GET" else b"{}", write=write)
+                self.assertNotIn("::1", str(caught.exception))
+        # A location that urllib parses but cannot join to the request's URL takes the client's own redirect path.
+        with self.subTest("joined"), unittest.mock.patch.object(urllib.parse, "urljoin", side_effect=ValueError):
+            with self.assertRaises(self.publisher.ApiError):
+                self.publisher.GitHub(OWNER_REPO, TOKEN, self.stub.base, self.stub.base, self.stub.base).asset_bytes(
+                    self.stub.releases[self.release_id]["assets"][0])
+
+    def test_a_listing_that_names_the_release_twice_stops_its_poll(self):
+        # The listing poll after publication stops at a listing that names this release more than once, which the
+        # pass refuses, rather than reading on until a later listing names it once.
+        original, served = self.publisher.GitHub.releases_for_tag, []
+
+        def listing(instance, tag):
+            listed = original(instance, tag)
+            ours = [record for record in listed if record.get("id") == self.release_id and record.get("draft") is False]
+            if ours and not served:
+                served.append(True)
+                record = dict(ours[0], draft=True)  # a lagging read, which the poll would read past
+                return [record, dict(record)]
+            return listed
+        with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing):
+            receipt, stderr = self.publish(expect=3)
+        self.assertTrue(served)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertRegex(stderr, rf"are \[{self.release_id}, {self.release_id}\], not exactly the receipted")
 
     def test_a_revert_answer_that_does_not_show_the_draft_leaves_containment_unknown(self):
         # Assets change before publication. GitHub answers the revert, but the answer does not show this release as a
@@ -5673,13 +5834,34 @@ class PublishTest(PublisherCase):
         self.stub.before["publish"] = lambda stub: extra.append(stub.add_asset(self.release_id, "extra.bin", b"x"))
         receipt, _ = self.publish(expect=3, receipts=receipts)
         self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
-        self.assertIn("Then publish again on the same receipts, or stage again and requalify", receipt["next_action"])
+        self.assertIn("Then, if the draft receipt recorded the tag, publish again on the same receipts; otherwise",
+                      receipt["next_action"])
         receipt, stderr = self.publish(expect=2, receipts=receipts)  # refused while the assets differ
         self.assertRegex(stderr, "unapproved asset")
         self.stub.releases[self.release_id]["assets"].remove(extra[0])  # reconciled by hand
         del self.stub.assets[extra[0]]
         receipt, _ = self.publish(receipts=receipts)
         self.assertEqual(self.effects(receipt), [("publish", "applied")])
+
+    def test_a_returned_tagless_draft_refuses_the_same_receipts(self):
+        # With no tag in the draft receipt, the publication created it, and the revert leaves it: once the assets are
+        # reconciled, the same receipts refuse the tag they do not record, and the next action is to stage again.
+        self.assertIsNone(json.loads(self.draft.read_text())["identities"]["tag"])
+        extra = []
+        self.stub.before["publish"] = lambda stub: extra.append(stub.add_asset(self.release_id, "extra.bin", b"x"))
+        receipt, _ = self.publish(expect=3)
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+        self.assertIn("otherwise, since the publication created the tag, stage again and requalify",
+                      receipt["next_action"])
+        self.stub.releases[self.release_id]["assets"].remove(extra[0])  # reconciled by hand
+        del self.stub.assets[extra[0]]
+        self.stub.calls.clear()
+        receipt, stderr = self.publish(expect=2)
+        self.assertRegex(stderr, "the draft receipt records no tag")
+        self.assertRegex(receipt["next_action"], "run stage again")
+        self.assertEqual(self.effects(receipt), [])
+        self.assertEqual(self.stub.count("publish"), 0)
+        self.assertTrue(self.stub.releases[self.release_id]["draft"])
 
     def test_a_verify_only_rerun_that_finds_other_assets_writes_nothing_and_names_the_manual_draft(self):
         receipt, _ = self.publish()
