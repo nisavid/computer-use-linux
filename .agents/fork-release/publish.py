@@ -103,7 +103,7 @@ class Stop(Exception):
         self.status = status
         self.next_action = next_action
         self.detail = detail
-        self.change: frozenset | None = None  # for a refused asset read, its change, keyed as `asset_change` keys it
+        self.change: tuple | None = None  # a refused asset read's change and the approved assets it listed
 
 
 def refuse(message, next_action="Correct the input or the destination state, then run the operation again.",
@@ -892,44 +892,46 @@ def verify_release_assets(gh, release_id, manifest):
     """Return ({name: listed asset}, missing names, failed reads); refuse anything unapproved, incomplete, or
     different.
 
-    The listing is judged whole before any asset's bytes are read, and neither a failed read of one asset's bytes nor an
-    asset that differs stops the others, so that it hides no asset that differs. A failed read is returned, not raised:
-    the caller judges the missing names first, and an asset whose read failed is not verified. A refusal carries, as
-    its `change`, every unapproved, duplicate, missing, and differing asset the read found (`asset_change`).
+    Nothing the read finds stops the rest of it: every listed asset is judged, and each approved name's bytes are read
+    at its first listing, so that no refusal hides another asset that is unapproved, listed twice, or different. A
+    refusal names the first unapproved asset, else the first listed twice, else the first that differs, and carries, as
+    its `change`, every such asset and every missing name, with the approved assets it listed (`asset_change`). A
+    failed read is returned, not raised: the caller judges the missing names first, and an asset whose read failed is
+    not verified.
     """
     expected, listed = expected_assets(manifest), gh.release_assets(release_id)
     names = [asset["name"] for asset in listed]
-    change = {(asset["id"], asset["name"], "unapproved" if asset["name"] not in expected else "duplicate")
-              for asset in listed if asset["name"] not in expected or names.count(asset["name"]) > 1}
-    change |= {(None, name, "missing") for name in set(expected) - set(names)}
-    present, first = {}, None
+    change, present, failed, refusals = {(None, name, "missing") for name in set(expected) - set(names)}, {}, [], []
+    for asset in listed:
+        name, detail = asset["name"], repr(describe_asset(asset))
+        if name not in expected:
+            # An unapproved name is the provider's text: the message names the asset by its ID.
+            change.add((asset["id"], name, "unapproved"))
+            refusals.append((0, f"the release holds an unapproved asset (ID {asset['id']})",
+                             "Reconcile the unapproved asset; the publisher never deletes or replaces one.", detail))
+            continue
+        if names.count(name) > 1:
+            change.add((asset["id"], name, "duplicate"))
+            refusals.append((1, f"the release holds asset {name!r} twice"))
+        if name in present:
+            continue
+        present[name] = asset
+        try:
+            reason = verify_asset(gh, asset, expected[name])
+        except ApiError as error:
+            failed.append(error)
+            continue
+        if reason is not None:
+            change.add((asset["id"], name, "differs"))
+            refusals.append((2, f"asset {name!r} (ID {asset['id']}) differs from the manifest: {reason}"
+                                f"{also_failed(failed)}", RECONCILE_ASSET, detail))
     try:
-        for asset in listed:
-            name = asset.get("name")
-            if name not in expected:
-                # An unapproved name is the provider's text: the message names the asset by its ID.
-                refuse(f"the release holds an unapproved asset (ID {asset['id']})",
-                       "Reconcile the unapproved asset; the publisher never deletes or replaces one.",
-                       detail=repr(describe_asset(asset)))
-            require(name not in present, f"the release holds asset {name!r} twice")
-            present[name] = asset
-        missing, failed = sorted(set(expected) - set(present)), []
-        for name, asset in present.items():
-            try:
-                reason = verify_asset(gh, asset, expected[name])
-            except ApiError as error:
-                failed.append(error)
-                continue
-            if reason is not None:
-                change.add((asset["id"], name, "differs"))
-                first = first or (f"asset {name!r} (ID {asset['id']}) differs from the manifest: {reason}"
-                                  f"{also_failed(failed)}", repr(describe_asset(asset)))
-        if first is not None:
-            refuse(first[0], RECONCILE_ASSET, detail=first[1])
+        if refusals:
+            refuse(*min(refusals, key=lambda refusal: refusal[0])[1:])
     except Stop as stop:
-        stop.change = frozenset(change)
+        stop.change = frozenset(change), list(present.values())
         raise
-    return present, missing, failed
+    return present, sorted(set(expected) - set(present)), failed
 
 
 STATE_DISAGREES = ("The release's own endpoint and the releases listing disagree on its state, as when one of them "
@@ -1134,8 +1136,8 @@ def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipte
     A problem is the `ApiError` of a failed read or a `Stop` that names the contradiction. Exactly the receipted
     release names the tag, in the same state in the listing as at its own endpoint, and both records pass
     `check_release` for `draft` (None judges their identity alone). The assets are every approved asset with the
-    manifest's bytes and, given `receipted`, exactly
-    those. Each download, when read, succeeds with the manifest's digest. The tag meets `tag`, a function that
+    manifest's bytes and, given `receipted`, exactly those, by ID, name, size, and state (`receipt_change`). Each
+    download, when read, succeeds with the manifest's digest. The tag meets `tag`, a function that
     returns its problem or None, when given, peels to the candidate, and is the tag object the manifest binds. The
     facts are judged in the order listing, endpoint, assets, downloads, tag, and a pass before a write raises the first
     contradiction (naming any failed read beside it) or else the first failed read. A disagreement between the two
@@ -1169,7 +1171,7 @@ def snapshot_problems(snapshot, manifest, release_id, operation, draft, receipte
             present, missing, failed = read(snapshot.assets)
             require(not missing, f"release {release_id} lacks {missing}{also_failed(failed)}",
                     "Stage the missing assets first.")
-            require(receipted is None or [describe_asset(present[name]) for name in sorted(present)] == receipted,
+            require(not receipt_change(present.values(), receipted),
                     f"release {release_id} no longer holds the receipted assets{also_failed(failed)}",
                     "Stage again and requalify the draft.")
             if failed:
@@ -1533,7 +1535,8 @@ def publish(ctx, record, gh, args):
     draft = ctx.receipts[("draft", None)]["identities"]
     release_id, receipted = draft.get("release_id"), draft.get("assets")
     require(api_id(release_id) is not None, "the draft receipt binds no release_id")
-    require(isinstance(receipted, list) and receipted, "the draft receipt binds no assets")
+    require(isinstance(receipted, list) and receipted and all(isinstance(asset, dict) for asset in receipted),
+            "the draft receipt binds no assets")
     record.identities["release_id"] = release_id
     record.limitations += [
         "Latest selection is observed through the provider's latest-release endpoint.",
@@ -1813,17 +1816,34 @@ def withhold_revert(record, manifest, release_id, why, detail, read, reason=None
              detail=detail)
 
 
+def receipt_change(assets, receipted):
+    """The assets that differ from the draft receipt (`receipted`, None for none) by ID, name, size, or state, on either
+    side, keyed as `asset_change` keys a change. A digest is judged against the manifest alone (`verify_asset`)."""
+    def keys(records):
+        return {repr(tuple(record.get(key) for key in ("id", "name", "size", "state"))): record for record in records}
+    ours, theirs = keys(assets), keys(receipted or ())
+    return frozenset() if receipted is None else frozenset(
+        (repr(record.get("id")), repr(record.get("name")), "receipt") for key, record in (ours | theirs).items()
+        if (key in ours) != (key in theirs))
+
+
 def asset_change(snapshot, receipted):
     """The change a pass's asset read shows, keyed by what two reads of the same change share: the set of (asset ID,
-    name, kind) for each asset that is unapproved, a duplicate, missing (no ID), or differing from the manifest or,
-    by its ID, from the draft receipt. No state, digest, size, listing order, or text is part of it."""
-    if isinstance(snapshot.assets, Failed):
-        return snapshot.assets.error.change if isinstance(snapshot.assets.error, Stop) else None
-    present, missing, _ = snapshot.assets
-    kept = {(asset.get("id"), asset.get("name")) for asset in receipted or ()}
-    return frozenset({(None, name, "missing") for name in missing} | {
-        (asset["id"], name, "differs") for name, asset in present.items()
-        if receipted is not None and (asset["id"], name) not in kept})
+    name, kind) for each asset that is unapproved, listed twice, missing (no ID), differing from the manifest, or
+    differing from the draft receipt (`receipt_change`), from a read that refused and from one that did not alike; an
+    asset that differs from the manifest is in it once, as differing, whatever its size or state. No state, digest,
+    size, listing order, or text is part of it. It is empty only for a read whose assets show no difference (none, or
+    only a failed byte read), so every read whose assets fact stops the pass has a change, and it is None for a read
+    that failed."""
+    read = snapshot.assets
+    if isinstance(read, Failed):
+        if not isinstance(read.error, Stop) or read.error.change is None:
+            return None
+        change, assets = read.error.change
+    else:
+        assets, change = read[0].values(), {(None, name, "missing") for name in read[1]}
+    wrong = {(repr(asset_id), repr(name)) for asset_id, name, kind in change if kind == "differs"}
+    return frozenset(change) | {entry for entry in receipt_change(assets, receipted) if entry[:2] not in wrong}
 
 
 def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, detail, change) -> typing.NoReturn:

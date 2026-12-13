@@ -2812,8 +2812,8 @@ class PublishTest(PublisherCase):
     def test_the_same_change_returns_the_release_to_draft_whatever_else_moves_between_the_reads(self):
         # The change is keyed by the ID, name, and kind of each asset that differs, so what else moves between the two
         # reads leaves it the same change, and the release is returned to draft: an unapproved asset's state (a starter
-        # upload that completes), the listing's order, an approved asset's wrong bytes, or a byte read of another asset
-        # that fails on the first read only.
+        # upload that completes), the listing's order, an approved asset's wrong bytes, even when their size moves off
+        # the draft receipt's, or a byte read of another asset that fails on the first read only.
         extras, failing = [dict(self.EXTRA), dict(self.EXTRA, id=999998, name="unapproved-2.bin")], []
 
         def swap(data, read, at=(-1,)):  # by default the last asset listed, after the one whose byte read fails
@@ -2825,11 +2825,16 @@ class PublishTest(PublisherCase):
         def fail_first(n, read):
             failing[:] = self.stub.releases[self.release_id]["assets"][:1] if n == 1 else []
             return swap(b"swapped", read)
+
+        def resized(n, read):  # wrong bytes of the receipt's size on the first read, of another size on the second
+            size = self.stub.assets[self.stub.releases[self.release_id]["assets"][-1]]["size"]
+            return swap(b"w" * (size + n - 1), read)
         for label, edit in (
                 ("starter, then uploaded", lambda n, read: read() + [dict(self.EXTRA,
                                                                           state=("starter", "uploaded")[n - 1])]),
                 ("two unapproved assets in reversed order", lambda n, read: (read() + extras)[::(1, -1)[n - 1]]),
                 ("other wrong bytes of another size", lambda n, read: swap(b"one" * n, read)),
+                ("wrong bytes of the receipt's size, then of another", resized),
                 ("two wrong assets in reversed order",
                  lambda n, read: swap(b"swapped", read, (0, -1))[::(1, -1)[n - 1]]),
                 ("a byte read of another asset fails first", fail_first)):
@@ -2840,15 +2845,25 @@ class PublishTest(PublisherCase):
 
     def test_a_revert_needs_the_same_change_on_both_reads_of_the_asset_listing(self):
         # The second read of the assets before a revert shows another change than the first: another asset, by its ID
-        # or its name, re-uploaded again (another ID), missing, or listed twice. The change is not confirmed, so no
-        # revert is sent and the run ends unknown.
-        def reupload(read, data=None):
-            name = sorted(self.fixture.assets())[0]
-            assets = self.stub.releases[self.release_id]["assets"]
+        # or its name, re-uploaded again (another ID), missing, or listed twice, alone or beside an unapproved,
+        # duplicate, or wrong asset that both reads show (a read that refuses still reads every approved asset's bytes
+        # and compares every asset with the draft receipt). The change is not confirmed, so no revert is sent and the
+        # run ends unknown.
+        def named(index):  # the stub's ID of the approved asset at `index` in name order
+            name, assets = sorted(self.fixture.assets())[index], self.stub.releases[self.release_id]["assets"]
             (asset_id,) = [a for a in assets if self.stub.assets[a]["name"] == name]
-            assets.remove(asset_id)
-            same = self.stub.assets.pop(asset_id)["data"]
-            self.stub.add_asset(self.release_id, name, same if data is None else data)
+            return asset_id
+
+        def reupload(read, data=None):
+            asset_id = named(0)
+            self.stub.releases[self.release_id]["assets"].remove(asset_id)
+            old = self.stub.assets.pop(asset_id)
+            self.stub.add_asset(self.release_id, old["name"], old["data"] if data is None else data)
+            return read()
+
+        def wrong(read):  # the last asset by name gets other bytes of the same size
+            asset = self.stub.assets[named(-1)]
+            asset.update(data=b"w" * asset["size"], digest=None)
             return read()
 
         def without(n, read):
@@ -2857,6 +2872,10 @@ class PublishTest(PublisherCase):
         def twice(n, read):
             listed = read()
             return listed + [dict(listed[0], id=999990 + n)]
+
+        def twice_beside_a_reupload(n, read):  # the last asset by name listed twice, under one ID on both reads
+            listed, last = reupload(read) if n == 2 else read(), self.stub.assets[named(-1)]["name"]
+            return listed + [dict(next(asset for asset in listed if asset["name"] == last), id=999990)]
         for label, edit in (
                 ("an unapproved asset of the same name", lambda n, read: read() + [dict(self.EXTRA, id=999999 - n)]),
                 ("an unapproved asset renamed", lambda n, read: read() + [dict(self.EXTRA, name=f"other{n}")]),
@@ -2864,13 +2883,121 @@ class PublishTest(PublisherCase):
                 ("re-uploaded again with other bytes", lambda n, read: reupload(read, b"other")),
                 ("another asset missing", without),
                 ("another asset missing beside an unapproved one", lambda n, read: without(n, read) + [self.EXTRA]),
-                ("another asset listed twice", twice)):
+                ("another asset listed twice", twice),
+                ("re-uploaded beside an unapproved asset",
+                 lambda n, read: (reupload(read) if n == 2 else read()) + [self.EXTRA]),
+                ("other bytes beside an unapproved asset",
+                 lambda n, read: (wrong(read) if n == 2 else read()) + [self.EXTRA]),
+                ("re-uploaded beside a wrong asset",
+                 lambda n, read: wrong(lambda: reupload(read)) if n == 2 else wrong(read)),
+                ("re-uploaded beside a duplicate", twice_beside_a_reupload)):
             with self.subTest(label):
                 receipt, stderr = self.published_with_two_reads_of_a_change(edit, 4)
                 self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
                 self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_BEFORE_REVERT)
                 self.assertIn("a second read of its assets shows another change", stderr)
                 self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_a_provider_digest_is_judged_against_the_manifest_alone(self):
+        # The draft receipt records each asset's digest as staging read it, but a digest is judged against the
+        # manifest alone: one that was null at staging and reads as the manifest's later is no change, so publication
+        # passes with no revert, and a non-null digest that differs from the manifest is wrong bytes, so both reads
+        # show the change and the release is returned to draft.
+        with self.subTest("null at staging, the manifest's after it"):
+            self.reset()
+            add = self.stub.add_asset
+            with unittest.mock.patch.object(self.stub, "add_asset", lambda *a, **k: add(*a, **k | {"digest": False})):
+                staged, _ = self.stage()
+            self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+            self.assertEqual({asset["digest"] for asset in staged["identities"]["assets"]}, {None})
+            for asset_id in self.stub.releases[self.release_id]["assets"]:
+                self.stub.assets[asset_id]["digest"] = f"sha256:{sha256(self.stub.assets[asset_id]['data'])}"
+            receipt, _ = self.publish()
+            self.assertEqual((receipt["status"], self.effects(receipt)), ("pass", [("publish", "applied")]))
+        with self.subTest("another digest after staging"):
+            self.reset()
+            staged, _ = self.stage()
+            self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+            asset_id = self.stub.releases[self.release_id]["assets"][0]
+            self.stub.before["publish"] = lambda stub: stub.assets[asset_id].update(digest="sha256:" + "0" * 64)
+            receipt, stderr = self.publish(expect=3)
+            self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+            self.assertIn("its provider digest differs from sha256:", stderr)
+            self.assertIs(self.stub.releases[self.release_id]["draft"], True)
+
+    def test_a_refused_asset_read_judges_every_asset_and_names_the_first_by_kind(self):
+        # A read of the assets judges every listed asset before it refuses, whatever it finds first, reading each
+        # approved asset's bytes at its first listing. Its refusal names the first unapproved asset, else the first
+        # listed twice, else the first that differs, and its change carries every one of them.
+        gh = self.publisher.GitHub(OWNER_REPO, TOKEN, self.stub.base, f"{self.stub.base}/uploads", self.stub.base)
+        listing = self.stub.releases[self.release_id]["assets"]
+        wrong, doubled = self.stub.assets[listing[0]], self.stub.assets[listing[-1]]
+        wrong.update(data=b"w" * wrong["size"], digest=None)
+        twin = self.stub.add_asset(self.release_id, doubled["name"], doubled["data"])
+        stray = self.stub.add_asset(self.release_id, "unapproved.bin", b"x")
+        found = {(wrong["id"], wrong["name"], "differs"), (doubled["id"], doubled["name"], "duplicate"),
+                 (twin, doubled["name"], "duplicate")}
+        unapproved = f"the release holds an unapproved asset (ID {stray})"
+        for label, move, message, change in (
+                ("an unapproved asset listed last", lambda: None, unapproved, found | {(stray, "unapproved.bin",
+                                                                                         "unapproved")}),
+                ("an unapproved asset listed first", lambda: listing.insert(0, listing.pop()), unapproved,
+                 found | {(stray, "unapproved.bin", "unapproved")}),
+                ("no unapproved asset", lambda: listing.remove(stray),
+                 f"the release holds asset {doubled['name']!r} twice", found)):
+            with self.subTest(label):
+                move()
+                with self.assertRaises(self.publisher.Stop) as raised:
+                    self.publisher.verify_release_assets(gh, self.release_id, self.fixture.manifest)
+                self.assertEqual(str(raised.exception), message)
+                self.assertEqual(raised.exception.change[0], change)
+                self.assertEqual(sorted(asset["id"] for asset in raised.exception.change[1]),
+                                 sorted(set(listing) - {stray, twin}))
+
+    def test_a_draft_receipt_must_bind_its_assets_as_objects(self):
+        # Each read of the assets is compared with the draft receipt field by field, so a receipt whose asset list is
+        # empty or holds anything but objects binds no assets: publish refuses it and writes nothing.
+        for index, edit in enumerate((lambda assets: [], lambda assets: ["x"], lambda assets: assets[:1] + [1])):
+            with self.subTest(index):
+                staged = json.loads(Path(self.draft).read_text())
+                staged["identities"]["assets"] = edit(staged["identities"]["assets"])
+                receipts = self.publish_receipts(self.save(staged, f"draft-{index}.json"))
+                receipt, stderr = self.publish(expect=2, receipts=receipts)
+                self.assertIn("refused: the draft receipt binds no assets", stderr)
+                self.assertEqual((self.effects(receipt), self.stub.count("publish")), ([], 0))
+
+    def test_an_asset_change_is_empty_only_for_a_read_that_shows_no_difference(self):
+        # Containment reverts only when a read's assets fact stops the pass, and keys the revert by `asset_change`.
+        # Every asset the comparison with the draft receipt flags is in the change with its kind, so no empty change
+        # stands for a difference: the change is empty exactly when the read shows none.
+        gh = self.publisher.GitHub(OWNER_REPO, TOKEN, self.stub.base, f"{self.stub.base}/uploads", self.stub.base)
+        manifest, unread = self.fixture.manifest, self.publisher.UNREAD
+        receipted = json.loads(Path(self.draft).read_text())["identities"]["assets"]
+        first = receipted[0]
+
+        def judged(receipt):
+            read = self.publisher.attempt(lambda: self.publisher.verify_release_assets(gh, self.release_id, manifest))
+            snapshot = self.publisher.Snapshot(read, unread, unread, unread, unread)
+            problem = self.publisher.snapshot_problems(snapshot, manifest, self.release_id, "publish", draft=False,
+                                                       receipted=receipt).get("assets")
+            return problem, self.publisher.asset_change(snapshot, receipt)
+
+        def flagged(*records):
+            return {(repr(record["id"]), repr(record["name"]), "receipt") for record in records}
+        problem, change = judged(receipted)
+        self.assertEqual((problem, change), (None, frozenset()))
+        for label, receipt, expected in (
+                ("the receipt names a null digest", [dict(record, digest=None) for record in receipted], set()),
+                ("the receipt names another size", [dict(first, size=first["size"] + 1)] + receipted[1:],
+                 flagged(first)),
+                ("the receipt names another state", [dict(first, state="starter")] + receipted[1:], flagged(first)),
+                ("the receipt names another ID", [dict(first, id=first["id"] + 1000)] + receipted[1:],
+                 flagged(first, dict(first, id=first["id"] + 1000)))):
+            with self.subTest(label):
+                problem, change = judged(receipt)
+                self.assertEqual(change, expected)
+                self.assertEqual(problem is not None, bool(change))
+                self.assertTrue(problem is None or isinstance(problem, self.publisher.Stop))
 
     def test_a_lost_answer_does_not_let_the_asset_listing_decide_alone(self):
         # GitHub's answer to the update is lost, an asset is added just before the update applies, and every asset
