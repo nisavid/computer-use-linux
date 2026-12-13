@@ -763,25 +763,33 @@ then reads the assets once more, judged the same way, bytes included, since the
 first read may have found the change only in the bytes, and only on a confirmed
 change (the same change that the second read shows too) sets the release back
 to draft at once and ends `fail`, so promotion stays withheld. A change is the
-set of assets that are unapproved, listed twice, missing, or differ from the
-manifest, or whose ID, name, size, or state differs from the draft receipt's,
-each by its asset ID, name, and kind of difference. A read finds all of them
-even when it refuses: no asset it finds stops it from judging the others, and
-it reads each approved asset's bytes at its first listing. A digest is judged
-against the manifest alone: a non-null digest that differs from the
-manifest's is wrong bytes, and one the draft receipt records as null that a
-later read shows as the manifest's is no change. Nothing else a read shows is
-part of a change: not an asset's state, digest, or size, the listing's order,
-the message, or a failed read of another asset's bytes. So an unapproved upload
-that completes between the two reads, or an approved asset whose wrong bytes
-change again, whatever their size, is the same change, and an asset that
-differs only on the second read, or one re-uploaded with a new ID, is another,
+set of assets that are unapproved, listed twice, missing, or differ, each by
+its asset ID, name, and kind of difference, and those four kinds are the only
+ones. A listing of an approved name differs when it differs from the manifest
+or when the draft receipt does not record it with the same ID, name, size, and
+state. A read finds all of them even when it refuses: no asset it finds stops
+it from judging the others, and it reads the bytes of every listing of an
+approved name. A digest is judged against the manifest alone, and an asset is
+verified by its downloaded bytes whatever its digest: a non-null digest that
+differs from the manifest's is wrong bytes, and a digest that is null at
+staging and the manifest's later, the manifest's at staging and null later, or
+null at both is no change. Nothing else a read shows is part of a change: not
+an asset's state, digest, or size, the listing's order, the message, or a
+failed read of another asset's bytes. So an upload that completes between the
+two reads, unapproved or a re-upload under a new ID, an approved asset whose
+wrong bytes change again, whatever their size, or a name listed twice whose
+listings swap places is the same change, and an asset that differs only on the
+second read, such as one re-uploaded again under another ID, is another,
 beside whatever both reads show
 (`test_the_same_change_returns_the_release_to_draft_whatever_else_moves_between_the_reads`,
 `test_a_revert_needs_the_same_change_on_both_reads_of_the_asset_listing`, and
 `test_a_provider_digest_is_judged_against_the_manifest_alone`). A read whose
-assets differ always has a change that is not empty
-(`test_an_asset_change_is_empty_only_for_a_read_that_shows_no_difference`).
+assets differ always has a change that is not empty, since `publish` requires
+the draft receipt to bind each approved asset once
+(`test_an_asset_change_is_empty_only_for_a_read_that_shows_no_difference` and
+`test_a_draft_receipt_must_bind_each_approved_asset_once_as_an_object`), and a
+refusal that carries no change confirms none
+(`test_a_refusal_that_carries_no_change_confirms_none`).
 When the second
 read agrees with the draft receipt, or shows another change, one of the two
 reads was stale or faulty, or the assets are still changing, and which is
@@ -986,8 +994,9 @@ Each run writes one receipt of kind `draft`, `publication`, or `promotion` to
 date). `pass`, `refused` (nothing written), `fail` (written, or the readback
 contradicts the intent), and `unknown` exit 0, 2, 3, and 4. The draft receipt
 binds the release ID, the tag if one exists, and each asset's provider ID,
-size, state, and digest; `publish` compares each asset with it by ID, name,
-size, and state, and judges the digest against the manifest alone. The
+size, state, and digest; `publish` requires it to bind each approved asset
+once, compares each asset with it by ID, name, size, and state, and judges the
+digest against the manifest alone. The
 publication receipt adds the tag object and type, which belong in receipts
 rather than the manifest.
 
