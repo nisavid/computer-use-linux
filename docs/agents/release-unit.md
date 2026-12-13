@@ -486,17 +486,35 @@ last read before a write and the write itself, since GitHub offers no
 conditional publication, and the window after the final pass, which the
 receipt's `observed_at` dates. Residual windows lists each one.
 
-One readback rule holds for three polls of a record of the release after a
-write: the release's own endpoint and the releases listing after publication,
-and the release's own endpoint after a revert. Each stops at the first read that
-shows a record no longer reading as this run's release (the release ID this run
-recorded, the manifest's tag, and the candidate as its target), and the run's
-checks judge that read. A later read that shows this run's release again never
+One readback rule holds for every poll, and one function runs them all: a poll
+reads until a read settles what it waits for, or shows a fact that the run's
+checks of that read refuse, or the attempts run out, and the run's checks judge
+the read it stopped at. A later read that shows this run's release again never
 erases the contradiction an earlier read showed. A read that shows no record
-(the release reads as absent) neither settles such a poll nor stops it. The
-listing polls after stage creates its draft already stop at the first listing
-that shows a release, and the other polls after a write wait only for a tag to
-exist or for an asset listing to show what this run wrote or was told.
+(the release reads as absent) neither settles a poll nor stops it. Each poll
+passes the judge of the read it returns, as follows.
+
+- The release's own endpoint and the releases listing after publication stop
+  at the first record that no longer reads as this run's release (the release
+  ID this run recorded, the manifest's tag, and the candidate as its target),
+  that fails another fact the final pass judges (a prerelease, for instance),
+  or whose asset list disagrees with the draft receipt.
+- The release's own endpoint after a revert stops at a record that no longer
+  reads as this run's release; it judges identity alone.
+- The listing after stage creates its draft stops at the first listing that
+  shows a release, and at one that shows a record other than the draft; after a
+  creation whose answer was lost, at one that shows more than one release
+  naming the tag.
+- A tag poll waits for the tag to exist and stops at one that does not peel to
+  the candidate.
+- The asset listing after an upload whose answer was lost stops at a listing
+  that shows that asset, or any other asset whose upload had an unknown
+  outcome, more than once.
+- When GitHub's answer to the publication update lists assets other than the
+  draft receipt's, the asset listing is read until it shows the answer's list,
+  and stops at the first read that shows neither the answer's list nor the
+  draft receipt's. The reads then disagree three ways, so no one read decides,
+  and the revert is withheld (the containment exception below).
 
 One asset agreement rule holds for every run that can end `pass`: it may end
 `pass` only when every read that carries the release's assets agrees with the
@@ -516,7 +534,8 @@ the final state; its final pass, after them, is. `publish`'s first read of the
 records is judged with the final pass on a verify-only rerun; before a write,
 the pass just before it judges them, and a disagreement there refuses with no
 write. The publication polls also stop at the first record of the release whose
-asset list disagrees.
+asset list disagrees, and at one that fails any other fact the final pass
+judges.
 
 One exception holds for containment, which the rule does not govern: the rule
 decides between `pass` and `unknown`, not whether to revert. `publish` may
@@ -530,6 +549,16 @@ reverts never ends `pass`; after the revert the readback rule decides between
 `fail` and `unknown`, and the run says the release is a draft again only when a
 readback shows it. A revert of this run's own release can be undone and ends
 the exposure sooner, while an unapproved asset left public waits on a person.
+Two limits bound the exception. A read in the wait for GitHub's answer's asset
+list that shows neither that list nor the draft receipt's withholds the revert,
+since the run's reads of the assets then disagree three ways
+(`test_a_contradiction_in_the_wait_for_the_answers_asset_list_withholds_the_revert`);
+the run ends `unknown`. And the revert can reach a release that a person
+repaired between the second read of the assets and the fresh read of the
+release just before the revert: that read checks identity only, since checking
+the assets again would only move the window to the next read. The run then
+ends `fail` with the release a draft again, and publishing again on the same
+receipts restores it.
 
 Identity, not authorship, decides what this run's release is: the release ID it
 staged, with the manifest's tag and the candidate as its target. When GitHub's
@@ -754,7 +783,18 @@ the update is published with the release. Anyone who can edit the repository's
 releases can do this: the owner, a collaborator with push access, or a token or
 app with contents write. GitHub's answer to the update lists the release's
 assets: when their IDs and names differ from the draft receipt's, the run reads
-the asset listing back until it shows them too. GitHub's published OpenAPI
+the asset listing back until it shows them too, or until a read shows neither
+list. An answer that names no valid release ID does not acknowledge the write,
+so the update's outcome is unknown, but it answers the request sent to this
+release's own URL, so every other fact of it is judged as a read of this
+release is: one with no asset list, another tag or target, a prerelease or a
+draft, or an asset list that differs ends the run `unknown`, never `pass`
+(`test_an_answer_with_no_release_id_that_contradicts_a_fact_ends_unknown`).
+One with the draft receipt's list and no other contradiction passes on the
+readback, and a lost answer is still contained as described below. The answer
+to a revert is judged the same way. The answers to a draft creation and to an
+upload are not: those requests name no release, so an answer with no ID is a
+lost answer, and the readback replaces it. GitHub's published OpenAPI
 description (`github/rest-api-description`, `api.github.com`) marks `assets`
 as required in the release that "Update a release" returns, and each asset's
 `id`, `name`, `size`, `digest`, and `state` as required. So an answer with no
@@ -1007,7 +1047,12 @@ sent, `refused` before) and a message that names only the error's type. SIGTERM
 receipt, even when one arrives while the run records its outcome: `unknown`
 once a write has been sent, `refused` before. Once the outcome is recorded, the
 run ignores both signals until its receipt is written and reported, so a signal
-then changes nothing it records. A receipt that cannot be written (a full disk,
+then changes nothing it records. One handler, the run's signal boundary, raises
+at most once per run and never after the outcome is decided, so a second signal
+while the run records an interruption cannot keep the receipt from being
+written
+(`test_a_second_signal_while_the_outcome_is_recorded_still_writes_the_receipt`).
+A receipt that cannot be written (a full disk,
 for example) is named by the error's type. A run that would pass then exits 3,
 as a failed run does, since its record is missing; any other run exits with its
 status. In the workflow, the upload of a missing receipt fails the job. SIGKILL
@@ -1186,7 +1231,12 @@ real token: the publisher sends a plain-HTTP request straight to the loopback
 stub, never through a proxy. The workflow's runner
 (`run-in-actions.sh`) passes the unit as `--unit-archive` and its receipts by
 digest, with `--receipt-dir` and `--receipt-sha256`, instead. `check` validates
-the unit and an operation's receipts offline and writes nothing. `observe`
+the unit and an operation's receipts offline and writes nothing. Every receipt
+identity an operation reads (a release ID, the draft's assets with their IDs,
+and a recorded tag's object and type) is validated as the receipt loads, so
+`check` refuses whatever the operation would
+(`test_check_refuses_every_receipt_identity_that_a_write_path_refuses`).
+`observe`
 lists every release of the version's tag (drafts included) with its assets and,
 as `endpoint`, the same release read at its own endpoint (`null` when it reads
 as absent there), the tag, and GitHub's latest release, and writes nothing.

@@ -864,6 +864,35 @@ class StageTest(PublisherCase):
                                  + [("upload", "unknown"), ("upload-readback", "visible")] * len(names))
                 self.assertEqual(len([call for call in self.stub.calls if call.startswith("upload:")]), len(names))
 
+    def test_no_upload_follows_an_uncertain_upload_whose_asset_is_listed_twice(self):
+        # The first upload's answer is lost. Once the release lists that asset twice, in the readback of the upload or
+        # in the listing read before a later upload, no further upload is sent and the run fails on the duplicate.
+        names = sorted(self.fixture.assets())
+        cases = (("in the readback", names[0], 1), ("in the last upload's readback", names[-1], 1),
+                 ("before the next upload", names[0], 2))
+        for label, name, from_read in cases:
+            with self.subTest(label):
+                self.reset()
+                self.stub.faults[f"upload:{name}"] = "drop-after"
+                listing, reads = self.publisher.GitHub.release_assets, []
+
+                def doubled(instance, released, name=name, from_read=from_read, reads=reads):
+                    listed = listing(instance, released)
+                    if f"upload:{name}" in self.stub.calls:
+                        reads.append(True)
+                        mine = [asset for asset in listed if asset.get("name") == name]
+                        if mine and len(reads) >= from_read:
+                            listed = listed + [dict(mine[0], id=999990)]
+                    return listed
+                with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", doubled):
+                    receipt, stderr = self.stage(expect=3)
+                self.assertEqual([call for call in self.stub.calls if call.startswith("upload:")],
+                                 [f"upload:{each}" for each in names[:names.index(name) + 1]])
+                self.assertEqual(receipt["status"], "fail")
+                self.assertEqual(receipt["next_action"], self.publisher.RECONCILE_ASSET)
+                self.assertIn(f"the release lists {name!r}, whose upload had an unknown outcome, more than once",
+                              stderr)
+
     def test_a_draft_published_before_the_pre_upload_read_withholds_the_upload(self):
         # A publication between the upload loop's asset listing and its read of the draft withholds the upload. With
         # no asset of this run on the release, the next action is staging's own, not the make-it-a-draft repair.
@@ -1502,8 +1531,9 @@ class OutsideTextTest(PublisherCase):
                     return original(instance, released, payload) | {"id": plant, "prerelease": True}
                 with unittest.mock.patch.object(self.publisher.GitHub, "update_release", forged):
                     _, receipt = self.planted(plant, "publish", receipts=self.publish_receipts(draft))
-                # An answer with no valid ID does not show the write applied: the readback decides the run.
-                self.assertEqual(receipt["status"], "pass")
+                # An answer with no valid ID does not show the write applied, and its other facts are judged as a
+                # read's: this one shows a prerelease, so the run ends unknown, and the planted ID stays out.
+                self.assertEqual(receipt["status"], "unknown")
                 self.assertEqual(self.effects(receipt), [("publish", "unknown")])
                 self.assertEqual(receipt["identities"]["release_id"], release_id)
             with self.subTest(plant=plant, field="latest id"):
@@ -2485,6 +2515,32 @@ class PublisherCode:
         return violations
 
 
+# One or more corruptions of each receipt identity field an operation reads, each of which `check` must refuse.
+IDENTITY_CORRUPTIONS = {
+    ("draft", "release_id"): (lambda value: None, lambda value: str(value)),
+    ("draft", "assets"): (lambda value: [],
+                          lambda value: [{k: v for k, v in value[0].items() if k != "id"}] + value[1:]),
+    ("draft", "tag"): (lambda value: "v1", lambda value: {"tag_object": "x", "tag_object_type": "commit"}),
+    ("publication", "release_id"): (lambda value: None,),
+    ("publication", "tag_object"): (lambda value: None, lambda value: "x"),
+    ("publication", "tag_object_type"): (lambda value: None, lambda value: "blob"),
+}
+
+
+def enclosing(tree):
+    """{node: the innermost function or class definition holding it, by qualified name}."""
+    owner = {}
+
+    def walk(node, name):
+        for child in ast.iter_child_nodes(node):
+            inner = f"{name}.{child.name}" if name and isinstance(child, (ast.FunctionDef, ast.ClassDef)) else (
+                child.name if isinstance(child, (ast.FunctionDef, ast.ClassDef)) else name)
+            owner[child] = name
+            walk(child, inner)
+    walk(tree, None)
+    return owner
+
+
 class ClassCheckTest(unittest.TestCase):
     """Two classes of fault, read from the publisher's own code, not from a list of known sites: (a) a run ended on a
     failed read before the pass's confirmed contradictions, checked in every judge of a pass; (b) a conclusion about
@@ -2549,6 +2605,119 @@ class ClassCheckTest(unittest.TestCase):
         beyond reading the result, and whether a `require_ours` call is reached (a loop over no records)."""
         self.assertEqual(self.code.gate_violations(), [])
 
+    def calls(self, name):
+        """Every call in the publisher of the function or method `name`, with the definition holding it."""
+        owner = enclosing(self.code.tree)
+        return [(node, owner[node]) for node in ast.walk(self.code.tree) if isinstance(node, ast.Call) and (
+            getattr(node.func, "id", None) == name or getattr(node.func, "attr", None) == name)]
+
+    def test_every_poll_is_one_readback_that_stops_at_its_judge(self):
+        """Polls: `readback` is the only code that waits between reads, its `judge` has no default, and every call of
+        `readback` or `resolve` (outside `resolve`'s own) passes a call of a `judge_*` factory, never a lambda, a
+        constant, or nothing. Covered: a hand-written poll, a poll without a judge, and a judge that is not one of
+        the factories. Not covered: which factory a site needs, and what it checks (the behavior tests)."""
+        self.assertEqual([owner for _, owner in self.calls("sleep")], ["readback"])
+        readback = self.code.functions["readback"]
+        self.assertEqual(([arg.arg for arg in readback.args.args], readback.args.defaults),
+                         (["read", "settled", "judge"], []))
+        polls = [(call, owner) for call, owner in self.calls("readback") + self.calls("resolve")
+                 if isinstance(call.func, ast.Name) and owner != "resolve"]
+        self.assertGreaterEqual(len(polls), 8)
+        for call, owner in polls:
+            judge = call.args[2] if len(call.args) > 2 else next(
+                (keyword.value for keyword in call.keywords if keyword.arg == "judge"), None)
+            with self.subTest(owner=owner, line=call.lineno):
+                assert isinstance(judge, ast.Call), ast.dump(call)
+                name = getattr(judge.func, "id", "")
+                self.assertRegex(name, r"^judge_")
+                self.assertIn(name, self.code.functions)
+
+    def test_every_answer_to_a_release_update_is_judged_as_that_releases_record(self):
+        """GitHub answers: every answer to an update sent to a release's own ID goes straight into `answer_record`,
+        and no name bound from `answer_record` is bound again later in its function, so no answer is dropped before
+        it is judged. Covered: an answer kept outside `answer_record`, and one replaced (for example by None) after
+        it. Not covered: the create and upload answers, whose request names no release, so that an answer with no ID
+        stays a lost answer that the readback replaces; and how each fact is judged (the behavior tests)."""
+        updates = self.calls("update_release")
+        self.assertEqual(sorted(owner for _, owner in updates), ["publish", "return_to_draft"])
+        records = {owner: call for call, owner in self.calls("answer_record")}
+        for call, owner in updates:
+            with self.subTest(owner):
+                self.assertIn(owner, records)
+                self.assertIs(records[owner].args[0], call)
+                function, line = self.code.functions[owner], records[owner].lineno
+                bound = {node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(
+                    node.ctx, ast.Store) and node.lineno == line}
+                later = [node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(
+                    node.ctx, ast.Store) and node.id in bound and node.lineno > line]
+                self.assertTrue(bound)
+                self.assertEqual(later, [])
+
+    def test_the_signal_boundary_is_the_one_place_a_signal_raises(self):
+        """Signal boundary: every handler is installed in `main`, which installs the one `Boundary`, and only
+        `Boundary.__call__` raises `KeyboardInterrupt` or `Interrupted`; the boundary raises once (a behavior test).
+        Covered: another handler, or another raise of a signal's exception. Not covered: where `main` decides."""
+        installs = self.calls("signal")
+        self.assertEqual({owner for _, owner in installs}, {"main"})
+        self.assertIn("boundary", [ast.unparse(call.args[1]) for call, _ in installs if len(call.args) > 1])
+        owner = enclosing(self.code.tree)
+        raisers = {owner[node] for node in ast.walk(self.code.tree) if isinstance(node, ast.Raise) and node.exc
+                   is not None and re.search(r"\b(KeyboardInterrupt|Interrupted)\b", ast.unparse(node.exc))}
+        self.assertEqual(raisers, {"Boundary.__call__"})
+
+    def test_every_receipt_identity_an_operation_reads_is_validated_at_load(self):
+        """`check`: operations read receipt identities only through `receipt_identities`, and every field they read
+        there has a corruption in `IDENTITY_CORRUPTIONS` that `check` refuses (a behavior test runs each). Covered: a
+        field read without validation, and a read of a receipt outside `receipt_identities`. Not covered: a field read
+        through a non-constant key, which the check rejects as a use it cannot follow."""
+        owner, parents = enclosing(self.code.tree), {}
+        for node in ast.walk(self.code.tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        direct = [owner[node] for node in ast.walk(self.code.tree) if isinstance(node, ast.Attribute)
+                  and node.attr == "receipts" and ast.unparse(node.value) == "ctx"]
+        self.assertEqual(direct, ["receipt_identities"])
+        fields, uses = set(), []
+        for call, where in self.calls("receipt_identities"):
+            kind, parent = getattr(call.args[1], "value", None), parents[call]
+            if isinstance(parent, ast.Subscript):
+                fields.add((kind, getattr(parent.slice, "value", None)))
+                continue
+            self.assertIsInstance(parent, ast.Assign)
+            name = parent.targets[0].id
+            for node in ast.walk(self.code.functions[where]):
+                if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load):
+                    use = parents[node]
+                    if isinstance(use, ast.Subscript) and isinstance(use.slice, ast.Constant):
+                        fields.add((kind, use.slice.value))
+                    elif isinstance(use, ast.Attribute) and use.attr == "get" and isinstance(
+                            parents[use], ast.Call) and isinstance(parents[use].args[0], ast.Constant):
+                        fields.add((kind, parents[use].args[0].value))
+                    else:
+                        uses.append(ast.unparse(use))
+        self.assertEqual(uses, [])
+        self.assertEqual(fields, set(IDENTITY_CORRUPTIONS))
+
+    def test_every_upload_is_gated_on_the_uploads_whose_outcome_is_unknown(self):
+        """Uploads: every `upload_asset` call lies in a loop whose body calls `judge_uploads` earlier, on the listing
+        read before it, so that no upload follows an uncertain upload whose asset is listed twice. Covered: an upload
+        sent without the gate, and the gate moved after it. Not covered: which names the gate is given."""
+        parents = {}
+        for node in ast.walk(self.code.tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        uploads = [call for call, _ in self.calls("upload_asset") if isinstance(call.func, ast.Attribute)]
+        self.assertTrue(uploads)
+        for call in uploads:
+            loop = parents[call]
+            while not isinstance(loop, (ast.For, ast.While, ast.Module)):
+                loop = parents[loop]
+            gates = [node for node in ast.walk(loop) if isinstance(node, ast.Call) and isinstance(node.func, ast.Call)
+                     and getattr(node.func.func, "id", None) == "judge_uploads" and node.lineno < call.lineno]
+            with self.subTest(line=call.lineno):
+                self.assertIsInstance(loop, ast.For)
+                self.assertTrue(gates)
+
 
 class PublishTest(PublisherCase):
     def setUp(self):
@@ -2611,6 +2780,173 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.effects(receipt), [("publish", "unknown")])
                 self.assertEqual(self.stub.count("publish"), 1)  # never resent
                 self.assertEqual(receipt["status"], "pass")  # the readback verified the publication
+
+    def test_an_answer_with_no_release_id_is_judged_like_a_read(self):
+        # An answer to the update sent to this release's ID that names no release ID does not acknowledge the write,
+        # but it answers for no other release: its asset list is judged as a read's. One that lists an asset the
+        # draft receipt does not record ends the run unknown with no revert, as the same answer with its ID does.
+        original = self.publisher.GitHub.update_release
+        for label, keep, outcome in (("no ID", False, "unknown"), ("its ID", True, "applied")):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+
+                def answer(instance, released, payload, keep=keep):
+                    stored = original(instance, released, payload)
+                    if payload.get("draft") is not False:
+                        return stored
+                    return {key: value for key, value in stored.items() if keep or key != "id"} | {
+                        "assets": stored["assets"] + [dict(self.EXTRA)]}
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answer):
+                    receipt, stderr = self.publish(expect=4)
+                self.assertEqual(self.effects(receipt), [("publish", outcome), ("revert-to-draft", "withheld")])
+                self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_BEFORE_REVERT)
+                self.assertIn("GitHub's answer to the update shows assets that differ from the draft receipt", stderr)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_an_answer_with_no_release_id_that_contradicts_a_fact_ends_unknown(self):
+        # Every other fact of an answer that names no release ID is judged as a read's: one with no asset list, one
+        # that shows another tag or target, and one that shows a prerelease or a draft each end the run unknown
+        # (the write is not acknowledged), where today's readback alone would pass it.
+        original = self.publisher.GitHub.update_release
+        cases = (("no asset list", lambda stored: {k: v for k, v in stored.items() if k != "assets"},
+                  "shows no complete asset list", self.publisher.CONFIRM_BEFORE_REVERT),
+                 ("another tag", lambda stored: stored | {"tag_name": "v0.0.0"}, "names another tag",
+                  self.publisher.PUBLISH_ANSWER_MOVED),
+                 ("another target", lambda stored: stored | {"target_commitish": "0" * 39 + "1"},
+                  "targets another commit", self.publisher.PUBLISH_ANSWER_MOVED),
+                 ("a prerelease", lambda stored: stored | {"prerelease": True}, "is a prerelease",
+                  "Reconcile the published release by hand; promotion is withheld."),
+                 ("a draft", lambda stored: stored | {"draft": True}, "is still a draft",
+                  "Reconcile the published release by hand; promotion is withheld."))
+        for label, edit, message, action in cases:
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+
+                def answer(instance, released, payload, edit=edit):
+                    stored = original(instance, released, payload)
+                    if payload.get("draft") is not False:
+                        return stored
+                    return edit({key: value for key, value in stored.items() if key != "id"})
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answer):
+                    receipt, stderr = self.publish(expect=4)
+                self.assertEqual(self.effects(receipt)[0], ("publish", "unknown"))
+                self.assertEqual(receipt["next_action"], action)
+                self.assertIn(message, stderr)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_a_contradiction_in_the_wait_for_the_answers_asset_list_withholds_the_revert(self):
+        # GitHub's answer lists an asset the draft receipt does not record, and the run waits for the asset listing
+        # to show the answer's list. A read in that wait that shows neither the answer's list nor the receipt's ends
+        # the wait, and the reads then disagree three ways: no one read decides, so no revert is sent.
+        self.stub.before["publish"] = lambda stub: stub.add_asset(self.release_id, "unapproved.bin", b"x")
+        listing, seen = self.publisher.GitHub.release_assets, []
+
+        def third(instance, released):
+            assets = listing(instance, released)
+            if "publish" in self.stub.calls and not seen:
+                seen.append(True)
+                return assets + [dict(self.EXTRA, id=999998, name="another.bin")]
+            return assets
+        with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", third):
+            receipt, stderr = self.publish(expect=4)
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
+        self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_BEFORE_REVERT)
+        self.assertIn("shows neither GitHub's answer's asset list nor the draft receipt's", stderr)
+        self.assertEqual(self.stub.count("unpublish"), 0)
+        self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+
+    def test_a_lost_answer_with_no_release_id_still_returns_a_changed_release_to_draft(self):
+        # The ID decides only whether the write is acknowledged: an answer that names none is no record of another
+        # release, so it withholds no revert, and the same change on two reads returns the release to draft.
+        with self.changes_assets_on_publication({"id": None}):
+            receipt, _ = self.publish(expect=3)
+        self.assertEqual((receipt["status"], self.effects(receipt)),
+                         ("fail", [("publish", "unknown"), ("revert-to-draft", "applied")]))
+        self.assertIn("GitHub did not acknowledge this run's request to publish the release", receipt["next_action"])
+
+    def test_a_publication_poll_stops_at_a_prerelease_read(self):
+        # Each publication poll waits for the release's state, and stops at the first read that shows any other fact
+        # its judge refuses: a read that shows the release as a prerelease, still a draft, is not replaced by a
+        # later read that shows it published and not a prerelease.
+        # At the endpoint the draft read decides first (unknown); in the listing, the state that disagrees (fail).
+        for method, expect in (("release", 4), ("releases_for_tag", 3)):
+            with self.subTest(method):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                original, seen = getattr(self.publisher.GitHub, method), []
+
+                def read(instance, key, original=original, seen=seen):
+                    value = original(instance, key)
+                    if "publish" not in self.stub.calls or seen:
+                        return value
+                    seen.append(True)
+                    marked = {"draft": True, "prerelease": True}
+                    if isinstance(value, list):
+                        return [record | marked if record.get("id") == self.release_id else record
+                                for record in value]
+                    return value | marked
+                with unittest.mock.patch.object(self.publisher.GitHub, method, read):
+                    receipt, _ = self.publish(expect=expect)
+                self.assertNotEqual(receipt["status"], "pass")
+                self.assertEqual(self.effects(receipt), [("publish", "applied")])
+                self.assertEqual(self.stub.count("publish"), 1)
+
+    def test_a_second_signal_while_the_outcome_is_recorded_still_writes_the_receipt(self):
+        # A first signal interrupts the handler that records a stop; a second arrives in the handler that records the
+        # interruption. The boundary raises once per run, so `finish` runs and the receipt is written.
+        source = Path(self.fixture.publisher_path).read_text().splitlines()
+        marker = "# An interruption while one of the handlers above recorded the outcome"
+        outer = next(number for number, line in enumerate(source, 1) if marker in line) + 1
+        self.assertEqual(source[outer - 1].strip(), "interrupted = True")
+        publisher, delivered = self.publisher, []
+
+        class Interrupting(publisher.Stop):
+            @property
+            def status(self):  # reading it in main's `except Stop` handler is interrupted by a first signal
+                os.kill(os.getpid(), signal.SIGTERM)
+                return "refused"
+
+            @status.setter
+            def status(self, value):
+                pass
+
+        def prepare(*_args, **_kwargs):
+            raise Interrupting("refused", "fixture", None)
+
+        def local(frame, event, arg):
+            if event == "line" and frame.f_lineno == outer and not delivered:
+                delivered.append(outer)
+                os.kill(os.getpid(), signal.SIGINT)
+            return local
+        code = publisher.main.__code__
+        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
+        with unittest.mock.patch.object(publisher, "prepare", prepare):
+            sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
+            try:
+                receipt, _ = self.publish(expect=2)
+            except (KeyboardInterrupt, publisher.Interrupted) as error:
+                self.fail(f"{type(error).__name__} escaped main, and no receipt was written")
+            finally:
+                sys.settrace(None)
+        self.assertEqual(delivered, [outer])
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(receipt["observations"]["result"], "the run was interrupted before any write")
+
+    def test_the_signal_boundary_raises_once_and_never_after_the_outcome_is_decided(self):
+        boundary = self.publisher.Boundary()
+        with self.assertRaises(KeyboardInterrupt):
+            boundary(signal.SIGINT, None)
+        self.assertIsNone(boundary(signal.SIGTERM, None))
+        self.assertIsNone(boundary(signal.SIGINT, None))
+        decided = self.publisher.Boundary()
+        decided.decide()
+        self.assertIsNone(decided(signal.SIGTERM, None))
 
     def test_a_stale_asset_read_after_publication_sends_no_revert(self):
         # The first asset listing after publication omits an asset that the release still holds. A second read before
@@ -3098,6 +3434,29 @@ class PublishTest(PublisherCase):
                                          *sum((["--receipt", path] for path in paths), []))
         self.assertEqual(status, 2)
         self.assertIn("the publication receipt binds no release_id", stderr)
+
+    def test_check_refuses_every_receipt_identity_that_a_write_path_refuses(self):
+        # Each identity field an operation reads from a receipt (`IDENTITY_CORRUPTIONS`, which the class check holds
+        # to the fields the code reads) is validated as the receipt loads: `check` refuses each corruption, before any
+        # request, and the operation refuses it with no write.
+        publication, _ = self.publish()
+        draft = json.loads(Path(self.draft).read_text())
+        for (kind, field), corruptions in IDENTITY_CORRUPTIONS.items():
+            for index, corrupt in enumerate(corruptions):
+                with self.subTest(kind=kind, field=field, index=index):
+                    receipt = json.loads(json.dumps(draft if kind == "draft" else publication))
+                    receipt["identities"][field] = corrupt(receipt["identities"].get(field))
+                    path = self.save(receipt, f"{kind}-{field}-{index}.json")
+                    if kind == "draft":
+                        operation, paths = "publish", self.publish_receipts(path)
+                    else:
+                        operation, paths = "promote", [path, self.receipt("public-download"),
+                                                       self.receipt("route", route="account_zip"),
+                                                       self.receipt("route", route="catalog")]
+                    status, _, stderr = self.run_cli("check", "--operation", operation, *self.common()[6:],
+                                                     *sum((["--receipt", path] for path in paths), []))
+                    self.assertEqual(status, 2, stderr)
+                    self.assertIn(f"the {kind} receipt", stderr)
 
     def test_an_asset_change_is_empty_only_for_a_read_that_shows_no_difference(self):
         # Containment reverts only when a read's assets fact stops the pass, and keys the revert by `asset_change`.
@@ -4237,7 +4596,9 @@ class PublishTest(PublisherCase):
         self.assertEqual(receipt["status"], "unknown")
         self.assertRegex(stderr, f"release {self.release_id} targets another commit than the candidate")
         self.assertEqual(receipt["next_action"], self.publisher.PUBLISH_READBACK_MOVED)
-        self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+        # The answer names no release and shows no asset list; judged as a read of this release, it withholds the
+        # revert.
+        self.assertEqual(self.effects(receipt), [("publish", "unknown"), ("revert-to-draft", "withheld")])
         self.assertEqual(self.stub.count("unpublish"), 0)
 
     def test_a_draft_marked_prerelease_during_its_publication_fails_it(self):

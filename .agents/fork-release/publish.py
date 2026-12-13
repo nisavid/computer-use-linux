@@ -135,6 +135,23 @@ class Interrupted(BaseException):
     """The run received SIGTERM (an Actions cancellation or timeout)."""
 
 
+class Boundary:
+    """The run's signal boundary, the handler for SIGTERM and SIGINT: it raises at most once per run, and never once
+    the outcome is decided, so that the one exception it raises reaches the handler that records the interruption and
+    no second signal can keep `finish` from writing the receipt."""
+
+    def __init__(self):
+        self.open = True
+
+    def __call__(self, signum, frame):
+        if self.open:
+            self.open = False
+            raise Interrupted() if signum == signal.SIGTERM else KeyboardInterrupt()
+
+    def decide(self):
+        self.open = False
+
+
 
 
 def now():
@@ -478,7 +495,8 @@ STAGE_AGAIN = "Run stage again and publish with the draft receipt it writes."
 
 def require_identities(kind, identities, manifest):
     """Refuse a publisher receipt whose identities the operation that takes it cannot use, so that `check` refuses it
-    too. The operation still compares them with what it reads."""
+    too: each field an operation reads through `receipt_identities`, validated as that operation would. The operation
+    still compares them with what it reads."""
     if kind in ("draft", "publication"):
         require(api_id(identities.get("release_id")) is not None, f"the {kind} receipt binds no release_id",
                 STAGE_AGAIN if kind == "draft" else None)
@@ -488,6 +506,18 @@ def require_identities(kind, identities, manifest):
                 "the draft receipt binds no assets", STAGE_AGAIN)
         require(sorted(repr(asset.get("name")) for asset in receipted) == sorted(map(repr, expected_assets(manifest))),
                 "the draft receipt does not bind each approved asset once", STAGE_AGAIN)
+        require(asset_keys(receipted) is not None, "the draft receipt binds an asset without a valid ID", STAGE_AGAIN)
+    # A draft receipt records no tag when staging saw none; a publication receipt records the tag it published.
+    tag = identities.get("tag") if kind == "draft" else identities if kind == "publication" else None
+    if tag is not None:
+        require(isinstance(tag, dict) and tag_identity_valid(tag.get("tag_object"), tag.get("tag_object_type")),
+                f"the {kind} receipt records no valid tag identity", STAGE_AGAIN if kind == "draft" else None)
+
+
+def receipt_identities(ctx, kind):
+    """The identities of the passing `kind` receipt the run loaded: the one way an operation reads them, so that each
+    field it reads is one `require_identities` validated (and `check` refuses what the operation would)."""
+    return ctx.receipts[(kind, None)]["identities"]
 
 
 def load_receipts(blobs, operation, digest, manifest):
@@ -762,24 +792,69 @@ class GitHub:
         return status, payload
 
 
-def readback(read, settled, stop=None):
-    """Read until `settled(value)`, or `stop(value)`, or the attempts run out; return the last value. Reads only."""
+def readback(read, settled, judge):
+    """The one poll: read until a read settles what the poll waits for (`settled`), or shows a fact that `judge`
+    refuses, or the attempts run out; return the last read. `judge`, built by a `judge_*` factory, checks what the
+    caller checks in the read it returns, apart from what `settled` waits for, so that no later read replaces one that
+    showed a refused fact. A read that shows nothing (None) neither settles a poll nor stops it. Reads only."""
     value = read()
     for _ in range(READBACK_ATTEMPTS - 1):
-        if settled(value) or (stop is not None and stop(value)):
+        if settled(value) or (value is not None and problem_of(lambda: judge(value)) is not None):
             break
         time.sleep(READBACK_DELAY)
         value = read()
     return value
 
 
-def stop_when_moved(manifest, release_id, records=lambda value: [value] if isinstance(value, dict) else [], agree=None):
-    """The readback rule (Publisher, in docs/agents/release-unit.md) as a `readback` stop: a read whose records
-    (`records(value)`) include one that no longer reads as this run's release ends the poll; one with none does not.
-    Given `agree` (the expected `asset_keys`), so does a record of this release whose asset list differs (the asset
-    agreement rule)."""
-    return lambda value: not all(still_ours(record, manifest, release_id) and (
-        agree is None or asset_keys(record.get("assets")) == agree) for record in records(value))
+def judge_records(manifest, release_id, records=lambda value: [value] if isinstance(value, dict) else [],
+                  agree=None, facts=True):
+    """A poll's judge of the release's records (`records(value)`): each must still read as this run's release (the
+    readback rule, in docs/agents/release-unit.md) and, with `facts`, pass every fact `check_release` judges apart
+    from the state the poll waits for; given `agree` (the expected `asset_keys`), each record of this release must carry
+    that asset list (the asset agreement rule)."""
+    def judge(value):
+        for record in records(value):
+            require(still_ours(record, manifest, release_id), str(moved_reason(record, manifest, release_id)))
+            if facts:
+                check_release(record, manifest, None, release_id)
+            require(agree is None or asset_keys(record.get("assets")) == agree, "another asset list")
+    return judge
+
+
+def judge_tag(manifest):
+    """A poll's judge of the tag, which it waits for to exist: it must peel to the candidate."""
+    return lambda current: require_tag_at_candidate(manifest, current)
+
+
+def judge_one_release(tag):
+    """A poll's judge of the releases listing after a draft creation whose answer was lost: at most one names the
+    tag."""
+    def judge(listed):
+        ids = [item.get("id") for item in listed]
+        if len(ids) > 1:
+            raise Stop("fail", f"the releases naming {tag} are {ids}: a competing writer created another",
+                       "Reconcile the competing releases (Publisher, Recover, in docs/agents/release-unit.md); stage "
+                       "refuses until exactly one draft names the tag.")
+    return judge
+
+
+def judge_asset_lists(*expected):
+    """A poll's judge of the asset listing's `asset_keys` while it waits for one of the `expected` lists: a read that
+    shows another list disagrees with each of them (the asset agreement rule)."""
+    return lambda shown: require(shown in expected, "the asset listing shows neither GitHub's answer's asset list nor "
+                                 "the draft receipt's")
+
+
+def judge_uploads(uncertain):
+    """The upload gate, and a poll's judge of the asset listing: no asset whose upload had an unknown outcome
+    (`uncertain`, by name) may be listed more than once, since which of its listings that upload wrote is unknown."""
+    def judge(listed):
+        names = [asset.get("name") for asset in listed]
+        twice = sorted(name for name in uncertain if names.count(name) > 1)
+        if twice:
+            refuse(f"the release lists {twice[0]!r}, whose upload had an unknown outcome, more than once",
+                   RECONCILE_ASSET)
+    return judge
 
 
 def asset_keys(assets):
@@ -791,10 +866,19 @@ def asset_keys(assets):
     return sorted(repr((asset.get("id"), asset.get("name"))) for asset in assets)
 
 
-def resolve(read, settled, message, next_action, stop: typing.Callable[..., Stop] = Stop):
+def answer_record(answer, release_id):
+    """GitHub's answer to an update sent to release `release_id`'s own URL, as that release's record, and whether it
+    acknowledges the write. The ID decides only that: an answer that names no valid release ID does not show the
+    write applied, but it answers for no other release, so every other fact of it, its asset list included, is judged
+    as a read of this release is."""
+    acknowledged = api_id(answer.get("id")) is not None
+    return (answer if acknowledged else {**answer, "id": release_id}), acknowledged
+
+
+def resolve(read, settled, judge, message, next_action, stop: typing.Callable[..., Stop] = Stop):
     """Read back an unknown write; a failed read leaves the outcome unknown, never fail or refused."""
     try:
-        return readback(read, settled)
+        return readback(read, settled, judge)
     except (ApiError, Stop) as error:
         raise stop("unknown", f"{message}, and reading it back failed: {error}", next_action,
                    getattr(error, "detail", None)) from None
@@ -1135,7 +1219,9 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     (`settle`), a read that can lag the write is read back until it shows it: the endpoint until it shows the release
     published, the listing until it shows the endpoint's state, and the tag until it exists. `contain`, when given, is
     called with the pass so far (the assets and the endpoint) before the listing and tag reads, which can wait.
-    `agree`, the expected `asset_keys`, also stops those polls at a record whose asset list differs.
+    The release polls stop at the first record that `judge_records` refuses: one that no longer reads as this run's
+    release, fails another fact `check_release` judges, or, given `agree` (the expected `asset_keys`), carries another
+    asset list.
     """
     tag = tag_name(manifest)
     assets = public = current = UNREAD
@@ -1146,7 +1232,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     if settle:
         endpoint = attempt(lambda: readback(lambda: gh.release(release_id),
                                             lambda value: value is not None and value.get("draft") is False,
-                                            stop_when_moved(manifest, release_id, agree=agree)))
+                                            judge_records(manifest, release_id, agree=agree)))
     else:
         endpoint = attempt(lambda: gh.release(release_id))
     if contain is not None:
@@ -1154,12 +1240,12 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     if settle and not isinstance(endpoint, Failed):
         listing = attempt(lambda: readback(lambda: gh.releases_for_tag(tag), lambda listed: any(
             release.get("id") == release_id and release_state(release) == release_state(endpoint)
-            for release in listed), stop_when_moved(manifest, release_id, lambda listed: listed, agree)))
+            for release in listed), judge_records(manifest, release_id, lambda listed: listed, agree)))
     else:
         listing = attempt(lambda: gh.releases_for_tag(tag))
     if not records_only:
-        current = attempt(lambda: readback(lambda: gh.tag(tag), lambda value: value is not None) if settle
-                          else gh.tag(tag))
+        current = attempt(lambda: readback(lambda: gh.tag(tag), lambda value: value is not None, judge_tag(manifest))
+                          if settle else gh.tag(tag))
     return Snapshot(assets, public, endpoint, listing, current)
 
 
@@ -1435,18 +1521,18 @@ def stage(ctx, record, gh, args):
                 raise Stop("fail", f"GitHub's answer to draft creation shows that {stop}", stop.next_action) from None
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
-            found = resolve(lambda: gh.releases_for_tag(tag), lambda value: len(value) > 0,
+            found = resolve(lambda: gh.releases_for_tag(tag), lambda value: len(value) > 0, judge_one_release(tag),
                             f"draft creation for {tag} has an unknown outcome", readback_action("stage"))
             if not found:
                 raise Stop("unknown", f"draft creation for {tag} has an unknown outcome, and no release is visible",
                            readback_action("stage")) from None
-            if len(found) > 1:
-                # Which one this run created is unknown, and a later listing that shows one is no proof of the other's
-                # absence.
-                raise Stop("fail", f"draft creation for {tag} has an unknown outcome, and the releases naming {tag} "
-                           f"are {[item['id'] for item in found]}: a competing writer created another",
-                           "Reconcile the competing releases (Publisher, Recover, in docs/agents/release-unit.md); "
-                           "stage refuses until exactly one draft names the tag.") from None
+            # Which one this run created is unknown, and a later listing that shows one is no proof of the other's
+            # absence.
+            try:
+                judge_one_release(tag)(found)
+            except Stop as competing:
+                raise Stop("fail", f"draft creation for {tag} has an unknown outcome, and {competing}",
+                           competing.next_action) from None
             created = found[0]
             record.effect("create-draft-readback", release_id=created["id"], outcome="visible")
         except ApiError as error:
@@ -1457,7 +1543,8 @@ def stage(ctx, record, gh, args):
         # Both sources validated the ID: the create answer just above, and the listing, which refuses a release
         # without a numeric ID.
         created_id = api_id(created.get("id"))
-        settled = readback(lambda: gh.releases_for_tag(tag), lambda value: len(value) >= 1)
+        settled = readback(lambda: gh.releases_for_tag(tag), lambda value: len(value) >= 1,
+                           judge_records(manifest, created_id, lambda listed: listed))
         ids = [item.get("id") for item in settled]
         if not ids:
             # The listing may lag the write; an empty one shows no competitor, only that the draft is not visible yet.
@@ -1478,10 +1565,22 @@ def stage(ctx, record, gh, args):
     if failed:
         raise failed[0]
     record.observations["assets_before"] = sorted(present)
-    expected = expected_assets(manifest)
+    expected, uncertain = expected_assets(manifest), set()
+
+    def upload_stop(status, message, action, detail=None):
+        """A stop after an upload, its next action chosen from one read of the release by its ID."""
+        current = attempt(lambda: gh.release(release_id))
+        note, reads = also_failed([current.error]) if isinstance(current, Failed) else "", [current]
+        reads = reads if isinstance(current, dict) else []
+        return Stop(status, message + note, staging_action(reads, manifest, release_id, action), detail)
     for name in missing:
+        listed = gh.release_assets(release_id)
+        try:  # no upload follows an upload with an unknown outcome whose asset is listed twice (the upload gate)
+            judge_uploads(uncertain)(listed)
+        except Stop as twice:
+            raise upload_stop("fail", str(twice), twice.next_action) from None
         # An asset of this name that a competing writer uploaded meanwhile is left alone; the final pass judges it.
-        if any(asset.get("name") == name for asset in gh.release_assets(release_id)):
+        if any(asset.get("name") == name for asset in listed):
             record.effect("upload", name=name, outcome="present-before-write")
             continue
         data = (unit / name).read_bytes()
@@ -1507,27 +1606,29 @@ def stage(ctx, record, gh, args):
             entry["outcome"] = "applied"
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
-            unknown = f"the upload of {name} has an unknown outcome"
-
-            def upload_stop(status, message, action, detail=None):
-                """A stop after this upload, its next action chosen from one read of the release by its ID."""
-                current = attempt(lambda: gh.release(release_id))
-                note, reads = also_failed([current.error]) if isinstance(current, Failed) else "", [current]
-                reads = reads if isinstance(current, dict) else []
-                return Stop(status, message + note, staging_action(reads, manifest, release_id, action), detail)
+            unknown, again = f"the upload of {name} has an unknown outcome", ("Read the draft's assets back before any "
+                                                                               "further write.")
+            uncertain.add(name)
             assets = resolve(lambda: gh.release_assets(release_id),
                              lambda value: any(asset.get("name") == name and asset.get("state") == "uploaded"
-                                               for asset in value),
-                             unknown, "Read the draft's assets back before any further write.", upload_stop)
+                                               for asset in value), judge_uploads(uncertain), unknown, again,
+                             upload_stop)
             visible = [asset for asset in assets if asset.get("name") == name]
             if not visible:
                 raise upload_stop("unknown", f"{unknown} and the asset is not visible",
                                   "Read the draft's assets back again. If the draft holds an asset under a name "
                                   "the manifest does not approve, reconcile its assets by hand before staging again; "
                                   "otherwise stage again only once the asset's absence is confirmed.") from None
+            try:
+                judge_uploads(uncertain)(assets)
+            except Stop as twice:
+                raise upload_stop("fail", str(twice), twice.next_action) from None
             # Judge the visible asset before any further write: a name alone does not show its state or bytes.
-            reason = resolve(lambda: verify_asset(gh, visible[0], expected[name]), lambda value: True, unknown,
-                             "Read the draft's assets back before any further write.", upload_stop)
+            try:
+                reason = verify_asset(gh, visible[0], expected[name])
+            except (ApiError, Stop) as failed_read:
+                raise upload_stop("unknown", f"{unknown}, and reading it back failed: {failed_read}", again,
+                                  getattr(failed_read, "detail", None)) from None
             if reason is not None:
                 raise upload_stop("fail", f"{unknown}, and the visible asset (ID {visible[0]['id']}) differs from the "
                                   f"manifest: {reason}", RECONCILE_ASSET, repr(describe_asset(visible[0]))) from None
@@ -1565,7 +1666,7 @@ def stage(ctx, record, gh, args):
 def publish(ctx, record, gh, args):
     manifest = ctx.manifest
     tag, candidate = tag_name(manifest), manifest["candidate_commit"]
-    draft = ctx.receipts[("draft", None)]["identities"]
+    draft = receipt_identities(ctx, "draft")
     release_id, receipted = draft["release_id"], draft["assets"]  # their shape is checked as the receipt loads
     record.identities["release_id"] = release_id
     record.limitations += [
@@ -1616,26 +1717,32 @@ def publish(ctx, record, gh, args):
                    "Reconcile the tag, then run stage again so that a new draft receipt records it.")
         entry = record.write("publish", release_id=release_id)
         try:
-            answer = gh.update_release(release_id, {"draft": False, "make_latest": "false"})
-            if api_id(answer.get("id")) is None:
-                # As for the create answer: an answer that names no release does not show the write applied.
+            answer, acknowledged = answer_record(
+                gh.update_release(release_id, {"draft": False, "make_latest": "false"}), release_id)
+            if not acknowledged:
+                # An answer that names no release does not show the write applied; it is still judged below.
                 raise UnknownOutcome("PATCH releases returned no valid release ID")
             entry["outcome"] = "applied"
         except UnknownOutcome as error:
-            answer = None
             entry.update(outcome="unknown", error=str(error))
         except ApiError as error:
             entry.update(outcome="rejected", error=str(error))
             raise Stop("refused", f"the provider rejected publication: {error}",
                        "Read the release back and reconcile before publishing again.", error.detail) from None
+    answered, waited = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None, None
+    if answered not in (None, asset_keys(receipted)):
+        # GitHub's answer shows assets other than the draft receipt's: read the listing back until it shows them too,
+        # or until a read shows neither list, which `contain_publication` then judges.
+        shown = attempt(lambda: readback(lambda: asset_keys(gh.release_assets(release_id)),
+                                         lambda value: value == answered,
+                                         judge_asset_lists(answered, asset_keys(receipted))))
+        waited = None if isinstance(shown, Failed) else problem_of(
+            lambda: judge_asset_lists(answered, asset_keys(receipted))(shown))
+
     def contain(partial):
         contain_publication(gh, record, manifest, release_id, partial, snapshot_problems(
             partial, manifest, release_id, "publish", draft=False, receipted=receipted), entry["outcome"], receipted,
-            answer)
-    answered = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None
-    if answered not in (None, asset_keys(receipted)):
-        # GitHub's answer shows assets other than the draft receipt's: read the listing back until it shows them too.
-        attempt(lambda: readback(lambda: asset_keys(gh.release_assets(release_id)), lambda shown: shown == answered))
+            answer, waited)
     final = release_snapshot(gh, manifest, release_id, settle=True, contain=contain, agree=asset_keys(receipted))
     problems = snapshot_problems(final, manifest, release_id, "publish", draft=False, receipted=receipted,
                                  tag=tag_recorded(tag, draft.get("tag"), "draft"), agree=True)
@@ -1659,7 +1766,7 @@ def publish(ctx, record, gh, args):
     return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
 
 
-def contain_publication(gh, record, manifest, release_id, partial, problems, outcome, receipted, answer):
+def contain_publication(gh, record, manifest, release_id, partial, problems, outcome, receipted, answer, waited):
     """Decide containment from the first part of publish's readback pass: the assets and the endpoint.
 
     It runs before the listing and tag reads, which can wait for a lagging read, so that a changed release is returned
@@ -1667,7 +1774,9 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
     assets are read by release ID. It never ends the run on a failed read, which would leave the listing and the tag
     unread: a failed read of the assets or of the release's endpoint is left to `classify_publication`, which judges it
     with the whole pass, so that it hides no contradiction that another read confirms. `outcome` is the publication
-    write's (`already-published` on a verify-only rerun), and `answer` GitHub's answer to it (None without one).
+    write's (`already-published` on a verify-only rerun), `answer` GitHub's answer to it (None without one), and
+    `waited` the refusal of a read in the wait for the answer's asset list that showed neither that list nor the
+    draft receipt's (None for none).
     """
     already = outcome == "already-published"
     endpoint, assets = partial.endpoint, problems.get("assets")
@@ -1708,6 +1817,9 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
             if isinstance(read, dict) and not still_ours(read, manifest, release_id):
                 withhold_revert(record, manifest, release_id, why, assets.detail, read,
                                 "a record of it this run read no longer shows this run's publication", kind)
+        if waited is not None:  # the run's reads of the assets disagree: no one read decides
+            withhold_revert(record, manifest, release_id, why, assets.detail, endpoint, str(waited),
+                            "confirm-before-revert")
         return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, assets.detail,
                         asset_change(partial, receipted), outcome == "unknown")
 
@@ -1722,17 +1834,17 @@ def classify_publication(record, manifest, release_id, final, problems, outcome,
     tell a stale read of the draft from a real return to draft, whatever the listing or the answer shows; an endpoint
     whose read failed decides nothing, and a fact that another read, or the answer, confirmed to be wrong is reported
     before that failed read. Then the answer's other contradictions, and every other fact. After a write, a fact that
-    contradicts it is a failure (unknown when the write's outcome is unknown); on a verify-only rerun, a refusal.
+    contradicts it is a failure (unknown when the write's outcome is unknown, as when the answer names no release
+    ID); on a verify-only rerun, a refusal.
     """
     already = outcome == "already-published"
     failed = "refused" if already else "fail"
     order = ("assets", "endpoint", "listing", "tag", "agreement")
-    note = failed_reads(problems, order)
-    require_ours(manifest, release_id, answer, "publish-answer", failed,
+    note, unacknowledged = failed_reads(problems, order), "unknown" if outcome == "unknown" else failed
+    require_ours(manifest, release_id, answer, "publish-answer", unacknowledged,
                  "after publication, GitHub's answer to the update", note)
     for read in release_reads(final, release_id):
-        require_ours(manifest, release_id, read, "publish-readback", "unknown" if outcome == "unknown" else failed,
-                     "after publication", note)
+        require_ours(manifest, release_id, read, "publish-readback", unacknowledged, "after publication", note)
     endpoint, status = final.endpoint, failed
     readable = not isinstance(endpoint, Failed)
     if readable and release_state(endpoint) != "published":
@@ -1742,7 +1854,7 @@ def classify_publication(record, manifest, release_id, final, problems, outcome,
     answered = None if answer is None else problem_of(lambda: check_release(answer, manifest,
                                                                             False if readable else None, release_id))
     if answered is not None:
-        conclude(manifest, release_id, answer, "answer-wrong", failed,
+        conclude(manifest, release_id, answer, "answer-wrong", unacknowledged,
                  f"after publication: GitHub's answer to the update shows that {answered}", note)
     if readable:
         found = first_contradiction(problems, order)
@@ -1926,14 +2038,15 @@ def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, 
         withhold_revert(record, manifest, release_id, why, detail, current)
     entry, moved, answer = record.write("revert-to-draft", release_id=release_id), False, None
     try:
-        answer = gh.update_release(release_id, {"draft": True})
-        # As for the publication answer: only an answer that names this release as a draft acknowledges the revert.
-        if api_id(answer.get("id")) is None:
-            raise UnknownOutcome("PATCH releases returned no valid release ID")
+        answer, acknowledged = answer_record(gh.update_release(release_id, {"draft": True}), release_id)
+        # As for the publication answer: only an answer that names this release as a draft acknowledges the revert,
+        # and one that names no release ID is judged all the same.
         moved = not still_ours(answer, manifest, release_id)
         if moved:
             entry.update(outcome="unknown", error="GitHub's answer to the revert shows a release that no longer reads "
                          "as this run's publication")
+        elif not acknowledged:
+            entry.update(outcome="unknown", error="PATCH releases returned no valid release ID")
         elif answer.get("draft") is not True:
             entry.update(outcome="unknown", error="GitHub's answer to the revert does not show a draft")
         else:
@@ -1953,7 +2066,7 @@ def return_to_draft(gh, record, manifest, release_id, receipted, endpoint, why, 
                  "revert", detail=detail)
     try:
         observed = readback(lambda: gh.release(release_id), lambda value: value and value.get("draft") is True,
-                            stop_when_moved(manifest, release_id))
+                            judge_records(manifest, release_id, facts=False))
     except (KeyboardInterrupt, Interrupted):
         observed = UNREAD
     except ApiError as error:
@@ -2096,7 +2209,7 @@ def promote(ctx, record, gh, args):
     expected_pre = None if preimage == "absent" else preimage
     tag, full_version = tag_name(manifest), manifest["allocation"]["full_version"]
     catalog = manifest["catalog"]
-    release_id = ctx.receipts[("publication", None)]["identities"]["release_id"]
+    release_id = receipt_identities(ctx, "publication")["release_id"]
     record.identities.update({"ref": STABLE_REF, "authorized_preimage": expected_pre,
                               "catalog_commit": catalog["commit"], "catalog_tree": catalog["tree"],
                               "release_id": release_id})
@@ -2107,9 +2220,9 @@ def promote(ctx, record, gh, args):
 
     observed_tag = check_tag(gh, manifest, record.observations)
     require(observed_tag is not None, f"tag {tag} does not exist; publish first")
-    published = ctx.receipts[("publication", None)]["identities"]
-    require_recorded_tag(tag, observed_tag, {key: published.get(key) for key in ("tag_object", "tag_object_type")},
-                         "publication")
+    published = receipt_identities(ctx, "publication")
+    require_recorded_tag(tag, observed_tag, {"tag_object": published["tag_object"],
+                                             "tag_object_type": published["tag_object_type"]}, "publication")
     reconcile_tag = "Reconcile the tag with the receipts; the publisher never moves or replaces a tag."
 
     def promoted(problem_tag):
@@ -2472,14 +2585,8 @@ def main(argv=None):
     record = Record(args.command, operation.kind, args)
     message = detail = None
     status, next_action, interrupted = "unknown", None, False  # every path below sets the outcome
-    decided = False  # set once the outcome is decided
-
-    def interrupt(signum, frame):
-        # SIGTERM and SIGINT stop the run until its outcome is decided; from then on they change nothing.
-        if not decided:
-            raise Interrupted() if signum == signal.SIGTERM else KeyboardInterrupt()
-
-    handlers = {signum: signal.signal(signum, interrupt) for signum in (signal.SIGTERM, signal.SIGINT)}
+    boundary = Boundary()  # SIGTERM and SIGINT stop the run once, until its outcome is decided
+    handlers = {signum: signal.signal(signum, boundary) for signum in (signal.SIGTERM, signal.SIGINT)}
     try:
         try:
             # Cleanup runs inside the interruption boundary: a signal during it still ends in a receipt.
@@ -2509,14 +2616,13 @@ def main(argv=None):
             message = f"the run stopped on an unexpected {type(error).__name__}"
             detail = str(error)
             next_action = readback_action(args.command)
+        boundary.decide()  # a signal before this raises here, inside the boundary
     except (KeyboardInterrupt, Interrupted):
         # An interruption while one of the handlers above recorded the outcome: the run ends interrupted.
         interrupted = True
-    finally:
-        # From here until the receipt is written and reported, a signal changes nothing: the handler returns without
-        # raising, so a cancellation cannot end the run without a receipt or change the outcome it records. No call
-        # or loop comes between the handlers above and this assignment, so no handler can run in between.
-        decided = True
+    # From here until the receipt is written and reported, a signal changes nothing: the boundary has raised its one
+    # exception or was closed, so a cancellation cannot end the run without a receipt or change the outcome it records.
+    boundary.decide()
     if interrupted:
         status = "unknown" if record.wrote else "refused"
         message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
