@@ -136,20 +136,33 @@ class Interrupted(BaseException):
 
 
 class Boundary:
-    """The run's signal boundary, the handler for SIGTERM and SIGINT: it raises at most once per run, and never once
-    the outcome is decided, so that the one exception it raises reaches the handler that records the interruption and
-    no second signal can keep `finish` from writing the receipt."""
+    """The run's signal boundary, the handler for SIGTERM and SIGINT.
+
+    The first signal before the outcome is decided sets `signum`, and it stays set whether or not the exception raised
+    for it reaches a handler (a finalizer or a callback can swallow it): `finish` then never lets the run pass, and
+    `check`, which `Record.write` runs before every write, sends no further write. The boundary raises at
+    most once per run, and never once the outcome is decided, so no second signal can keep `finish` from writing the
+    receipt.
+    """
 
     def __init__(self):
-        self.open = True
+        self.signum, self.decided = None, False
 
     def __call__(self, signum, frame):
-        if self.open:
-            self.open = False
-            raise Interrupted() if signum == signal.SIGTERM else KeyboardInterrupt()
+        if self.signum is None and not self.decided:
+            self.signum = signum
+            raise self.exception()
+
+    def exception(self):
+        return Interrupted() if self.signum == signal.SIGTERM else KeyboardInterrupt()
+
+    def check(self):
+        """Before a write: a signal whose exception was swallowed still stops the run."""
+        if self.signum is not None and not self.decided:
+            raise self.exception()
 
     def decide(self):
-        self.open = False
+        self.decided = True
 
 
 
@@ -1395,6 +1408,7 @@ class Record:
         self.evidence = []
         self.prerequisites = []
         self.limitations = []
+        self.boundary = Boundary()  # main installs it as the run's signal handler
         self.invocation = {
             "operation": operation,
             "repository": REPOSITORY if getattr(args, "repository", None) == REPOSITORY else UNRECOGNIZED,
@@ -1407,7 +1421,8 @@ class Record:
         return entry
 
     def write(self, action, **details):
-        """Record a write before sending it, so an interrupted run still names it."""
+        """Record a write before sending it, so an interrupted run still names it; after a signal, send none."""
+        self.boundary.check()
         return self.effect(action, outcome="sent", **details)
 
     @property
@@ -2585,7 +2600,7 @@ def main(argv=None):
     record = Record(args.command, operation.kind, args)
     message = detail = None
     status, next_action, interrupted = "unknown", None, False  # every path below sets the outcome
-    boundary = Boundary()  # SIGTERM and SIGINT stop the run once, until its outcome is decided
+    boundary = record.boundary  # SIGTERM and SIGINT stop the run, until its outcome is decided
     handlers = {signum: signal.signal(signum, boundary) for signum in (signal.SIGTERM, signal.SIGINT)}
     try:
         try:
@@ -2623,19 +2638,21 @@ def main(argv=None):
     # From here until the receipt is written and reported, a signal changes nothing: the boundary has raised its one
     # exception or was closed, so a cancellation cannot end the run without a receipt or change the outcome it records.
     boundary.decide()
-    if interrupted:
-        status = "unknown" if record.wrote else "refused"
-        message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
-        next_action, detail = readback_action(args.command), None
     try:
-        return finish(args, record, status, next_action, message, detail)
+        return finish(args, record, status, next_action, message, detail, interrupted)
     finally:
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
 
 
-def finish(args, record, status, next_action, message, detail):
-    """Write the run's receipt and report it; return the exit code for its status."""
+def finish(args, record, status, next_action, message, detail, interrupted=False):
+    """Write the run's receipt and report it; return the exit code for its status. A run that caught an interruption
+    ends interrupted, and so does one that would pass after its boundary took a signal whose exception was swallowed;
+    a handler that recorded the interruption keeps its own outcome."""
+    if interrupted or (status == "pass" and record.boundary.signum is not None):
+        status = "unknown" if record.wrote else "refused"
+        message = "the run was interrupted" + (" after a write was sent" if record.wrote else " before any write")
+        next_action, detail = readback_action(args.command), None
     if message:
         record.observations["result"] = message
         # A refusal after this run's first write is a failed operation, not a clean refusal.

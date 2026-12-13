@@ -2605,6 +2605,19 @@ class ClassCheckTest(unittest.TestCase):
         beyond reading the result, and whether a `require_ours` call is reached (a loop over no records)."""
         self.assertEqual(self.code.gate_violations(), [])
 
+    # The judge factories, each of which refuses a fact: a new factory is added here, with its behavior test.
+    JUDGES = {"judge_records", "judge_tag", "judge_one_release", "judge_asset_lists", "judge_uploads"}
+    # Where an interruption may be caught, by function: main records it, and the revert concludes on it.
+    INTERRUPT_HANDLERS = {"main": 2, "return_to_draft": 4}
+
+    def parents(self):
+        """{node: its parent} over the publisher's syntax tree."""
+        parents = {}
+        for node in ast.walk(self.code.tree):
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+        return parents
+
     def calls(self, name):
         """Every call in the publisher of the function or method `name`, with the definition holding it."""
         owner = enclosing(self.code.tree)
@@ -2614,8 +2627,10 @@ class ClassCheckTest(unittest.TestCase):
     def test_every_poll_is_one_readback_that_stops_at_its_judge(self):
         """Polls: `readback` is the only code that waits between reads, its `judge` has no default, and every call of
         `readback` or `resolve` (outside `resolve`'s own) passes a call of a `judge_*` factory, never a lambda, a
-        constant, or nothing. Covered: a hand-written poll, a poll without a judge, and a judge that is not one of
-        the factories. Not covered: which factory a site needs, and what it checks (the behavior tests)."""
+        constant, or nothing; the factories are the pinned `JUDGES`, and each refuses a fact (it calls `require`,
+        `refuse`, `check_release`, or `require_tag_at_candidate`, or raises). Covered: a hand-written poll, a poll
+        without a judge, a judge that is not a pinned factory, and a factory that refuses nothing. Not covered: which
+        factory a site needs, which facts a factory refuses, and the arguments a site gives it (the behavior tests)."""
         self.assertEqual([owner for _, owner in self.calls("sleep")], ["readback"])
         readback = self.code.functions["readback"]
         self.assertEqual(([arg.arg for arg in readback.args.args], readback.args.defaults),
@@ -2628,17 +2643,26 @@ class ClassCheckTest(unittest.TestCase):
                 (keyword.value for keyword in call.keywords if keyword.arg == "judge"), None)
             with self.subTest(owner=owner, line=call.lineno):
                 assert isinstance(judge, ast.Call), ast.dump(call)
-                name = getattr(judge.func, "id", "")
-                self.assertRegex(name, r"^judge_")
-                self.assertIn(name, self.code.functions)
+                self.assertIn(getattr(judge.func, "id", ""), self.JUDGES)
+        self.assertEqual({name for name in self.code.functions if name.startswith("judge_") and "." not in name},
+                         self.JUDGES)
+        for name in sorted(self.JUDGES):
+            refusals = [node for node in ast.walk(self.code.functions[name]) if isinstance(node, ast.Raise) or (
+                isinstance(node, ast.Call) and getattr(node.func, "id", None) in (
+                    "require", "refuse", "check_release", "require_tag_at_candidate"))]
+            with self.subTest(judge=name):
+                self.assertTrue(refusals)
 
     def test_every_answer_to_a_release_update_is_judged_as_that_releases_record(self):
         """GitHub answers: every answer to an update sent to a release's own ID goes straight into `answer_record`,
-        and no name bound from `answer_record` is bound again later in its function, so no answer is dropped before
-        it is judged. Covered: an answer kept outside `answer_record`, and one replaced (for example by None) after
-        it. Not covered: the create and upload answers, whose request names no release, so that an answer with no ID
-        stays a lost answer that the readback replaces; and how each fact is judged (the behavior tests)."""
-        updates = self.calls("update_release")
+        no name bound from `answer_record` is bound again later in its function, every read of the record is the record
+        itself (an argument, or the object of an attribute), and in `publish` the record reaches both judges of the
+        publication, `contain_publication` and `classify_publication`. Covered: an answer kept outside `answer_record`,
+        one replaced (for example by None) after it, and one swapped for another value where a judge is handed it.
+        Not covered: the create and upload answers, whose request names no release, so that an answer with no ID
+        stays a lost answer that the readback replaces; what a judge does with the record it is handed, and a value
+        computed from the record through a call (the behavior tests)."""
+        updates, parents = self.calls("update_release"), self.parents()
         self.assertEqual(sorted(owner for _, owner in updates), ["publish", "return_to_draft"])
         records = {owner: call for call, owner in self.calls("answer_record")}
         for call, owner in updates:
@@ -2652,18 +2676,58 @@ class ClassCheckTest(unittest.TestCase):
                     node.ctx, ast.Store) and node.id in bound and node.lineno > line]
                 self.assertTrue(bound)
                 self.assertEqual(later, [])
+                target = parents[records[owner]].targets[0]
+                target = target.elts[0] if isinstance(target, ast.Tuple) else target
+                assert isinstance(target, ast.Name), ast.dump(target)
+                name = target.id
+                reads = [node for node in ast.walk(function) if isinstance(node, ast.Name) and node.id == name
+                         and isinstance(node.ctx, ast.Load)]
+                self.assertTrue(reads)
+                self.assertEqual([ast.unparse(parents[node]) for node in reads if not (
+                    isinstance(parents[node], ast.Call) and node in parents[node].args
+                    or isinstance(parents[node], ast.Attribute))], [])
+                if owner == "publish":
+                    judges = [call for call in ast.walk(function) if isinstance(call, ast.Call) and getattr(
+                        call.func, "id", None) in ("contain_publication", "classify_publication")]
+                    self.assertEqual(sorted(call.func.id for call in judges),  # type: ignore[attr-defined]
+                                     ["classify_publication", "contain_publication"])
+                    for call in judges:
+                        self.assertIn(name, [getattr(arg, "id", None) for arg in call.args])
 
     def test_the_signal_boundary_is_the_one_place_a_signal_raises(self):
-        """Signal boundary: every handler is installed in `main`, which installs the one `Boundary`, and only
-        `Boundary.__call__` raises `KeyboardInterrupt` or `Interrupted`; the boundary raises once (a behavior test).
-        Covered: another handler, or another raise of a signal's exception. Not covered: where `main` decides."""
+        """Signal boundary: every handler is installed in `main`, which installs the run's `Boundary`; only
+        `Boundary.__call__` and `Boundary.check` raise `KeyboardInterrupt` or `Interrupted`, built in
+        `Boundary.exception`; an interruption is caught only where `INTERRUPT_HANDLERS` pins it; `Record.write` checks
+        the boundary before it records any write; and `finish` reads the boundary's sticky signal. Covered: another
+        handler, another raise of a signal's exception, another catch of one (which could swallow it), a write sent
+        without the check, and an outcome decided without the flag. Not covered: where `main` decides (a behavior test
+        delivers a signal there), a swallow outside the publisher's own code (a finalizer or a library callback, which
+        the sticky flag covers), and a broad handler written as a tuple held in a name."""
         installs = self.calls("signal")
         self.assertEqual({owner for _, owner in installs}, {"main"})
         self.assertIn("boundary", [ast.unparse(call.args[1]) for call, _ in installs if len(call.args) > 1])
         owner = enclosing(self.code.tree)
+        built = {owner[node] for node in ast.walk(self.code.tree) if isinstance(node, ast.Call)
+                 and getattr(node.func, "id", None) in ("KeyboardInterrupt", "Interrupted")}
+        self.assertEqual(built, {"Boundary.exception"})
         raisers = {owner[node] for node in ast.walk(self.code.tree) if isinstance(node, ast.Raise) and node.exc
-                   is not None and re.search(r"\b(KeyboardInterrupt|Interrupted)\b", ast.unparse(node.exc))}
-        self.assertEqual(raisers, {"Boundary.__call__"})
+                   is not None and re.search(r"\b(KeyboardInterrupt|Interrupted)\b|\.exception\(\)",
+                                             ast.unparse(node.exc))}
+        self.assertEqual(raisers, {"Boundary.__call__", "Boundary.check"})
+        catches = {}
+        for node in ast.walk(self.code.tree):
+            if isinstance(node, ast.ExceptHandler) and (node.type is None or re.search(
+                    r"\b(KeyboardInterrupt|Interrupted|BaseException)\b", ast.unparse(node.type))):
+                catches[owner[node]] = catches.get(owner[node], 0) + 1
+        self.assertEqual(catches, self.INTERRUPT_HANDLERS)
+        write = self.code.tree.body[next(index for index, node in enumerate(self.code.tree.body) if isinstance(
+            node, ast.ClassDef) and node.name == "Record")]
+        method = next(node for node in write.body if isinstance(node, ast.FunctionDef) and node.name == "write")
+        first = method.body[1] if isinstance(method.body[0], ast.Expr) and isinstance(
+            method.body[0].value, ast.Constant) else method.body[0]
+        self.assertEqual(ast.unparse(first), "self.boundary.check()")
+        self.assertIn("status == 'pass' and record.boundary.signum is not None",
+                      ast.unparse(self.code.functions["finish"]))
 
     def test_every_receipt_identity_an_operation_reads_is_validated_at_load(self):
         """`check`: operations read receipt identities only through `receipt_identities`, and every field they read
@@ -2700,12 +2764,10 @@ class ClassCheckTest(unittest.TestCase):
 
     def test_every_upload_is_gated_on_the_uploads_whose_outcome_is_unknown(self):
         """Uploads: every `upload_asset` call lies in a loop whose body calls `judge_uploads` earlier, on the listing
-        read before it, so that no upload follows an uncertain upload whose asset is listed twice. Covered: an upload
-        sent without the gate, and the gate moved after it. Not covered: which names the gate is given."""
-        parents = {}
-        for node in ast.walk(self.code.tree):
-            for child in ast.iter_child_nodes(node):
-                parents[child] = node
+        read before it, and every handler of a `try` around that gate ends by raising, so that no upload follows an
+        uncertain upload whose asset is listed twice. Covered: an upload sent without the gate, the gate moved after
+        it, and its refusal swallowed. Not covered: which names and listing the gate is given (the behavior test)."""
+        parents = self.parents()
         uploads = [call for call, _ in self.calls("upload_asset") if isinstance(call.func, ast.Attribute)]
         self.assertTrue(uploads)
         for call in uploads:
@@ -2717,6 +2779,14 @@ class ClassCheckTest(unittest.TestCase):
             with self.subTest(line=call.lineno):
                 self.assertIsInstance(loop, ast.For)
                 self.assertTrue(gates)
+                for gate in gates:
+                    node = gate
+                    while node is not loop:
+                        node, child = parents[node], node
+                        if isinstance(node, ast.Try) and child in node.body:
+                            self.assertTrue(node.handlers)
+                            self.assertEqual([ast.unparse(handler) for handler in node.handlers
+                                              if not isinstance(handler.body[-1], ast.Raise)], [])
 
 
 class PublishTest(PublisherCase):
@@ -2939,14 +3009,93 @@ class PublishTest(PublisherCase):
         self.assertEqual(receipt["observations"]["result"], "the run was interrupted before any write")
 
     def test_the_signal_boundary_raises_once_and_never_after_the_outcome_is_decided(self):
+        # The first signal is sticky: it stays recorded after its one raise, a second signal neither raises nor
+        # replaces it, and every check before a write raises it again until the outcome is decided.
         boundary = self.publisher.Boundary()
         with self.assertRaises(KeyboardInterrupt):
             boundary(signal.SIGINT, None)
         self.assertIsNone(boundary(signal.SIGTERM, None))
         self.assertIsNone(boundary(signal.SIGINT, None))
+        self.assertEqual(boundary.signum, signal.SIGINT)
+        with self.assertRaises(KeyboardInterrupt):
+            boundary.check()
+        boundary.decide()
+        self.assertIsNone(boundary.check())
         decided = self.publisher.Boundary()
         decided.decide()
         self.assertIsNone(decided(signal.SIGTERM, None))
+        self.assertIsNone(decided.signum)
+
+    def test_a_swallowed_signal_ends_the_run_interrupted_and_sends_no_further_write(self):
+        # A finalizer swallows the exception the first signal raises, and a second signal follows. The first signal
+        # stays recorded: no write is sent after it, the run never ends pass, and the second signal changes nothing.
+        class Finalized:
+            def __del__(self):
+                signal.raise_signal(signal.SIGINT)  # the handler runs here, and the finalizer swallows its exception
+                sum(range(10))
+
+        def swallow_then_cancel():
+            Finalized()
+            signal.raise_signal(signal.SIGTERM)
+            sum(range(10))
+        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
+        tag, update = self.publisher.GitHub.tag, self.publisher.GitHub.update_release
+        for label, method, expect, result in (
+                ("before the publication write", "tag", 2, "the run was interrupted before any write"),
+                ("during the publication write", "update_release", 4,
+                 "the run was interrupted after a write was sent")):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                calls = []
+
+                def reading(instance, name, calls=calls):
+                    calls.append(name)
+                    if len(calls) == 2:  # the last read before the publication write
+                        swallow_then_cancel()
+                    return tag(instance, name)
+
+                def publishing(instance, released, payload):
+                    if payload.get("draft") is False:
+                        swallow_then_cancel()
+                    return update(instance, released, payload)
+                patch = (method, reading) if method == "tag" else (method, publishing)
+                with unittest.mock.patch.object(self.publisher.GitHub, *patch):
+                    receipt, _ = self.publish(expect=expect)
+                self.assertEqual(receipt["observations"]["result"], result)
+                self.assertEqual(self.stub.count("publish"), 0 if method == "tag" else 1)
+                self.assertEqual(self.effects(receipt), [] if method == "tag" else [("publish", "applied")])
+
+    def test_a_signal_as_the_outcome_is_decided_changes_nothing(self):
+        # A signal delivered at the first line after main's interruption boundary finds the outcome decided, by the
+        # boundary's close inside it: the run passes as it would have, with its receipt.
+        source = Path(self.fixture.publisher_path).read_text().splitlines()
+        marker = "# From here until the receipt is written and reported"
+        start = next(index for index, line in enumerate(source) if marker in line)
+        after = next(index + 1 for index in range(start, len(source))
+                     if source[index].strip() and not source[index].strip().startswith("#"))
+        self.assertEqual(source[after - 1].strip(), "boundary.decide()")
+        publisher, delivered = self.publisher, []
+
+        def local(frame, event, arg):
+            if event == "line" and frame.f_lineno == after and not delivered:
+                delivered.append(after)
+                os.kill(os.getpid(), signal.SIGINT)
+            return local
+        code = publisher.main.__code__
+        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
+        sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
+        try:
+            receipt, _ = self.publish()
+        except (KeyboardInterrupt, publisher.Interrupted) as error:
+            self.fail(f"{type(error).__name__} escaped main, and no receipt was written")
+        finally:
+            sys.settrace(None)
+        self.assertEqual(delivered, [after])
+        self.assertEqual(receipt["status"], "pass")
 
     def test_a_stale_asset_read_after_publication_sends_no_revert(self):
         # The first asset listing after publication omits an asset that the release still holds. A second read before
@@ -3663,6 +3812,16 @@ class PublishTest(PublisherCase):
                 self.assertIn(f"after returning it to draft: release {self.release_id}{reason}",
                               receipt["observations"]["result"])
                 self.assertNotIn("it is a draft again", receipt["observations"]["result"])
+
+    def test_the_revert_readback_judges_identity_alone(self):
+        # The first read after the revert shows this run's release still published and marked prerelease: a fact the
+        # publication polls stop at, but the revert's poll waits on, since only identity can make the revert reach
+        # another release. A later read shows the draft, so the run fails with the release a draft again.
+        with self.changes_assets_on_publication(), self.shows_once("unpublish", {"draft": False, "prerelease": True}):
+            receipt, stderr = self.publish(expect=3)
+        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("it is a draft again", stderr)
 
     def test_assets_in_the_publication_answer_are_judged_against_the_draft_receipt(self):
         # An asset is added just before the update applies. GitHub's answer lists it; the asset listing lags. The run
@@ -4847,19 +5006,29 @@ class PublishTest(PublisherCase):
         self.assertFalse(self.stub.releases[self.release_id]["draft"])
 
     def test_an_interrupted_revert_ends_unknown_and_names_the_manual_draft(self):
-        self.stub.before["publish"] = lambda stub: self.swap_asset()
+        # Raised directly, and delivered as a signal: a signal that the revert's handler records keeps that handler's
+        # outcome, since only a run that would pass is overridden by the signal the boundary recorded.
         original = self.publisher.GitHub.update_release
+        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
+        for label, interrupt in (("a raise", lambda: (_ for _ in ()).throw(KeyboardInterrupt())),
+                                 ("a signal", lambda: signal.raise_signal(signal.SIGINT))):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                self.stub.before["publish"] = lambda stub: self.swap_asset()
 
-        def interrupted_revert(instance, release_id, payload):
-            if payload.get("draft") is True:
-                raise KeyboardInterrupt()
-            return original(instance, release_id, payload)
-        with unittest.mock.patch.object(self.publisher.GitHub, "update_release", interrupted_revert):
-            receipt, stderr = self.publish(expect=4)
-        self.assertEqual(receipt["status"], "unknown")
-        self.assertRegex(stderr, "interrupted while returning it to draft")
-        self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "sent")])
-        self.assertEqual(receipt["next_action"], self.publisher.MAKE_DRAFT_BY_HAND)
+                def interrupted_revert(instance, release_id, payload, interrupt=interrupt):
+                    if payload.get("draft") is True:
+                        interrupt()
+                    return original(instance, release_id, payload)
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", interrupted_revert):
+                    receipt, stderr = self.publish(expect=4)
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertRegex(stderr, "interrupted while returning it to draft")
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "sent")])
+                self.assertEqual(receipt["next_action"], self.publisher.MAKE_DRAFT_BY_HAND)
 
     def test_an_interrupted_revert_readback_ends_unknown_and_escalates(self):
         original = self.publisher.GitHub.release

@@ -682,7 +682,13 @@ the final pass fails and no fact contradicts the draft, the run ends `unknown`
 with the usual readback next action. An upload counts as applied only when
 GitHub's answer names a complete (`uploaded`) asset with the uploaded name; any
 other answer leaves its outcome unknown for a readback, as a lost answer does,
-and the upload is not resent. The final pass reads the assets before both
+and the upload is not resent. Once an upload's outcome is unknown, no later
+upload is sent while the release lists that asset more than once, since which
+of its listings the upload wrote is unknown: the upload gate checks the
+readback of that upload and the asset listing read before every later upload,
+and the run fails with the next action to reconcile the asset by hand
+(`test_no_upload_follows_an_uncertain_upload_whose_asset_is_listed_twice`).
+The final pass reads the assets before both
 release records, so a draft published while its bytes are verified is not
 recorded as staged: the run refuses, or fails after an upload it made. A rerun
 of a complete stage writes nothing. After a `stage` run whose outcome is
@@ -789,7 +795,9 @@ so the update's outcome is unknown, but it answers the request sent to this
 release's own URL, so every other fact of it is judged as a read of this
 release is: one with no asset list, another tag or target, a prerelease or a
 draft, or an asset list that differs ends the run `unknown`, never `pass`
-(`test_an_answer_with_no_release_id_that_contradicts_a_fact_ends_unknown`).
+(`test_an_answer_with_no_release_id_that_contradicts_a_fact_ends_unknown`),
+unless the asset listing shows the same change on two reads, which returns the
+release to draft and ends the run `fail` (the containment exception above).
 One with the draft receipt's list and no other contradiction passes on the
 readback, and a lost answer is still contained as described below. The answer
 to a revert is judged the same way. The answers to a draft creation and to an
@@ -1052,6 +1060,12 @@ at most once per run and never after the outcome is decided, so a second signal
 while the run records an interruption cannot keep the receipt from being
 written
 (`test_a_second_signal_while_the_outcome_is_recorded_still_writes_the_receipt`).
+The first signal stays recorded whether or not the exception raised for it
+reaches a handler, since a finalizer or a library callback can swallow it: the
+run sends no write after it, and a run that would pass ends interrupted instead
+(`test_a_swallowed_signal_ends_the_run_interrupted_and_sends_no_further_write`).
+An interruption that a handler records keeps that handler's outcome
+(`test_an_interrupted_revert_ends_unknown_and_names_the_manual_draft`).
 A receipt that cannot be written (a full disk,
 for example) is named by the error's type. A run that would pass then exits 3,
 as a failed run does, since its record is missing; any other run exits with its
