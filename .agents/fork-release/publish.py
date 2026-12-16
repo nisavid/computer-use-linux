@@ -1870,7 +1870,7 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
     answered = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None
     shown = {"tag_name": tag_name(manifest), "target_commitish": manifest["candidate_commit"]} | {
         field: value for field, value in answer.items() if value is not None} if isinstance(answer, dict) else None
-    # Only a field the answer carries can show another release: one it omits shows nothing.
+    # In this choice, only a field the answer carries can show another release: one it omits shows nothing.
     if isinstance(answer, dict) and assets is None and answered != asset_keys(receipted) and still_ours(
             shown, manifest, release_id):
         # The run's own asset read agrees with the draft receipt, but the answer does not, or shows no complete asset
