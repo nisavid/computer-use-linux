@@ -695,8 +695,16 @@ upload, and any asset whose provider digest, size, or retrieved bytes differ
 from the manifest. A provider value of another JSON type that Python compares
 equal is not a match: a size must be an integer, so 36049.0 differs from 36049
 (`test_an_asset_size_that_is_not_an_integer_fails_staging`); a release's
-`draft` must be `true` or `false`, and 1 or 0 shows no known state
-(`test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state`); and a
+`draft` must be `true` or `false`, and 1, 0, null, or a missing `draft` shows
+no known state. Before a write, such a record is refused with no write. After
+a publication GitHub acknowledged, the readback fails, naming the state, with
+the next action to read the release back and publish again only once it is
+confirmed to be an unchanged draft
+(`test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state`); after one
+whose outcome is unknown, the containment step's fourth exit, below, ends it
+`unknown` with no revert. A readback after the revert that shows no known state
+ends `unknown` with the make-it-a-draft instruction, naming that state
+(`test_a_revert_readback_in_no_known_state_is_named_by_its_state`). And a
 release record's ID must be an integer
 (`test_a_release_record_whose_id_is_another_json_type_is_another_release`).
 Before each upload it reads the draft's assets again,
@@ -755,7 +763,7 @@ creates a second draft. `observe` lists by tag, so a draft that another writer
 retagged never shows there: read the recorded release ID back by its own
 endpoint, and when that release no longer names the manifest's tag, do not
 change its visibility and escalate rather than wait. Do not run `stage` again
-while the recorded release ID still exists.
+while that retagged release still exists.
 
 `publish` requires that exactly the receipted release names the tag. It reads
 the release at its own endpoint and in the releases listing to decide whether
@@ -996,17 +1004,21 @@ read. Each interruption, and a failed read of the assets, names the usual
 readback next action: read the release, tag, and assets back with `observe`,
 before any further write after an interruption, and then reconcile after a
 failed read. The exception is a failed read of the assets after
-an update whose outcome is unknown while the release still reads as a draft:
-it takes the fourth exit's next action for matching assets, below, with the
+an update whose outcome is unknown while the release still reads as a draft,
+or in no known state: it takes the fourth exit's next action for matching assets, below, with the
 failed read named beside it. All of these hold unless the readback pass
 confirmed a contradiction: that is reported first, with the failed read named
 beside it (a run whose update GitHub acknowledged then ends `fail`), and when
 the read of the release failed while the assets differ from the draft receipt,
 the run names them with that escalation. The fourth is an update whose outcome
 is unknown (its answer lost, or naming no release ID) while the
-release's own endpoint still shows a draft after every readback: it ends
-`unknown` and sends no revert, since that read cannot tell a stale read from an
-update never applied. It still checks the assets against the draft receipt.
+release's own endpoint shows a draft, or no known state, after every
+readback: it ends `unknown` and sends no revert, since neither read shows the
+update applied. A read that shows a draft cannot tell a stale read from an
+update never applied; a `draft` that is not `true` or `false` shows neither a
+draft nor a publication
+(`test_a_draft_flag_that_is_not_a_json_boolean_after_an_unacknowledged_publication_is_unknown`).
+Its message names the state the read shows. It still checks the assets against the draft receipt.
 When they match, or their read fails (named beside it), its next action is to
 read the release back and publish again only once it is confirmed to be an
 unchanged draft. When they differ, its next
@@ -1127,7 +1139,7 @@ it serves is unaffected.
 Only a 4xx answer other than 408 or 429 shows a write rejected
 (`test_only_a_client_error_shows_a_write_rejected`). A write whose
 result is unknown (a transport error, a timeout, any other answer than the
-expected status, a redirect to a location that cannot be parsed, a 2xx
+expected status that is not such a 4xx, a redirect to a location that cannot be parsed, a 2xx
 response with an unreadable body, or a draft creation or
 publication update whose answer names no valid release ID) is never sent again
 in the same run. The publisher reads the destination back: when the effect is
@@ -1151,7 +1163,10 @@ run sends no write after it, and a run that would pass ends interrupted instead
 (`test_a_swallowed_signal_ends_the_run_interrupted_and_sends_no_further_write`).
 The check is the last step before a write's request is handed to the HTTP
 client, or the push to Git; a signal after that counts as in flight: the write
-may have applied, and the run ends `unknown`
+may have applied, and the run ends `unknown` (the in-flight case of
+`test_a_swallowed_signal_ends_the_run_interrupted_and_sends_no_further_write`).
+A signal swallowed before that check stops the write: no request or push is
+sent, and the write stays `sent`
 (`test_a_swallowed_signal_after_the_push_is_recorded_sends_no_push`).
 Every poll checks for that signal before each wait, so a cancelled run does not
 read on until it is killed before its receipt: the run ends as an interruption
@@ -1270,7 +1285,7 @@ effects, procedure revision, and next action) and its message, and `check`
 prints only its result or its refusal message; the local detail of a stop is
 printed only outside Actions. `observe` is local-only: its full observation
 holds provider fields that it has not validated, so in Actions it refuses and
-prints nothing, apart from `--publication-state`, which prints only validated
+prints only its refusal, on standard error, apart from `--publication-state`, which prints only validated
 identifiers (`test_the_full_observation_is_refused_in_actions`). Argument parsing is the one exception: it
 rejects an argument it cannot parse by echoing it before any receipt exists,
 so the workflow passes only arguments its wrapper has validated.

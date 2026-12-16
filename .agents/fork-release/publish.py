@@ -1030,7 +1030,8 @@ def check_release(release, manifest, draft, release_id):
                 "Reconcile the draft: it was staged for another source.")
     elif draft is False:
         require(state == "published",
-                f"release {release_id} for {tag} is {'still a draft' if state == 'a draft' else state}")
+                f"release {release_id} for {tag} is {'still a draft' if state == 'a draft' else state}",
+                CONFIRM_PUBLICATION if state == "in no known state" else None)
 
 
 def describe_asset(asset):
@@ -2022,12 +2023,15 @@ def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=Non
     first: a record that no longer reads as this run's publication, or that was not read (absent, a failed
     read, or `UNREAD`), gets only the escalation and no claim about its state. A kind without a claim (None) is only
     for a record that is not shown to be this run's publication."""
+    # The claims about the release's state follow the record read: a `draft` that is not true or false shows neither.
+    shows = {"a draft": "still reads as a draft", "published": "still reads as published"}.get(
+        release_state(read), f"is {release_state(read)}") if isinstance(read, dict) else None
     claim, action, moved = {
         "first-pass": (None, None, PUBLISH_FIRST_PASS_MOVED),
         "publish-answer": (None, None, PUBLISH_ANSWER_MOVED),
         "publish-readback": (None, None, PUBLISH_READBACK_MOVED),
-        "unconfirmed-changed": (", it still reads as a draft", MAY_BE_PUBLIC, PUBLISH_READBACK_MOVED),
-        "unconfirmed": (" and it still reads as a draft", "Read the release back again; publish again only once it is "
+        "unconfirmed-changed": (f", it {shows}", MAY_BE_PUBLIC, PUBLISH_READBACK_MOVED),
+        "unconfirmed": (f" and it {shows}", "Read the release back again; publish again only once it is "
                         "confirmed to be an unchanged draft.", PUBLISH_READBACK_MOVED),
         "verify-changed": ("", MAKE_DRAFT_BY_HAND, PUBLISH_READBACK_MOVED),
         "still-draft": (f", release {release_id} still reads as a draft at its own endpoint", CONFIRM_PUBLICATION,
@@ -2037,7 +2041,7 @@ def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=Non
         "confirm-before-revert": ("", CONFIRM_BEFORE_REVERT, PUBLISH_READBACK_MOVED),
         "make-draft": ("", MAKE_DRAFT_BY_HAND, PUBLISH_READBACK_MOVED),
         "revert-answer": (None, None, REVERT_ANSWER_MOVED),
-        "still-published": (", the release still reads as published", MAKE_DRAFT_BY_HAND, REVERT_READBACK_MOVED),
+        "still-published": (f", the release {shows}", MAKE_DRAFT_BY_HAND, REVERT_READBACK_MOVED),
         "revert-unknown": (", and a read that shows a draft cannot tell the revert from the release before "
                            "publication", MAKE_DRAFT_BY_HAND, REVERT_READBACK_MOVED),
         "draft-again": ("; it is a draft again", f"Reconcile the draft's assets with the draft receipt {REVERTED}",

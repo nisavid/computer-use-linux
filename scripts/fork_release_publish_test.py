@@ -47,6 +47,7 @@ REAL = builder_tests.REAL
 TAG = f"v{REAL}"
 OWNER_REPO = "nisavid/computer-use-linux"
 TOKEN = "fixture-token"
+MISSING = object()  # a record field left out, as opposed to null
 WORKFLOWS = ROOT / ".github/workflows"
 
 
@@ -3960,38 +3961,104 @@ class PublishTest(PublisherCase):
             self.assertIn("its provider digest differs from sha256:", stderr)
             self.assertIs(self.stub.releases[self.release_id]["draft"], True)
 
-    def test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state(self):
-        # `draft` 1 or 0 compares equal to true or false in Python, but a record that holds it shows no known state:
-        # before publication the run refuses with no write, and after it the readback fails, naming that state.
-        # With the listing showing the same value, the two records agree, and the release check names the state.
+    def malformed_draft(self, value, when, listed=False):
+        """Patch the release reads so that each record `when` selects shows `draft` as `value` (MISSING: no field)."""
         read, listing = self.publisher.GitHub.release, self.publisher.GitHub.releases_for_tag
+
+        def changed(record):
+            if not (isinstance(record, dict) and when(record)):
+                return record
+            return {key: item for key, item in record.items() if key != "draft"} if value is MISSING else dict(
+                record, draft=value)
+
+        def listing_changed(instance, tag):
+            return [changed(release) for release in listing(instance, tag)] if listed else listing(instance, tag)
+        return (
+            unittest.mock.patch.object(self.publisher.GitHub, "release",
+                                       lambda instance, released: changed(read(instance, released))),
+            unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing_changed))
+
+    def change_a_digest(self):
+        release_id = self.release_id
+
+        def changed_digest(stub):
+            asset_id = stub.releases[release_id]["assets"][0]
+            stub.assets[asset_id].update(digest="sha256:" + "0" * 64)
+        self.stub.before["publish"] = changed_digest
+
+    def test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state(self):
+        # `draft` 1 or 0 compares equal to true or false in Python, but a record that holds it shows no known state,
+        # as does a null or missing `draft`: before publication the run refuses with no write, and after a
+        # publication GitHub acknowledged the readback fails, naming that state, with the next action to confirm the
+        # publication. With the listing showing the same value, the two records agree, and the release check names
+        # the state.
         for label, value, published, listed in (
                 ("1 before publication", 1, False, False), ("0 before publication", 0, False, False),
                 ("1 after publication", 1, True, False), ("0 after publication", 0, True, False),
+                ("null after publication", None, True, False), ("missing after publication", MISSING, True, False),
                 ("1 in both records before publication", 1, False, True)):
             with self.subTest(label):
                 self.reset()
                 staged, _ = self.stage()
                 self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
-
-                def changed(record, value=value, published=published):
-                    after = isinstance(record, dict) and record.get("draft") is False
-                    return dict(record, draft=value) if isinstance(record, dict) and after == published else record
-
-                def reading(instance, released):
-                    return changed(read(instance, released))
-
-                def listing_changed(instance, tag, listed=listed):
-                    releases = listing(instance, tag)
-                    return [changed(release) for release in releases] if listed else releases
-                with unittest.mock.patch.object(self.publisher.GitHub, "release", reading), \
-                        unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing_changed):
+                endpoint, listing = self.malformed_draft(
+                    value, lambda record, published=published: (record.get("draft") is False) == published, listed)
+                with endpoint, listing:
                     receipt, _ = self.publish(expect=3 if published else 2)
+                result = receipt["observations"]["result"]
                 self.assertEqual(self.effects(receipt), [("publish", "applied")] if published else [])
-                self.assertIn(f"release {self.release_id}", receipt["observations"]["result"])
-                self.assertIn("is in no known state", receipt["observations"]["result"])
-                self.assertNotIn("already published", receipt["observations"]["result"])
-                self.assertNotIn("still a draft", receipt["observations"]["result"])
+                self.assertIn(f"release {self.release_id}", result)
+                self.assertIn("is in no known state", result)
+                self.assertNotIn("already published", result)
+                self.assertNotIn("still a draft", result)
+                if published:
+                    self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_PUBLICATION)
+
+    def test_a_draft_flag_that_is_not_a_json_boolean_after_an_unacknowledged_publication_is_unknown(self):
+        # With the publication's answer lost, a readback that shows no known state, like one that shows a draft,
+        # does not show the update applied: the run ends `unknown` and sends no revert, also when the assets
+        # changed. Its message names the state, never "still reads as a draft".
+        for value in (0, 1, None):
+            for changed in (False, True):
+                with self.subTest(value=value, changed=changed):
+                    self.reset()
+                    staged, _ = self.stage()
+                    self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                    self.stub.faults["publish"] = "drop-after"
+                    if changed:
+                        self.change_a_digest()
+                    endpoint, listing = self.malformed_draft(value, lambda record: record.get("draft") is False)
+                    with endpoint, listing:
+                        receipt, _ = self.publish(expect=4)
+                    result = receipt["observations"]["result"]
+                    self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+                    self.assertEqual(self.stub.count("unpublish"), 0)
+                    self.assertIn(f"publishing release {self.release_id} has an unknown outcome", result)
+                    self.assertIn("is in no known state", result)
+                    self.assertNotIn("still reads as a draft", result)
+                    self.assertEqual(receipt["next_action"], self.publisher.MAY_BE_PUBLIC if changed else
+                                     "Read the release back again; publish again only once it is confirmed to be an "
+                                     "unchanged draft.")
+
+    def test_a_revert_readback_in_no_known_state_is_named_by_its_state(self):
+        # After the revert, a readback whose `draft` is not true or false is not shown to be a draft: the run ends
+        # `unknown` with the manual-draft next action, and its message names the state, not "still reads as
+        # published".
+        for value in (0, 1):
+            with self.subTest(value=value):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                self.stub.before["publish"] = lambda stub: self.swap_asset()
+                endpoint, listing = self.malformed_draft(
+                    value, lambda record: "unpublish" in self.stub.calls and record.get("draft") is True)
+                with endpoint, listing:
+                    receipt, _ = self.publish(expect=4)
+                result = receipt["observations"]["result"]
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+                self.assertIn("after returning it to draft, the release is in no known state", result)
+                self.assertNotIn("still reads as published", result)
+                self.assertEqual(receipt["next_action"], self.publisher.MAKE_DRAFT_BY_HAND)
 
     def test_a_release_record_whose_id_is_another_json_type_is_another_release(self):
         # A JSON ID of another type that Python compares equal (5.0 == 5, true == 1) does not name the release.
