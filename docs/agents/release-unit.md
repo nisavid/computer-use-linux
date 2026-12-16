@@ -697,18 +697,21 @@ equal is not a match: a size must be an integer, so 36049.0 differs from 36049
 (`test_an_asset_size_that_is_not_an_integer_fails_staging`); a release's
 `draft` must be `true` or `false`, and 1, 0, null, or a missing `draft` shows
 no known state. Before a write, such a record is refused with no write. After
-publication, the outcome depends on which record shows it. When the release's
-own endpoint shows it, after a publication GitHub acknowledged and with the
-assets matching the draft receipt, the readback fails, naming the state, with
-the next action to read the release back and publish again only once it is
-confirmed to be an unchanged draft
-(`test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state`); with
-changed assets, the release is returned to draft and the run fails, as for any
-publication whose assets changed; and after a publication whose outcome is
-unknown, the containment step's fourth exit, below, ends it `unknown` with no
-revert. When only the releases listing shows it, the listing disagrees with the
-endpoint, and the run fails on that disagreement, named as such, with its next
-action, whether or not GitHub acknowledged the publication. A readback after
+publication, the outcome depends on which record shows it, on GitHub's answer,
+and on the assets. When the release's own endpoint shows it after a
+publication GitHub acknowledged, and the assets match the draft receipt, the
+readback fails, naming the state, with the next action to read the release back
+and publish again only once it is confirmed to be an unchanged draft
+(`test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state`); when
+the assets changed, the release is returned to draft and the run fails. When
+the endpoint shows it after a publication whose outcome is unknown, the
+containment step's fourth exit, below, ends the run `unknown` with no revert,
+whether or not the assets changed. When only the releases listing shows it,
+while the endpoint shows the release published (the update applied, whether or
+not GitHub acknowledged it), and the assets are unchanged, the listing
+disagrees with the endpoint, and the run fails on that disagreement, named as
+such, with its next action; with changed assets, the asset difference decides
+first, and the release is returned to draft and the run fails. A readback after
 the revert that shows no known state ends `unknown` with the make-it-a-draft
 instruction, naming that state
 (`test_a_revert_readback_in_no_known_state_is_named_by_its_state`). And a
