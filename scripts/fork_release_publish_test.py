@@ -10,6 +10,7 @@ or writes a real release, tag, asset, or ref.
 
 import ast
 import contextlib
+import copy
 import hashlib
 import http.server
 import importlib.util
@@ -94,6 +95,7 @@ class Stub:
         self.calls = []
         self.requests = []
         self.violations = []
+        self.authorizations = []  # the Authorization header of each request, or None
         self.last_update = None
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.server.daemon_threads = True
@@ -182,6 +184,7 @@ class Stub:
 
             def authorized(self, public):
                 header = self.headers.get("Authorization")
+                stub.authorizations.append(header)
                 if public:
                     if header is not None:
                         stub.violations.append(f"authorization sent to public {self.path}")
@@ -1061,7 +1064,10 @@ class StageTest(PublisherCase):
         self.assertIn("read it by its ID (`gh api repos/<owner>/<repo>/releases/<release-id>`)",
                       self.publisher.CREATED_NOT_VISIBLE)
         self.assertIn(self.publisher.ESCALATE, self.publisher.CREATED_NOT_VISIBLE)
-        self.assertIn("Staging again while it exists can create a second draft", self.publisher.CREATED_NOT_VISIBLE)
+        # Staging again is advised only once a read by ID with push access shows the draft gone, twice.
+        self.assertIn("with a credential that has push access to the repository", self.publisher.CREATED_NOT_VISIBLE)
+        self.assertIn("Stage again only once that read returns 404 and a second read returns 404 again.",
+                      self.publisher.CREATED_NOT_VISIBLE)
         self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
         self.stage()  # once the listing shows the draft, staging reconciles it without creating another
         self.assertEqual(self.stub.count("create"), 1)
@@ -1106,8 +1112,8 @@ class StageTest(PublisherCase):
         self.assertIn("A draft-creation write without a release ID (`sent` or `unknown`) may have applied", action)
         self.assertIn("wait at least a minute, and stage again only if a second `observe` still shows no release",
                       action)
-        self.assertIn("`stage`, `publish`, and `promote` refuse until the extra draft, the one the passing draft "
-                      "receipt does not name, is removed by hand; then dispatch again the step that refused", action)
+        self.assertIn("each write step refuses until the one the passing draft receipt does not name is removed by "
+                      "hand; then rerun that step", action)
         self.assertIn("(Publisher, Recover, in docs/agents/release-unit.md)", action)
         self.assertIn("wait until `observe` shows", action)
         self.assertIn(self.publisher.CREATED_NOT_VISIBLE, action)
@@ -3177,6 +3183,22 @@ class PublishTest(PublisherCase):
         with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answer):
             return self.publish(expect=expect)
 
+    def test_plain_http_carries_only_the_placeholder_token_whatever_github_token_holds(self):
+        # The stub accepts only the placeholder. With another token exported, a whole stage and publish still pass,
+        # and every authorization the stub receives is the placeholder: the exported value is never sent in clear.
+        other = "another-token-value"
+        self.reset()
+        self.stub.authorizations.clear()
+        with unittest.mock.patch.dict(os.environ, {"GITHUB_TOKEN": other}):
+            staged, _ = self.stage()
+            self.draft = self.save(staged, "draft.json")
+            self.assertEqual(self.publish()[0]["status"], "pass")
+        sent = [header for header in self.stub.authorizations if header is not None]
+        self.assertTrue(sent)
+        self.assertEqual(set(sent), {f"Bearer {self.publisher.PLAIN_HTTP_TOKEN}"})
+        self.assertEqual(self.publisher.PLAIN_HTTP_TOKEN, TOKEN)
+        self.assertNotIn(other, repr(self.stub.authorizations))
+
     def test_every_escalation_reads_the_release_by_its_recorded_id(self):
         # `observe` lists only the releases that name the manifest's tag, so a retagged or missing record is read by
         # the release ID this run recorded, with a read-only lookup; visibility is left alone.
@@ -3297,6 +3319,71 @@ class PublishTest(PublisherCase):
         self.assertEqual((receipt["status"], self.effects(receipt)),
                          ("fail", [("publish", "unknown"), ("revert-to-draft", "applied")]))
         self.assertIn("GitHub did not acknowledge this run's request to publish the release", receipt["next_action"])
+
+    def test_the_listing_poll_after_publication_stops_at_a_listing_that_leaves_the_release_out(self):
+        # The release was listed as a draft before publication. One listing read after it shows no release for the
+        # tag, and every later read lists it published: the poll stops at the read that leaves it out, which the
+        # final pass refuses, so no later read replaces it. Only the publication is written.
+        original, served = self.publisher.GitHub.releases_for_tag, []
+
+        def listing(instance, tag):
+            if "publish" in self.stub.calls and not served:
+                served.append(True)
+                return []
+            return original(instance, tag)
+        with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing):
+            receipt, stderr = self.publish(expect=3)
+        self.assertTrue(served)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+        self.assertRegex(stderr, rf"are \[\], not exactly the receipted {self.release_id}")
+
+    def test_the_advice_to_confirm_before_a_revert_follows_the_state_the_release_reads_in(self):
+        # The withheld-revert advice promises a rerun without a write only for a release that reads as published at
+        # both records. GitHub answers the publication with another asset list while another writer returns the
+        # release to draft at once: the run withholds the revert, and the release reads as a draft with the
+        # receipted assets. Followed for a draft, the advice is the returned-draft rule: with the tag recorded in the
+        # draft receipt, publishing again on the same receipts writes the publication and passes; without it, that
+        # rerun refuses with no write, and the next step is to stage again and requalify.
+        action = self.publisher.CONFIRM_BEFORE_REVERT
+        self.assertIn("If they match and it reads as published at both its own endpoint and the releases listing, "
+                      "dispatch publish again: it verifies the publication without a write.", action)
+        self.assertIn("If they match and it reads as a draft, it was returned to draft: publish again on the same "
+                      "receipts only if the draft receipt recorded the tag, and otherwise stage again and requalify",
+                      action)
+        self.assertIsNone(self.publisher.unsafe_reason(action))
+        for tagged in (True, False):
+            with self.subTest(tagged=tagged):
+                self.reset()
+                if tagged:
+                    self.stub.tags[TAG] = {"sha": self.fixture.candidate, "type": "commit"}
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                original, release_id = self.stub.apply, self.release_id
+
+                def apply(operation, effect, original=original, release_id=release_id):
+                    result = original(operation, effect)
+                    if operation != "publish":
+                        return result
+                    self.stub.releases[release_id]["draft"] = True  # another writer returns it to draft at once
+                    body = copy.deepcopy(result[1])
+                    body["assets"] = body["assets"][1:]  # GitHub's answer shows another asset list
+                    return (result[0], body, *result[2:])
+                with unittest.mock.patch.object(self.stub, "apply", apply):
+                    receipt, _ = self.publish(expect=4)
+                self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "withheld")])
+                self.assertEqual(receipt["next_action"], action)
+                self.assertIs(self.stub.releases[self.release_id]["draft"], True)
+                before = self.stub.count("publish")
+                receipt, stderr = self.publish(expect=0 if tagged else 2)
+                if tagged:
+                    self.assertEqual(self.effects(receipt), [("publish", "applied")])
+                    self.assertEqual(self.stub.count("publish"), before + 1)
+                else:
+                    self.assertEqual((receipt["status"], self.effects(receipt)), ("refused", []))
+                    self.assertEqual(self.stub.count("publish"), before)
+                    self.assertIn("the draft receipt records no tag", stderr)
 
     def test_a_publication_poll_stops_at_a_prerelease_read(self):
         # Each publication poll waits for the release's state, and stops at the first read that shows any other fact
@@ -4040,6 +4127,49 @@ class PublishTest(PublisherCase):
                                      "Read the release back again; publish again only once it is confirmed to be an "
                                      "unchanged draft.")
 
+    def test_a_draft_flag_in_no_known_state_shown_once_after_publication_stops_the_poll(self):
+        # One post-publication read shows `draft` 0 or null, and every later read shows the release published. The
+        # poll stops at that read, which settles nothing, so no later read replaces it: with the publication
+        # acknowledged the run fails and names the state (at the endpoint, with the next action to confirm the
+        # publication; in the listing alone, as the disagreement between the two), and with its answer lost the
+        # outcome is unknown. Only the publication is written.
+        once_read = {"done": False}
+
+        def once(record):
+            if record.get("draft") is False and not once_read["done"]:
+                once_read["done"] = True
+                return True
+            return False
+        for where, value, lost in (("endpoint", 0, False), ("endpoint", None, False), ("listing", 0, False),
+                                   ("listing", None, False), ("endpoint", 0, True), ("endpoint", None, True)):
+            with self.subTest(where=where, value=value, lost=lost):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                if lost:
+                    self.stub.faults["publish"] = "drop-after"
+                once_read["done"] = False
+                endpoint, listing = self.malformed_draft(value, once, listed=True)
+                with listing if where == "listing" else endpoint:  # the other read is left as GitHub shows it
+                    receipt, _ = self.publish(expect=4 if lost else 3)
+                self.assertTrue(once_read["done"])
+                result = receipt["observations"]["result"]
+                self.assertEqual(self.effects(receipt), [("publish", "unknown" if lost else "applied")])
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertIn("no known state", result)
+                self.assertEqual(receipt["status"], "unknown" if lost else "fail")
+                if lost:
+                    self.assertIn(f"publishing release {self.release_id} has an unknown outcome", result)
+                    self.assertEqual(receipt["next_action"], "Read the release back again; publish again only once "
+                                     "it is confirmed to be an unchanged draft.")
+                elif where == "listing":
+                    self.assertIn("is published at its own endpoint but in no known state in the releases listing",
+                                  result)
+                    self.assertEqual(receipt["next_action"], self.publisher.state_disagrees("publish"))
+                else:
+                    self.assertIn(f"release {self.release_id} for {TAG} is in no known state", result)
+                    self.assertEqual(receipt["next_action"], self.publisher.CONFIRM_PUBLICATION)
+
     def test_a_revert_readback_in_no_known_state_is_named_by_its_state(self):
         # After the revert, a readback whose `draft` is not true or false is not shown to be a draft: the run ends
         # `unknown` with the manual-draft next action, and its message names the state, not "still reads as
@@ -4070,6 +4200,63 @@ class PublishTest(PublisherCase):
                     with self.assertRaises(self.publisher.ApiError) as raised:
                         gh.release(release_id)
                 self.assertIn("another release ID", str(raised.exception))
+
+    def test_https_carries_the_exported_token_and_plain_http_only_the_placeholder(self):
+        # The placeholder stands in for GITHUB_TOKEN only over plain HTTP: a request over HTTPS carries the token.
+        sent = []
+
+        class Answer(io.BytesIO):
+            status, headers = 200, {}
+
+            def __enter__(self):
+                return self
+
+        def capture(request, timeout=None):
+            sent.append((urllib.parse.urlsplit(request.full_url).scheme, request.get_header("Authorization")))
+            return Answer(b"[]")
+        for base in ("https://api.example.invalid", self.stub.base):
+            gh = self.publisher.GitHub(OWNER_REPO, "exported-value", base, f"{base}/uploads", base)
+            with unittest.mock.patch.object(gh.opener, "open", capture), \
+                    unittest.mock.patch.object(gh.direct, "open", capture):
+                gh.releases_for_tag(TAG)
+        self.assertEqual(sent, [("https", "Bearer exported-value"),
+                                ("http", f"Bearer {self.publisher.PLAIN_HTTP_TOKEN}")])
+
+    def test_a_listing_whose_page_repeats_the_previous_one_or_runs_past_the_page_limit_fails_the_read(self):
+        # A listing is read 100 items a page. A page whose IDs are the previous page's, or a listing past the page
+        # limit, fails the read. One ID shown on two pages (an item added between the reads) does not, and nor does a
+        # listing whose last page, the hundredth, is short.
+        gh = self.publisher.GitHub(OWNER_REPO, TOKEN, self.stub.base, f"{self.stub.base}/uploads", self.stub.base)
+        limit = self.publisher.PAGE_LIMIT
+        self.assertEqual(limit, 100)
+
+        def full(first):
+            return [{"id": first + n} for n in range(100)]
+
+        def listing(make):
+            reads = []
+
+            def get_json(instance, path, **kwargs):
+                reads.append(int(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["page"][0]))
+                return make(reads[-1])
+            return unittest.mock.patch.object(self.publisher.GitHub, "get_json", get_json), reads
+        for label, make, reason, count in (
+                ("a repeated page", lambda page: full(1), "a page that repeats the previous page", 2),
+                ("a repeated later page", lambda page: full(min(page, 3) * 100), "a page that repeats the previous "
+                 "page", 4),
+                ("past the limit", lambda page: full(page * 100), f"more than {limit} pages", limit)):
+            patch, reads = listing(make)
+            with self.subTest(label), patch, self.assertRaises(self.publisher.ApiError) as raised:
+                gh.paged("/releases")
+            self.assertIn(reason, str(raised.exception))
+            self.assertEqual(reads, list(range(1, count + 1)))
+        for label, make, size in (
+                ("one shared ID", lambda page: full(1 + (page - 1) * 99) if page < 3 else [{"id": 1000}], 201),
+                ("a short last page at the limit", lambda page: full(page * 100) if page < limit else [{"id": 0}],
+                 (limit - 1) * 100 + 1)):
+            patch, reads = listing(make)
+            with self.subTest(label), patch:
+                self.assertEqual(len(gh.paged("/releases")), size)
 
     def test_a_refused_asset_read_judges_every_asset_and_names_the_first_by_kind(self):
         # A read of the assets judges every listed asset before it refuses, whatever it finds first, reading the bytes
@@ -5656,6 +5843,11 @@ class PublishTest(PublisherCase):
             receipt, stderr = self.publish(expect=3, receipts=receipts)
             self.assertRegex(stderr, "no longer holds the receipted assets; it is a draft again")
             self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+            # Returned to draft, the re-uploaded asset keeps its new ID, so the same receipts cannot publish it.
+            self.assertIn(self.publisher.REVERTED, receipt["next_action"])
+            self.assertIn("An approved asset deleted and uploaded again has a new ID, so it is not the receipted one "
+                          "even with the same bytes: that draft also needs stage again and requalification.",
+                          self.publisher.REVERTED)
 
     def test_an_asset_changed_during_publish_s_checks_refuses_the_write(self):
         # The assets are read again just before the write: a change after the decision read is refused.

@@ -58,6 +58,8 @@ def load_builder(directory):
 
 
 def sh(*command, cwd=None, env=None, check=True, input=None):
+    if env is None and command[:1] == ("git",):
+        env = git_env()  # a Git command never takes the caller's repository location or settings (`GIT_DIR`, ...)
     result = subprocess.run(command, cwd=cwd, env=env, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if check and result.returncode:
         raise AssertionError(f"{command} failed: {result.stderr.decode()}")
@@ -604,6 +606,22 @@ def tearDownModule():
 
 # --------------------------------------------------------------------------
 # Builder
+
+
+class FixtureGitTest(unittest.TestCase):
+    def test_a_fixture_git_command_ignores_an_exported_repository_location(self):
+        # A caller such as a Git hook may export GIT_DIR: each fixture Git command still reads the repository it
+        # names, so `commit_all` returns that repository's new commit, not the exported one's.
+        with tempfile.TemporaryDirectory(prefix="cul-fork-release-gitdir-") as scratch:
+            a, b = Path(scratch) / "a", Path(scratch) / "b"
+            for repo in (a, b):
+                sh("git", "init", "--quiet", "--template=", str(repo), env=git_env())
+            first = commit_all(a, "a")
+            with unittest.mock.patch.dict(os.environ, {"GIT_DIR": str(a / ".git")}):
+                second = commit_all(b, "b")
+                self.assertEqual(sh("git", "-C", a, "rev-parse", "HEAD").stdout.decode().strip(), first)
+            self.assertNotEqual(second, first)
+            self.assertEqual(sh("git", "-C", b, "rev-parse", "HEAD", env=git_env()).stdout.decode().strip(), second)
 
 
 class BuilderTest(unittest.TestCase):

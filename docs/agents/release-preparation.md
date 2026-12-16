@@ -248,7 +248,12 @@ again only if a second `observe` still shows no release, and remove a second
 draft by hand as it describes if one appears later. When the receipt
 reports a created draft (with a release ID) that the listing did not show, wait
 until `observe` shows that draft before staging again: staging while it is
-invisible creates a second draft.
+invisible creates a second draft. If it never shows there, read that release ID
+back by its own endpoint, as the release-unit interfaces' Publisher, Recover
+describes: a release that no longer names the tag gets the escalation. Run
+`stage` again only after that read, made with a credential that has push
+access to the repository, returns 404, and returns it again on a second read.
+Until then, do not run `stage` again.
 Promotion refuses a catalog tree that carries workflow files. It moves the
 ref with a push leased on the observed preimage, so a ref that moved, was
 rewound, was deleted, or appeared meanwhile refuses the push.

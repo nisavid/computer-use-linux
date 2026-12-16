@@ -469,7 +469,11 @@ read before the write, decides whether the write is sent. Every pass, before or
 after a write, reports a fact that one of its reads confirmed to be wrong
 before a read of the same pass that failed, and names the failed read beside
 it; with no such fact, a failed read ends the run `refused` before a write and
-`unknown` after one. `stage` decides its writes on narrower reads: before it
+`unknown` after one. A listing (the releases, or a release's assets) is read
+100 items a page until a page holds fewer; a page whose IDs are the previous
+page's, or a listing that needs more than 100 page reads, is a failed read: its pages
+do not make one listing. One ID on two pages is not: an item added between two
+page reads shifts the list. `stage` decides its writes on narrower reads: before it
 creates the draft it reads the tag and the releases listing, and before each
 upload it reads the draft at its own endpoint and the names of its assets.
 After the writes, the pass runs once more as the run's final verification pass;
@@ -498,14 +502,18 @@ erases the contradiction an earlier read showed. A read that shows no record
 draft creation or an upload whose outcome is unknown, a read that the judge
 refuses fails the run before anything tests what the poll waited for, so a
 duplicate is not reported as an asset or a release not yet visible. Each poll
-passes the judge of the read it returns, as follows.
+passes the judge of the read it returns, as follows. A poll after publication
+also stops at a value that settles nothing but that the final pass refuses, so
+that no later read replaces it: a record in no known state (a `draft` that is
+not JSON true or false), and a listing that leaves the release out.
 
 - The release's own endpoint and the releases listing after publication stop
   at the first record that no longer reads as this run's release (the release
   ID this run recorded, the manifest's tag, and the candidate as its target),
   that fails another fact the final pass judges (a prerelease, for instance),
-  or whose asset list disagrees with the draft receipt, and the listing at one
-  that names the release more than once.
+  that is in no known state, or whose asset list disagrees with the draft
+  receipt, and the listing at one that names the release more than once or
+  leaves it out.
 - The release's own endpoint after a revert stops at a record that no longer
   reads as this run's release; it judges identity alone.
 - The listing after stage creates its draft stops at the first listing that
@@ -772,8 +780,10 @@ created draft (with a release ID) that the listing did not show, wait until
 creates a second draft. `observe` lists by tag, so a draft that another writer
 retagged never shows there: read the recorded release ID back by its own
 endpoint, and when that release no longer names the manifest's tag, do not
-change its visibility and escalate rather than wait. Do not run `stage` again
-while that retagged release still exists.
+change its visibility and escalate rather than wait. Run `stage` again only
+after that read, made with a credential that has push access to the
+repository, returns 404, and returns it again on a second read. Until then, do
+not run `stage` again.
 
 `publish` requires that exactly the receipted release names the tag. It reads
 the release at its own endpoint and in the releases listing to decide whether
@@ -841,8 +851,10 @@ shows. When it reads as absent there instead, or its read fails, the release is
 not shown to be this run's publication: the run ends the same way, and its next
 action is to read the release back, leave its visibility alone, and escalate
 for a recorded maintainer decision, with no claim about its state. That check
-follows the asset check, so a changed release is still
-returned to draft first. The listing is then read back, as the endpoint is,
+follows the asset check, so a changed release that reads as absent is still
+returned to draft first. A failed endpoint read sends no revert even when the
+assets changed, since the release's state is unread: the run escalates, and
+the changed assets may still be public. The listing is then read back, as the endpoint is,
 until it shows the release in the endpoint's state; one that still disagrees
 after every readback stops the run, named as such. When both reads lag together
 and show a draft as published, no read can tell; the public-download receipt
@@ -1364,8 +1376,9 @@ The `stage`, `publish`, and `promote` lines are direct runs against a loopback
 test stub: the publisher runs a write operation outside the dispatched workflow
 only when the API, upload, and download URLs are all loopback addresses, and,
 for `promote`, `--git-remote` is an absolute local path. A stub run needs no
-real token: the publisher sends a plain-HTTP request straight to the loopback
-stub, never through a proxy. The workflow's runner
+real token, and sends none: over plain HTTP, which reaches only a loopback
+stub, the publisher sends a fixed placeholder token, whatever `GITHUB_TOKEN`
+holds, straight to the stub and never through a proxy. The workflow's runner
 (`run-in-actions.sh`) passes the unit as `--unit-archive` and its receipts by
 digest, with `--receipt-dir` and `--receipt-sha256`, instead. `check` validates
 the unit and an operation's receipts offline and writes nothing. Every receipt
@@ -1572,8 +1585,10 @@ that the listing did not show, wait until `observe` shows that draft before
 staging again: staging while it is invisible creates a second draft. If it
 never shows there, read that release ID back by its own endpoint: a release
 that no longer names the manifest's tag (another writer retagged it) gets the
-escalation, with its visibility unchanged, and `stage` is not run again while
-that release ID still exists. A
+escalation, with its visibility unchanged. Run `stage` again only after that
+read, made with a credential that has push access to the repository, returns
+404, and returns it again on a second read. Until then, do not run `stage`
+again. A
 `starter` asset holds no bytes; after reading it back, remove it by hand, then
 stage again. An asset with different bytes stays exposed and needs
 reconciliation and a new identity, never a replacement.
@@ -1655,8 +1670,12 @@ compare them with the draft receipt (its revert withheld because no read, or no
 two reads, confirmed a change: a second read that agreed with the draft
 receipt, showed another change, failed, or was interrupted, among others) needs
 the assets read back first, and is not made a draft before that: when they
-match the draft receipt, dispatch `publish` again to verify the publication
-without a write; when they differ, treat it as below.
+match the draft receipt and the release reads as published at both its own
+endpoint and the releases listing, dispatch `publish` again to verify the
+publication without a write; when they match and it reads as a draft, it was
+returned to draft, and the rule for a returned draft below decides: the same
+receipts only when the draft receipt recorded the tag, and otherwise `stage`
+again and requalification; when they differ, treat it as below.
 Any other `publish` that ended `unknown` around the revert, unless its next
 action escalates, or a rerun that
 found the published assets differing, needs the release made a draft by hand
@@ -1669,7 +1688,10 @@ made by hand. Once the draft's assets are exactly the receipted ones again,
 dispatch `publish` again with the same receipts only when the draft receipt
 recorded the tag. When it recorded none, the first publication created the tag,
 so run `stage` again and requalify: `publish` on that receipt refuses with no
-write and says so. A release that still reads as published with the receipted
+write and says so. An approved asset deleted and uploaded again is not the
+receipted one even with the same bytes, since its ID is new: that draft also
+needs `stage` again and requalification, and `publish` refuses it with no
+write. A release that still reads as published with the receipted
 assets needs none of this: dispatch `publish` again to verify it without a
 write, as above. When the release reads as immutable, or a revert was
 refused while immutable releases were on, neither the draft state nor the

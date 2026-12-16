@@ -83,10 +83,14 @@ DEFAULT_API = "https://api.github.com"
 DEFAULT_UPLOADS = "https://uploads.github.com"
 DEFAULT_DOWNLOADS = "https://github.com"
 USER_AGENT = "computer-use-linux-fork-release-publisher"
+# The one bearer token sent over plain HTTP, which reaches only a loopback test stub (`check_url`): the value of
+# GITHUB_TOKEN is never sent in clear text, whatever it holds.
+PLAIN_HTTP_TOKEN = "fixture-token"
 CONTENT_TYPES = {"runtime": "application/octet-stream", "account_zip": "application/zip", "catalog": "application/zip"}
 EXIT = {"pass": 0, "refused": 2, "fail": 3, "unknown": 4}
 READBACK_ATTEMPTS = 5
 READBACK_DELAY = 2.0
+PAGE_LIMIT = 100  # the most pages of 100 items a listing may span
 MAX_RECEIPT_BYTES = 256 * 1024
 
 
@@ -673,9 +677,10 @@ class GitHub:
             request.add_header("X-GitHub-Api-Version", "2022-11-28")
             for name, value in (headers or {}).items():
                 request.add_header(name, value)
+            plain = urllib.parse.urlsplit(url).scheme == "http"
             if auth and self.token and urllib.parse.urlsplit(url).netloc == origin:
-                request.add_header("Authorization", f"Bearer {self.token}")
-            opener = self.direct if urllib.parse.urlsplit(url).scheme == "http" else self.opener
+                request.add_header("Authorization", f"Bearer {PLAIN_HTTP_TOKEN if plain else self.token}")
+            opener = self.direct if plain else self.opener
             try:
                 with opener.open(request, timeout=self.timeout) as response:
                     return response.status, response.headers, response.read()
@@ -754,15 +759,22 @@ class GitHub:
         return value
 
     def paged(self, path):
-        items, page = [], 1
+        """Read a listing page by page until a page holds fewer than 100 items. A page whose IDs are the previous
+        page's, or a listing longer than `PAGE_LIMIT` pages, fails the read: the pages do not make one listing."""
+        items, page, previous = [], 1, None
         while True:
             batch = self.get_json(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
             if not isinstance(batch, list) or not all(isinstance(item, dict) for item in batch):
                 raise ApiError("GET", path.lstrip("/"), 200, b"a body that is not a list of objects")
+            ids = [item.get("id") for item in batch]
+            if ids == previous:
+                raise ApiError("GET", path.lstrip("/"), 200, reason="a page that repeats the previous page")
             items.extend(batch)
             if len(batch) < 100:
                 return items
-            page += 1
+            if page == PAGE_LIMIT:
+                raise ApiError("GET", path.lstrip("/"), 200, reason=f"more than {PAGE_LIMIT} pages")
+            previous, page = ids, page + 1
 
     def releases_for_tag(self, tag):
         """Return the releases naming `tag`; each has a numeric ID, the one field of it a receipt may record."""
@@ -864,20 +876,27 @@ def readback(read, settled, judge):
 
 
 def judge_records(manifest, release_id, records=lambda value: [value] if isinstance(value, dict) else [],
-                  agree=None, facts=True):
+                  agree=None, facts=True, listed=False):
     """A poll's judge of the release's records (`records(value)`): each must still read as this run's release (the
     readback rule, in docs/agents/release-unit.md) and, with `facts`, pass every fact `check_release` judges apart
-    from the state the poll waits for; given `agree` (the expected `asset_keys`), each record of this release must carry
-    that asset list (the asset agreement rule). No read may list the release more than once."""
+    from the state the poll waits for, and show a known state, since one in no known state settles no poll; given
+    `agree` (the expected `asset_keys`), each record of this release must carry that asset list (the asset agreement
+    rule). No read may list the release more than once, and, with `listed`, none may leave it out."""
     def judge(value):
         for record in records(value):
             require(still_ours(record, manifest, release_id), str(moved_reason(record, manifest, release_id)))
             if facts:
                 check_release(record, manifest, None, release_id)
+                # A `draft` that is not JSON true or false would neither settle the poll nor stop it, and a later read
+                # would replace it: the poll stops at it, and the final pass judges it.
+                state = release_state(record)
+                require(state != "in no known state", f"release {release_id} is {state}")
             require(agree is None or asset_keys(record.get("assets")) == agree, "another asset list")
         # Every record is this release, so a second one lists it twice, which the pass refuses (`snapshot_problems`).
         require(len(records(value)) <= 1, f"the releases naming {tag_name(manifest)} list release {release_id} more "
                 "than once")
+        require(not listed or records(value), f"the releases naming {tag_name(manifest)} do not list release "
+                f"{release_id}")
     return judge
 
 
@@ -1071,10 +1090,13 @@ MAKE_DRAFT_BY_HAND = (f"Read the release back with `observe`. If it still shows 
                       "by hand, outside the publisher, then reconcile its assets with the draft receipt. "
                       f"{NOT_THIS_RELEASE} Promotion is withheld.")
 CONFIRM_BEFORE_REVERT = ("Read the release back with `observe` and compare its assets with the draft receipt. If they "
-                         "match, dispatch publish again: it verifies the publication without a write. If they differ "
-                         f"and the release still shows {THIS_RELEASE}, make it a draft by hand, outside the publisher, "
-                         "then reconcile its assets with the draft receipt; if they differ and it does not, "
-                         f"{ESCALATE}. Promotion is withheld.")
+                         "match and it reads as published at both its own endpoint and the releases listing, dispatch "
+                         "publish again: it verifies the publication without a write. If they match and it reads as a "
+                         "draft, it was returned to draft: publish again on the same receipts only if the draft "
+                         "receipt recorded the tag, and otherwise stage again and requalify (Publisher, Recover, in "
+                         f"docs/agents/release-unit.md). If they differ and the release still shows {THIS_RELEASE}, "
+                         "make it a draft by hand, outside the publisher, then reconcile its assets with the draft "
+                         f"receipt; if they differ and it does not, {ESCALATE}. Promotion is withheld.")
 INTERRUPTED_BEFORE_REVERT = ("The release may be serving an unapproved change: the run was interrupted before it "
                              "returned the release to draft. Read it back now with `observe`. If it still shows "
                              f"{THIS_RELEASE}, make it a draft by hand, outside the publisher, then reconcile its "
@@ -1159,8 +1181,9 @@ MOVED = (f"no longer shows {THIS_RELEASE}: it may now serve another release. {RE
 STAGED_RELEASE_MOVED = f"The release this run staged is published and {MOVED}"
 # `observe` lists by tag, so a created draft that another writer retagged never shows there: the wait needs a way out.
 CREATED_NOT_VISIBLE = ("A retagged draft never shows there: read it by its ID (`gh api "
-                       f"repos/<owner>/<repo>/releases/<release-id>`); if it no longer names the tag, {ESCALATE}. "
-                       "Staging again while it exists can create a second draft.")
+                       "repos/<owner>/<repo>/releases/<release-id>`) with a credential that has push access to the "
+                       f"repository; if it no longer names the tag, {ESCALATE}. Stage again only once that read "
+                       "returns 404 and a second read returns 404 again.")
 REVERT_ANSWER_MOVED = f"In GitHub's answer to the revert, the release {MOVED}"
 REVERT_READBACK_MOVED = f"After the revert, the release {MOVED}"
 PUBLISH_ANSWER_MOVED = f"In GitHub's answer to the publication, the release {MOVED}"
@@ -1312,8 +1335,8 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     published, the listing until it shows the endpoint's state, and the tag until it exists. `contain`, when given, is
     called with the pass so far (the assets and the endpoint) before the listing and tag reads, which can wait.
     The release polls stop at the first record that `judge_records` refuses: one that no longer reads as this run's
-    release, fails another fact `check_release` judges, or, given `agree` (the expected `asset_keys`), carries another
-    asset list.
+    release, fails another fact `check_release` judges, shows no known state, or, given `agree` (the expected
+    `asset_keys`), carries another asset list; the listing also stops at a read that leaves the release out.
     """
     tag = tag_name(manifest)
     assets = public = current = UNREAD
@@ -1332,7 +1355,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     if settle and not isinstance(endpoint, Failed):
         listing = attempt(lambda: readback(lambda: gh.releases_for_tag(tag), lambda listed: any(
             release.get("id") == release_id and release_state(release) == release_state(endpoint)
-            for release in listed), judge_records(manifest, release_id, lambda listed: listed, agree)))
+            for release in listed), judge_records(manifest, release_id, lambda listed: listed, agree, listed=True)))
     else:
         listing = attempt(lambda: gh.releases_for_tag(tag))
     if not records_only:
@@ -2011,7 +2034,9 @@ def still_ours(release, manifest, release_id):
 
 REVERTED = ("by hand (the publisher never deletes or replaces an asset); promotion is withheld. Then, if the draft "
             "receipt recorded the tag, publish again on the same receipts; otherwise, since the publication created "
-            "the tag, stage again and requalify, as Publisher, Recover, in docs/agents/release-unit.md describes.")
+            "the tag, stage again and requalify, as Publisher, Recover, in docs/agents/release-unit.md describes. An "
+            "approved asset deleted and uploaded again has a new ID, so it is not the receipted one even with the same "
+            "bytes: that draft also needs stage again and requalification.")
 
 
 def conclude(manifest, release_id, read, kind, status, lead, tail="", detail=None) -> typing.NoReturn:
@@ -2287,12 +2312,11 @@ def readback_action(operation, tail="before any further write"):
         # An empty listing is taken as absence; a creation write with no release ID gets a second, later read first,
         # since the listing can lag a creation that applied.
         action += (" If it shows no release for the tag and this receipt records no draft-creation write, stage "
-                   "again: it creates the draft. A draft-creation write without a release ID (`sent` or `unknown`) "
-                   "may have applied while the listing lags: wait at least a minute, and stage again only if a "
-                   "second `observe` still shows no release. If a second draft later names the tag, `stage`, "
-                   "`publish`, and `promote` refuse until the extra draft, the one the passing draft receipt does "
-                   "not name, is removed by hand; then dispatch again the step that refused (Publisher, Recover, in "
-                   "docs/agents/release-unit.md). For a created draft, wait until `observe` shows it. "
+                   "again. A draft-creation write without a release ID (`sent` or `unknown`) may have applied while "
+                   "the listing lags: wait at least a minute, and stage again only if a second `observe` still shows "
+                   "no release. If a second draft later names the tag, each write step refuses until the one the "
+                   "passing draft receipt does not name is removed by hand; then rerun that step (Publisher, Recover, "
+                   "in docs/agents/release-unit.md). For a created draft, wait until `observe` shows it. "
                    f"{CREATED_NOT_VISIBLE}")
     return action
 
