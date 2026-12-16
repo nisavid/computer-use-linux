@@ -3320,20 +3320,37 @@ class PublishTest(PublisherCase):
                          ("fail", [("publish", "unknown"), ("revert-to-draft", "applied")]))
         self.assertIn("GitHub did not acknowledge this run's request to publish the release", receipt["next_action"])
 
-    def test_the_listing_poll_after_publication_stops_at_a_listing_that_leaves_the_release_out(self):
-        # The release was listed as a draft before publication. One listing read after it shows no release for the
-        # tag, and every later read lists it published: the poll stops at the read that leaves it out, which the
-        # final pass refuses, so no later read replaces it. Only the publication is written.
+    def omit_from_listing_after_publication(self, every):
+        """Serve the releases listing without the release after the publication write: on its first read only, or on
+        every read."""
         original, served = self.publisher.GitHub.releases_for_tag, []
 
         def listing(instance, tag):
-            if "publish" in self.stub.calls and not served:
+            if "publish" in self.stub.calls and (every or not served):
                 served.append(True)
                 return []
             return original(instance, tag)
-        with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing):
+        return served, unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing)
+
+    def test_a_listing_that_leaves_the_release_out_once_after_publication_is_lag_the_poll_waits_out(self):
+        # GitHub acknowledges the publication. The first listing read after it shows no release for the tag, and
+        # every later read lists it published: absence neither settles the poll nor stops it, so the poll reads on,
+        # and the run passes with only the publication written.
+        served, patch = self.omit_from_listing_after_publication(every=False)
+        with patch:
+            receipt, _ = self.publish()
+        self.assertEqual(served, [True])
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(self.effects(receipt), [("publish", "applied")])
+        self.assertEqual(self.stub.count("unpublish"), 0)
+
+    def test_a_listing_that_leaves_the_release_out_on_every_read_after_publication_fails(self):
+        # GitHub acknowledges the publication, and no listing read after it shows the release: the poll runs out on
+        # the read that leaves it out, and the final pass refuses that read. Only the publication is written.
+        served, patch = self.omit_from_listing_after_publication(every=True)
+        with patch:
             receipt, stderr = self.publish(expect=3)
-        self.assertTrue(served)
+        self.assertGreater(len(served), 1)
         self.assertEqual(receipt["status"], "fail")
         self.assertEqual(self.effects(receipt), [("publish", "applied")])
         self.assertEqual(self.stub.count("unpublish"), 0)

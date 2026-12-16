@@ -876,12 +876,13 @@ def readback(read, settled, judge):
 
 
 def judge_records(manifest, release_id, records=lambda value: [value] if isinstance(value, dict) else [],
-                  agree=None, facts=True, listed=False):
+                  agree=None, facts=True):
     """A poll's judge of the release's records (`records(value)`): each must still read as this run's release (the
     readback rule, in docs/agents/release-unit.md) and, with `facts`, pass every fact `check_release` judges apart
     from the state the poll waits for, and show a known state, since one in no known state settles no poll; given
     `agree` (the expected `asset_keys`), each record of this release must carry that asset list (the asset agreement
-    rule). No read may list the release more than once, and, with `listed`, none may leave it out."""
+    rule). No read may list the release more than once. A read that shows no record judges nothing: absence
+    neither settles a poll after publication nor stops it, and the final pass refuses it if the last read shows it."""
     def judge(value):
         for record in records(value):
             require(still_ours(record, manifest, release_id), str(moved_reason(record, manifest, release_id)))
@@ -895,8 +896,6 @@ def judge_records(manifest, release_id, records=lambda value: [value] if isinsta
         # Every record is this release, so a second one lists it twice, which the pass refuses (`snapshot_problems`).
         require(len(records(value)) <= 1, f"the releases naming {tag_name(manifest)} list release {release_id} more "
                 "than once")
-        require(not listed or records(value), f"the releases naming {tag_name(manifest)} do not list release "
-                f"{release_id}")
     return judge
 
 
@@ -1336,7 +1335,9 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     called with the pass so far (the assets and the endpoint) before the listing and tag reads, which can wait.
     The release polls stop at the first record that `judge_records` refuses: one that no longer reads as this run's
     release, fails another fact `check_release` judges, shows no known state, or, given `agree` (the expected
-    `asset_keys`), carries another asset list; the listing also stops at a read that leaves the release out.
+    `asset_keys`), carries another asset list. A read that shows no record (the release absent at its endpoint or
+    missing from the listing) neither settles a poll nor stops it: it is the lag the poll waits out, and the final
+    pass refuses it if the last read still shows it.
     """
     tag = tag_name(manifest)
     assets = public = current = UNREAD
@@ -1355,7 +1356,7 @@ def release_snapshot(gh, manifest, release_id, records_only=False, downloads=Fal
     if settle and not isinstance(endpoint, Failed):
         listing = attempt(lambda: readback(lambda: gh.releases_for_tag(tag), lambda listed: any(
             release.get("id") == release_id and release_state(release) == release_state(endpoint)
-            for release in listed), judge_records(manifest, release_id, lambda listed: listed, agree, listed=True)))
+            for release in listed), judge_records(manifest, release_id, lambda listed: listed, agree)))
     else:
         listing = attempt(lambda: gh.releases_for_tag(tag))
     if not records_only:

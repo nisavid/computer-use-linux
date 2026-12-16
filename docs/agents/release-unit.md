@@ -505,15 +505,16 @@ duplicate is not reported as an asset or a release not yet visible. Each poll
 passes the judge of the read it returns, as follows. A poll after publication
 also stops at a value that settles nothing but that the final pass refuses, so
 that no later read replaces it: a record in no known state (a `draft` that is
-not JSON true or false), and a listing that leaves the release out.
+not JSON true or false). Absence, at the endpoint or in the listing, neither
+settles nor stops a poll after publication: the final pass refuses it if the
+last read still shows it.
 
 - The release's own endpoint and the releases listing after publication stop
   at the first record that no longer reads as this run's release (the release
   ID this run recorded, the manifest's tag, and the candidate as its target),
   that fails another fact the final pass judges (a prerelease, for instance),
   that is in no known state, or whose asset list disagrees with the draft
-  receipt, and the listing at one that names the release more than once or
-  leaves it out.
+  receipt, and the listing at one that names the release more than once.
 - The release's own endpoint after a revert stops at a record that no longer
   reads as this run's release; it judges identity alone.
 - The listing after stage creates its draft stops at the first listing that
