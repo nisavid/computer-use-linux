@@ -4872,6 +4872,7 @@ class PublishTest(PublisherCase):
                 result = receipt["observations"]["result"]
                 self.assertIn("assets differ from the draft receipt", result)
                 if action == "PUBLISH_ANSWER_MOVED":
+                    assert fields is not None  # every moved case carries the field that moves it
                     (field, _), = fields.items()
                     self.assertIn(f"GitHub's answer to the update: release {self.release_id} {reasons[field]}", result)
                     self.assertIn(f"its own endpoint was not read (a read also failed: GET releases/{self.release_id} "
