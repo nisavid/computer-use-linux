@@ -58,6 +58,8 @@ def load_builder(directory):
 
 
 def sh(*command, cwd=None, env=None, check=True, input=None):
+    if env is None and command[:1] == ("git",):
+        env = git_env()  # a Git command never takes the caller's repository location or settings (`GIT_DIR`, ...)
     result = subprocess.run(command, cwd=cwd, env=env, input=input, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if check and result.returncode:
         raise AssertionError(f"{command} failed: {result.stderr.decode()}")
@@ -65,7 +67,11 @@ def sh(*command, cwd=None, env=None, check=True, input=None):
 
 
 def git_env():
-    return {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+    """The fixtures' Git environment: none of the caller's Git settings (a template, hooks, configuration, or a
+    repository location), and a fixed identity and date. Each `git init` and `git clone` also passes `--template=`, so
+    that no template directory copies hooks into a fixture repository."""
+    caller = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    return {**caller, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
             "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
             "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000"}
@@ -103,7 +109,7 @@ def apply_version(repo, version):
 def make_source_repo(directory, versions):
     """Clone this checkout, overlay the builder, and commit one candidate per version."""
     repo = Path(directory) / "repo"
-    sh("git", "clone", "--quiet", "--no-hardlinks", str(ROOT), str(repo))
+    sh("git", "clone", "--quiet", "--template=", "--no-hardlinks", str(ROOT), str(repo), env=git_env())
     target = repo / ".agents/fork-release"
     shutil.rmtree(target, ignore_errors=True)
     shutil.copytree(BUILDER, target, ignore=shutil.ignore_patterns("__pycache__"))
@@ -425,7 +431,7 @@ def extract_zip(archive, destination):
 
 
 def checkout_bundle(bundle, destination):
-    sh("git", "clone", "--quiet", "--branch", "catalog", str(bundle), str(destination), env=git_env())
+    sh("git", "clone", "--quiet", "--template=", "--branch", "catalog", str(bundle), str(destination), env=git_env())
 
 
 # --------------------------------------------------------------------------
@@ -600,6 +606,22 @@ def tearDownModule():
 
 # --------------------------------------------------------------------------
 # Builder
+
+
+class FixtureGitTest(unittest.TestCase):
+    def test_a_fixture_git_command_ignores_an_exported_repository_location(self):
+        # A caller such as a Git hook may export GIT_DIR: each fixture Git command still reads the repository it
+        # names, so `commit_all` returns that repository's new commit, not the exported one's.
+        with tempfile.TemporaryDirectory(prefix="cul-fork-release-gitdir-") as scratch:
+            a, b = Path(scratch) / "a", Path(scratch) / "b"
+            for repo in (a, b):
+                sh("git", "init", "--quiet", "--template=", str(repo), env=git_env())
+            first = commit_all(a, "a")
+            with unittest.mock.patch.dict(os.environ, {"GIT_DIR": str(a / ".git")}):
+                second = commit_all(b, "b")
+                self.assertEqual(sh("git", "-C", a, "rev-parse", "HEAD").stdout.decode().strip(), first)
+            self.assertNotEqual(second, first)
+            self.assertEqual(sh("git", "-C", b, "rev-parse", "HEAD", env=git_env()).stdout.decode().strip(), second)
 
 
 class BuilderTest(unittest.TestCase):
@@ -827,7 +849,7 @@ class BuilderTest(unittest.TestCase):
         # Borrow the fixture's objects directly. `git clone --shared` falls back to a
         # fetch of branch tips when the fixture is shallow, as it is in a CI checkout,
         # and the detached candidate commits would be missing.
-        sh("git", "init", "--quiet", str(clone), env=git_env())
+        sh("git", "init", "--quiet", "--template=", str(clone), env=git_env())
         (clone / ".git/objects/info/alternates").write_text(f"{self.unit.repo / '.git/objects'}\n")
         # A smudge filter in the repository's own config and attributes, and a global
         # attributes file asking for CRLF line endings.
@@ -875,7 +897,7 @@ class BuilderTest(unittest.TestCase):
 
     def test_candidate_export_refuses_gitlinks(self):
         repo = self.tmp / "gitlink.git"
-        sh("git", "init", "--quiet", "--bare", str(repo), env=git_env())
+        sh("git", "init", "--quiet", "--template=", "--bare", str(repo), env=git_env())
         blob = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=b"x\n", env=git_env(),
                               stdout=subprocess.PIPE, check=True).stdout.decode().strip()
         listing = f"100644 blob {blob}\tfile\n160000 commit {'1' * 40}\tsubmodule\n".encode()
@@ -1057,7 +1079,7 @@ class BuilderTest(unittest.TestCase):
             self.skipTest(f"cannot mount a case-folding tmpfs here: {probe.stderr.decode().strip()}")
 
         repo = self.tmp / "repo"
-        sh("git", "init", "--quiet", repo, env=git_env())
+        sh("git", "init", "--quiet", "--template=", repo, env=git_env())
         victim_file = self.tmp / "host-victim.txt"
         victim_file.write_bytes(b"HOST FILE\n")
         victim_file.chmod(0o600)
@@ -1134,7 +1156,7 @@ class BuilderTest(unittest.TestCase):
 
     def test_a_name_this_host_cannot_encode_refuses_instead_of_crashing(self):
         repo = self.tmp / "repo"
-        sh("git", "init", "--quiet", repo, env=git_env())
+        sh("git", "init", "--quiet", "--template=", repo, env=git_env())
         commit = derive_candidate(repo, None, {"café.txt": b"x\n"})
         exporter = (
             "import importlib.util, json, sys\n"

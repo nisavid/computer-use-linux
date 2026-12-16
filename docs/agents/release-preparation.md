@@ -135,12 +135,13 @@ before allocation. Actual allocation is a separately authorized, serialized
 operation that reobserves the inventory and retains its receipt.
 Changed exposed content keeps the old exposure and starts a new identity;
 changed unexposed content needs renewed construction/review evidence. Until
-reconciliation can bind an existing tag or draft (#69, for #56), the builder
-refuses real construction unless a passing publication-state record shows that
-neither the version's tag nor any release of it, draft included, exists:
-otherwise its manifest would omit their identities. The builder trusts that
-record, which its supplier must observe just before construction with access
-that lists drafts; see the [release-unit interfaces](release-unit.md).
+the builder can bind an existing tag or draft (#69), it refuses real
+construction unless a passing publication-state record shows that neither the
+version's tag nor any release of it, draft included, exists: otherwise its
+manifest would omit their identities. The builder trusts that record, which its
+supplier must observe just before construction with access that lists drafts;
+the publisher's `observe --publication-state` prints it. See the
+[release-unit interfaces](release-unit.md).
 
 ## Construct and qualify one release unit
 
@@ -199,10 +200,66 @@ consume the interfaces; neither operation allocates or publishes by itself.
    unchanged launchers, fresh caches, and no draft-only overrides. A draft
    receipt does not prove anonymous public download behavior.
 4. Only after required receipts pass, compare the observed preimage of
-   `refs/heads/latest-stable` with the authorized preimage and move it to the
-   verified immutable catalog commit. Handle an absent ref explicitly.
-   Reobserve the ref and catalog contents. A competing writer, failed public
-   download, or incomplete receipt withholds promotion.
+   `refs/heads/latest-stable` with the authorized preimage and fast-forward the
+   ref to a commit whose parent is that preimage and whose tree is the verified
+   catalog tree. Handle an absent ref explicitly: the parentless catalog commit
+   creates it. Reobserve the ref, its tree, and its parent. Before the push, a
+   competing writer, a failed public download, or an incomplete receipt
+   withholds promotion and leaves the ref where it was. After the push, the ref
+   names the promotion commit once its readback confirms it. A competing
+   writer's change to the release's assets or tag, or a failed public
+   download, that the pass after the push finds then ends the run `fail` (a
+   read that fails, `unknown`, or `refused` after a push that Git reported up
+   to date); repair it as Publisher, Recover, in
+   `release-unit.md` describes for a `promote` that failed after its push. A
+   push whose outcome is unknown, a ref read that fails, and a ref that moved
+   take Recover's own routes instead: read the ref back with `git ls-remote`
+   after an unknown push or a failed ref read, and obtain authority for the
+   ref's current preimage after a "ref moved" result or a ref that moved after
+   its readback.
+
+The publisher in `release-unit.md` (Publisher) implements steps 1, 3, and 4
+as the `stage`, `publish`, and `promote` steps of the dispatched
+`fork-release-publish.yml` workflow; they run nowhere else. Each consumes the
+reviewed manifest digest and the passing receipts of the steps before it,
+named by digest, reads every write back, and emits that stage's receipt.
+Every staging run, even one that would write nothing, and a publication write
+that is still pending refuse a candidate whose workflow files differ from
+`main`. Every such refusal, whether or not the candidate carries
+`.github/workflows/fork-release-publish.yml`, says to cut a new candidate from
+`main` and requalify it; none says to restore, delete, or roll back workflow
+files. A
+publication rerun that finds the release already published, and promotion,
+record the comparison instead, so a later workflow change on `main` does not
+block them. After a staging run with an unknown outcome, read the draft and its
+assets back with `observe`, run locally, which writes nothing and is not
+blocked by a workflow change on `main`. Stage again when `observe` shows the
+draft with assets missing, or the complete draft, which still needs the
+passing draft receipt that only `stage` issues; the rerun verifies the assets
+that already match without uploading them. When `observe` shows no release for
+the tag and the receipt records no draft-creation write, stage again: it
+creates the draft. Either rerun refuses while `main`'s workflow files differ
+from the candidate's, and its next action is then a new candidate from `main`,
+requalified. After a draft-creation write
+without a release ID (`sent` or `unknown`), or a staging run that left no
+receipt at all (SIGKILL, so whether it sent the write is unknown), follow the
+release-unit interfaces' Publisher, Recover: wait at least a minute, stage
+again only if a second `observe` still shows no release, and remove a second
+draft by hand as it describes if one appears later. When the receipt
+reports a created draft (with a release ID) that the listing did not show, wait
+until `observe` shows that draft before staging again: staging while it is
+invisible creates a second draft. If it never shows there, read that release ID
+back by its own endpoint, as the release-unit interfaces' Publisher, Recover
+describes: a release that no longer names the tag gets the escalation. Run
+`stage` again only after that read, made with a credential that has push
+access to the repository, returns 404, and returns it again on a second read.
+Until then, do not run `stage` again.
+Promotion refuses a catalog tree that carries workflow files. It moves the
+ref with a push leased on the observed preimage, so a ref that moved, was
+rewound, was deleted, or appeared meanwhile refuses the push.
+Workflow inputs, logs, and artifacts are public, so every receipt they carry
+must be public-safe. Step 2 and the public downloads in step 3 are qualification,
+outside the publisher.
 
 Retain state transitions and their receipts separately. Native qualification,
 installation/update, publication, catalog promotion, and a Linear release's
@@ -213,7 +270,9 @@ and the automated synchronization/release lifecycle are separate milestones.
 
 On interruption or uncertain write outcome, read the release ID/state, tag
 object/commit, assets by provider identity and digest, account release/current
-association, reservations, and stable ref before another write. Compare with
+association, reservations, and stable ref before another write. The
+publisher's `observe` reads the release, tag, and assets; `release-unit.md`
+(Publisher, Recover) states how each operation resumes. Compare with
 the intended manifest and retained preimages. Resume only verified missing
 steps with current authority. A failed account update can leave a non-current
 release that consumed the version; record that exposure separately from repair

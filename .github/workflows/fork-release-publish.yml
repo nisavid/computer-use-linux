@@ -1,0 +1,114 @@
+name: fork release publish
+
+# Fork-local. Runs one publisher step for a constructed, reviewed release unit:
+# `stage` creates or reconciles its draft release and uploads missing assets;
+# `publish` publishes that draft unchanged with GitHub latest selection off;
+# `promote` fast-forwards refs/heads/latest-stable from its authorized preimage
+# to a commit holding the unit's catalog tree. Each step requires its passing
+# receipts. docs/agents/release-unit.md (Publisher) defines the inputs and
+# receipts; docs/agents/release-preparation.md is the procedure. Upstream crate
+# and npm publication stays in ci.yml behind its upstream repository guard.
+#
+# The repository is public, so these inputs, the run log, and the artifacts
+# carry only public-safe values: names, IDs, versions, and digests.
+
+on:
+  workflow_dispatch:
+    inputs:
+      step:
+        description: stage, publish, or promote
+        required: true
+        type: choice
+        options:
+          - stage
+          - publish
+          - promote
+      unit_run_id:
+        description: ID of the workflow run in this repository whose artifact holds the release unit
+        required: true
+      unit_artifact:
+        description: Name of that artifact; it holds release-unit.tar
+        required: true
+        default: fork-release-unit
+      manifest_sha256:
+        description: SHA-256 of the release manifest, as recorded at review
+        required: true
+      receipt_sha256:
+        description: SHA-256 digests of the step's prerequisite receipts, separated by spaces
+        required: true
+      receipt_runs:
+        description: IDs of earlier fork-release-publish runs whose receipt artifacts hold named receipts, separated by spaces
+        required: false
+        default: ''
+      stable_preimage:
+        description: promote only; the authorized latest-stable commit, or absent
+        required: false
+        default: ''
+
+permissions: {}
+
+# One publication operation at a time across staging, publication, and promotion.
+concurrency:
+  group: fork-release-publication
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: validate the release unit and receipts
+    if: github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the publisher and the candidate's history
+      actions: read # download the unit and receipt artifacts
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: check the unit and receipts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STEP: ${{ inputs.step }}
+          UNIT_RUN_ID: ${{ inputs.unit_run_id }}
+          UNIT_ARTIFACT: ${{ inputs.unit_artifact }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          RECEIPT_SHA256: ${{ inputs.receipt_sha256 }}
+          RECEIPT_RUNS: ${{ inputs.receipt_runs }}
+          STABLE_PREIMAGE: ${{ inputs.stable_preimage }}
+        run: bash .agents/fork-release/run-in-actions.sh check
+
+  effect:
+    name: run the publisher step
+    needs: validate
+    if: github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # stage or publish the release, or move refs/heads/latest-stable
+      actions: read # download the unit and receipt artifacts
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: run the step
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          STEP: ${{ inputs.step }}
+          UNIT_RUN_ID: ${{ inputs.unit_run_id }}
+          UNIT_ARTIFACT: ${{ inputs.unit_artifact }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          RECEIPT_SHA256: ${{ inputs.receipt_sha256 }}
+          RECEIPT_RUNS: ${{ inputs.receipt_runs }}
+          STABLE_PREIMAGE: ${{ inputs.stable_preimage }}
+        # exec: the publisher holds the step's PID, so a cancellation signal reaches it and it writes its receipt.
+        run: exec bash .agents/fork-release/run-in-actions.sh run
+      - name: keep the step's receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fork-release-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fork-release/out/
+          if-no-files-found: error
