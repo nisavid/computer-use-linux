@@ -1854,15 +1854,26 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
     """
     already = outcome == "already-published"
     endpoint, assets = partial.endpoint, problems.get("assets")
+    shown = {"tag_name": tag_name(manifest), "target_commitish": manifest["candidate_commit"]} | {
+        field: value for field, value in answer.items() if value is not None} if isinstance(answer, dict) else None
     if isinstance(endpoint, Failed) and isinstance(assets, Stop):
         # The assets are confirmed to differ and the release's state is unread: no revert, the change reported first.
+        # Identity first, as `classify_publication` judges it: an answer that shows another release, by a field it
+        # carries, gets the escalation for an answer, `fail` once acknowledged, beside the change and the failed read.
+        if shown is not None and not still_ours(shown, manifest, release_id):
+            conclude(manifest, release_id, shown, "publish-answer", "unknown" if outcome == "unknown" else "fail",
+                     "after publication, GitHub's answer to the update", f"; the release's assets differ from the "
+                     f"draft receipt: {assets}; and its own endpoint was not read{failed_reads(problems)}",
+                     assets.detail)
         conclude(manifest, release_id, endpoint, "publish-readback", "refused" if already else "unknown",
                  f"after publication, the release's assets differ from the draft receipt: {assets}",
                  detail=assets.detail)
     if isinstance(endpoint, Failed):
         return  # the release's state is unread: no revert, and the whole pass decides
     published = release_state(endpoint) == "published"
-    if outcome == "unknown" and not published:
+    # Identity first, as `classify_publication` judges it: an unacknowledged answer that shows another release gets the
+    # escalation there, never the advice to publish again. Only a field the answer carries can show that.
+    if outcome == "unknown" and not published and (shown is None or still_ours(shown, manifest, release_id)):
         # The release may be published anyway, so its assets are judged as the run that published judges them; with no
         # acknowledgement this run sends no revert, and a failed read of them leaves it unknown, named beside the state.
         lead = f"publishing release {release_id} has an unknown outcome"
@@ -1871,8 +1882,6 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
                      f", and its assets differ from the draft receipt: {assets}", assets.detail)
         conclude(manifest, release_id, endpoint, "unconfirmed", "unknown", lead, failed_reads(problems))
     answered = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None
-    shown = {"tag_name": tag_name(manifest), "target_commitish": manifest["candidate_commit"]} | {
-        field: value for field, value in answer.items() if value is not None} if isinstance(answer, dict) else None
     # In this choice, only a field the answer carries can show another release: one it omits shows nothing.
     if isinstance(answer, dict) and assets is None and answered != asset_keys(receipted) and still_ours(
             shown, manifest, release_id):

@@ -2521,10 +2521,11 @@ class PublisherCode:
     FIRST_PASS = ("first", "already")
     CONCLUSIONS = {"conclude", "require_ours", "withhold_revert", "return_to_draft"}
     # The identity gates each function must hold: `conclude`'s claim, `require_ours`'s, in `contain_publication` the
-    # records the pass already read (GitHub's answer to the update and the endpoint) before a revert, and the
-    # acknowledged answer before the withheld revert for its asset list, and in `return_to_draft` the read just
-    # before the revert and GitHub's answer to it.
-    GATES = {"conclude": 1, "require_ours": 1, "contain_publication": 2, "return_to_draft": 2}
+    # records the pass already read (GitHub's answer to the update and the endpoint) before a revert, the answer
+    # before the withheld revert for its asset list, before the exit for an unread endpoint and changed assets, and
+    # before the exit for an unknown outcome, and in `return_to_draft` the read just before the revert and GitHub's
+    # answer to it.
+    GATES = {"conclude": 1, "require_ours": 1, "contain_publication": 4, "return_to_draft": 2}
     EMITTERS = {"Stop", "refuse", "require"}
     # The publisher's own functions that turn whatever a call inside the function they are handed raises (an
     # `ApiError` or a `Stop`) into a value: a call inside a lambda handed to one of them emits nothing.
@@ -4577,6 +4578,33 @@ class PublishTest(PublisherCase):
                 self.assertNotIn("Reconcile the published release by hand", receipt["next_action"])
                 self.assertEqual(receipt["next_action"], getattr(self.publisher, action))
 
+    def test_an_unacknowledged_answer_that_shows_another_release_escalates(self):
+        # GitHub's answer to the publication names no valid release ID, so the write is unacknowledged, and the
+        # release's endpoint still reads as a draft. An answer that shows another tag or target gets the identity
+        # escalation, never the advice to publish again once the draft is confirmed unchanged; one that shows this
+        # run's release keeps it.
+        cases = (("another target", {"target_commitish": "e" * 40}, "PUBLISH_ANSWER_MOVED"),
+                 ("another tag", {"tag_name": "v9.9.9"}, "PUBLISH_ANSWER_MOVED"),
+                 ("this run's release", {}, None))
+        for label, fields, action in cases:
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+
+                def answering(instance, released, payload, fields=fields):  # the update is not applied
+                    answer = {key: value for key, value in self.stub.releases[released].items() if key != "id"}
+                    return answer | fields | {"draft": False}
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering):
+                    receipt, _ = self.publish(expect=4)
+                self.assertEqual(receipt["status"], "unknown")
+                self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+                if action:
+                    self.assertEqual(receipt["next_action"], getattr(self.publisher, action))
+                else:
+                    self.assertRegex(receipt["next_action"], "publish again only once it is confirmed to be an "
+                                                             "unchanged draft")
+
     def test_a_failed_record_read_before_publication_does_not_hide_what_the_other_record_shows(self):
         # The first pass reads the release's own endpoint and the releases listing. When one read fails, a
         # contradiction that the other confirms (a second release naming the tag, or a record of another tag) decides
@@ -4764,6 +4792,62 @@ class PublishTest(PublisherCase):
                 self.assertIn("assets differ from the draft receipt", result)
                 self.assertIn(f"release {self.release_id} is not shown to be this run's publication, since reading it "
                               "back failed: GET releases/", result)
+
+    def test_an_answer_that_shows_another_release_is_judged_first_beside_changed_assets_and_an_unread_release(self):
+        # The assets change before publication, and every read of the release after it fails. An answer that shows
+        # another tag or target, by a field it carries, gets the escalation for an answer at once, `fail` once
+        # acknowledged and `unknown` without a release ID, and the message names the answer, the change, and the
+        # failed read. An answer that omits its tag, and a lost answer, show no other release: the escalation for a
+        # release that was not read. No revert is sent in any case.
+        def swap(stub):
+            asset = stub.releases[self.release_id]["assets"][0]
+            stub.assets[asset].update({"data": b"swapped", "digest": None})
+        update, read = self.publisher.GitHub.update_release, self.publisher.GitHub.release
+        reasons = {"tag_name": "names another tag", "target_commitish": "targets another commit than the candidate"}
+        cases = (("acknowledged, another tag", {"tag_name": "v9.9.9"}, True, "fail", "PUBLISH_ANSWER_MOVED"),
+                 ("acknowledged, another target", {"target_commitish": "e" * 40}, True, "fail", "PUBLISH_ANSWER_MOVED"),
+                 ("no release ID, another tag", {"tag_name": "v9.9.9"}, False, "unknown", "PUBLISH_ANSWER_MOVED"),
+                 ("no release ID, another target", {"target_commitish": "e" * 40}, False, "unknown",
+                  "PUBLISH_ANSWER_MOVED"),
+                 ("an answer that omits its tag", {"tag_name": None}, True, "unknown", "UNREAD_ESCALATION"),
+                 ("a lost answer", None, None, "unknown", "UNREAD_ESCALATION"))
+        for label, fields, acknowledged, status, action in cases:
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+                state = {"armed": False}
+                if fields is None:
+                    self.stub.faults["publish"] = "drop-after"
+                self.stub.before["publish"] = lambda stub, state=state: (swap(stub), state.update(armed=True))
+
+                def answering(instance, released, payload, fields=fields, acknowledged=acknowledged):
+                    answer = update(instance, released, payload)
+                    if fields is None:
+                        return answer
+                    answer = {key: value for key, value in answer.items() if acknowledged or key != "id"}
+                    return {key: value for key, value in (answer | fields).items() if value is not None}
+
+                def failing(instance, released, state=state):
+                    if state["armed"]:
+                        raise self.publisher.ApiError("GET", f"releases/{released}", 503)
+                    return read(instance, released)
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "release", failing):
+                    receipt, _ = self.publish(expect=self.publisher.EXIT[status])
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.effects(receipt), [("publish", "applied" if acknowledged else "unknown")])
+                self.assertEqual((receipt["status"], receipt["next_action"]), (status, getattr(self.publisher, action)))
+                result = receipt["observations"]["result"]
+                self.assertIn("assets differ from the draft receipt", result)
+                if action == "PUBLISH_ANSWER_MOVED":
+                    (field, _), = fields.items()
+                    self.assertIn(f"GitHub's answer to the update: release {self.release_id} {reasons[field]}", result)
+                    self.assertIn(f"its own endpoint was not read (a read also failed: GET releases/{self.release_id} "
+                                  "returned HTTP 503", result)
+                else:
+                    self.assertIn(f"release {self.release_id} is not shown to be this run's publication, since "
+                                  "reading it back failed: GET releases/", result)
 
     def test_a_failed_asset_read_after_publication_does_not_hide_a_confirmed_release_contradiction(self):
         # After publication the release is marked a prerelease and the read of its assets fails: the confirmed

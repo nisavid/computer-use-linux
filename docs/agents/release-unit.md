@@ -868,7 +868,15 @@ differ, still reads the listing
 and the tag, so a contradiction they confirm (a tag that moved, for instance)
 is reported before the failed read, and the release is never taken for a draft.
 When the assets already differ, the run ends at once, naming them and the
-failed read, with the escalation for a release that was not read.
+failed read, with the escalation for a release that was not read. The
+exception is GitHub's answer to the update when a field it carries shows
+another release ID, tag, or target: identity comes first, so the run still
+ends at once, names what the answer shows beside the changed assets and the
+failed read, and takes the identity escalation for an answer, `fail` (`unknown`
+when it names no release ID), as above. An answer that only omits its tag or
+target shows no other release, so that answer, a lost answer, and a
+verify-only rerun take the escalation for a release that was not read
+(`test_an_answer_that_shows_another_release_is_judged_first_beside_changed_assets_and_an_unread_release`).
 A run that sent the publish request and reads the release as published,
 whether GitHub's answer came back or was lost,
 then reads the assets once more, judged the same way, bytes included, since the
@@ -994,7 +1002,10 @@ now, and make it a draft by hand if it is published and still shows that
 release ID, tag, and target, then reconcile its assets with the draft receipt.
 Both hold only while that read shows this run's release: one that no longer
 does, or that reads as absent, ends with the escalation instead, and makes no
-claim that the release still reads as a draft.
+claim that the release still reads as a draft. So does an answer that shows
+another tag or target by a field it carries: it gets the identity escalation
+for an answer, still `unknown`, never the advice to publish again
+(`test_an_unacknowledged_answer_that_shows_another_release_escalates`).
 A verify-only rerun that then finds the assets differing writes nothing and
 refuses with the make-it-a-draft instruction. `promote` refuses a release that
 is a draft or whose assets are incomplete or differ from the manifest; for a
