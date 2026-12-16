@@ -65,6 +65,13 @@ def sha256(data):
 # A stub of the GitHub REST endpoints the publisher uses
 
 
+def dispositions():
+    """SIGTERM's and SIGINT's handlers, and which of the two are blocked: `main` leaves each as the caller set it,
+    an inherited `SIG_IGN` included."""
+    return (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT),
+            {signal.SIGTERM, signal.SIGINT} & signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+
 class Drop(Exception):
     """Close the connection without a response."""
 
@@ -1129,6 +1136,31 @@ class StageTest(PublisherCase):
         self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
         self.assertIn("(Publisher, Recover, in docs/agents/release-unit.md)", receipt["next_action"])
 
+    def test_an_unknown_create_judges_the_release_it_takes_from_the_first_listing(self):
+        # The create's answer is lost, and the first listing that shows a release shows it published; later listings
+        # show a draft again (stale or lagging). The release this run takes is judged as that first listing shows
+        # it, so the run fails before any upload; it never passes on the later draft read. Control: when every
+        # listing shows it published, the run fails the same way.
+        original = self.publisher.GitHub.releases_for_tag
+        for label, published_reads in (("one published read", 1), ("every read published", 99)):
+            with self.subTest(label):
+                self.reset()
+                self.stub.faults["create"] = "drop-after"
+                served = []
+
+                def listing(instance, tag, published_reads=published_reads, served=served):
+                    listed = original(instance, tag)
+                    if listed and len(served) < published_reads and "create" in self.stub.calls:
+                        served.append(True)
+                        return [dict(item, draft=False) for item in listed]
+                    return listed
+                with unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing):
+                    receipt, stderr = self.stage(expect=3)
+                self.assertEqual(receipt["status"], "fail")
+                self.assertRegex(stderr, "unknown outcome, and release .* is already published")
+                self.assertEqual(self.effects(receipt), [("create-draft", "unknown")])
+                self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
+
     def test_an_unknown_create_with_nothing_visible_stops_unknown(self):
         self.stub.faults["create"] = "drop-before"
         receipt, _ = self.stage(expect=4)
@@ -1155,6 +1187,71 @@ class StageTest(PublisherCase):
         receipt, _ = self.stage(expect=4)
         self.assertEqual(self.stub.count(f"upload:{name}"), 2)  # one in each staging run, never a retry within one
         self.assertNotIn(name, self.asset_names(self.staged_release()))
+
+    def shows_once(self, extra, when):
+        """Patch the asset listing: the first read for which `when(stub calls, reads so far)` holds also lists
+        `extra(listed)`."""
+        original, shown, reads = self.publisher.GitHub.release_assets, [], []
+
+        def listing(instance, release_id):
+            listed = original(instance, release_id)
+            reads.append(release_id)
+            if not shown and when(self.stub.calls, len(reads)):
+                shown.append(True)
+                return listed + [extra(listed)]
+            return listed
+        return unittest.mock.patch.object(self.publisher.GitHub, "release_assets", listing), shown
+
+    def test_an_asset_listed_once_by_the_upload_gate_or_poll_is_judged_then(self):
+        # Another writer's asset under an unapproved name, or an approved name listed twice, shows in one read of the
+        # upload loop and is gone by the final pass. That read is judged as the final pass judges the listing, and
+        # no further upload follows: `refused` before any write of this run, otherwise `fail`. A later read never
+        # replaces it, so the run never passes.
+        names = sorted(self.fixture.assets())
+        unapproved = lambda listed: dict(self.EXTRA)  # noqa: E731
+        twice = lambda listed: dict(listed[0])  # noqa: E731
+        # The first listing read is the check before the loop; the next is the gate before the first upload.
+        cases = (("gate, after the draft's creation", unapproved, lambda calls, reads: reads == 2, None, False,
+                  "fail", 0),
+                 ("gate, after an upload", unapproved, lambda calls, reads: reads == 3, None, False, "fail", 1),
+                 ("gate, an approved name twice", twice, lambda calls, reads: reads == 3, None, False, "fail", 1),
+                 ("gate, before any write", unapproved, lambda calls, reads: reads == 2, None, True, "refused", 0),
+                 ("poll of an uncertain upload", unapproved, lambda calls, reads: f"upload:{names[0]}" in calls,
+                  "drop-after", False, "fail", 1))
+        for label, extra, when, fault, existing, status, uploads in cases:
+            with self.subTest(label):
+                self.reset()
+                if existing:  # a draft this run reconciles: the listing before the loop is read unpatched
+                    self.stub.add_release(target=self.fixture.candidate)
+                if fault:
+                    self.stub.faults[f"upload:{names[0]}"] = fault
+                patch, shown = self.shows_once(extra, when)
+                with patch:
+                    receipt, stderr = self.stage(expect=self.publisher.EXIT[status])
+                self.assertEqual(shown, [True])
+                self.assertEqual(receipt["status"], status)
+                self.assertEqual(len([c for c in self.stub.calls if c.startswith("upload:")]), uploads)
+                self.assertRegex(stderr, "unapproved asset|more than once")
+                self.assertIn(receipt["next_action"], (self.publisher.RECONCILE_UNAPPROVED,
+                                                       self.publisher.RECONCILE_ASSET))
+
+    def test_an_uncertain_upload_that_lands_under_an_unapproved_name_fails(self):
+        # This run's upload, its answer lost, lands under a name the manifest does not approve: the readback's listing
+        # confirms an unapproved asset, which outranks the uploaded name not being visible, so the run fails at once.
+        name, original = sorted(self.fixture.assets())[0], self.publisher.GitHub.upload_asset
+
+        def renaming(instance, release_id, asset, data, content_type):
+            if asset != name:
+                return original(instance, release_id, asset, data, content_type)
+            original(instance, release_id, "renamed.bin", data, content_type)
+            raise self.publisher.UnknownOutcome("injected")
+        with unittest.mock.patch.object(self.publisher.GitHub, "upload_asset", renaming):
+            receipt, stderr = self.stage(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertEqual(self.effects(receipt)[-1], ("upload", "unknown"))
+        self.assertRegex(stderr, "has an unknown outcome, and the release holds an unapproved asset")
+        self.assertNotIn("is not visible", stderr)
+        self.assertEqual(receipt["next_action"], self.publisher.RECONCILE_UNAPPROVED)
 
     def test_a_failed_upload_that_leaves_a_starter_asset_fails(self):
         name = sorted(self.fixture.assets())[0]
@@ -2378,9 +2475,10 @@ class PublisherCode:
     FIRST_PASS = ("first", "already")
     CONCLUSIONS = {"conclude", "require_ours", "withhold_revert", "return_to_draft"}
     # The identity gates each function must hold: `conclude`'s claim, `require_ours`'s, in `contain_publication` the
-    # records the pass already read (GitHub's answer to the update and the endpoint) before a revert, and in
-    # `return_to_draft` the read just before the revert and GitHub's answer to it.
-    GATES = {"conclude": 1, "require_ours": 1, "contain_publication": 1, "return_to_draft": 2}
+    # records the pass already read (GitHub's answer to the update and the endpoint) before a revert, and the
+    # acknowledged answer before the withheld revert for its asset list, and in `return_to_draft` the read just
+    # before the revert and GitHub's answer to it.
+    GATES = {"conclude": 1, "require_ours": 1, "contain_publication": 2, "return_to_draft": 2}
     EMITTERS = {"Stop", "refuse", "require"}
     # The publisher's own functions that turn whatever a call inside the function they are handed raises (an
     # `ApiError` or a `Stop`) into a value: a call inside a lambda handed to one of them emits nothing.
@@ -2587,7 +2685,8 @@ ASSET_CORRUPTIONS = {
            lambda asset: {**asset, "id": str(asset["id"])}),
     "name": (lambda asset: {**asset, "name": "other.zip"},),
     "size": (lambda asset: {k: v for k, v in asset.items() if k != "size"},
-             lambda asset: {**asset, "size": asset["size"] + 1}),
+             lambda asset: {**asset, "size": asset["size"] + 1},
+             lambda asset: {**asset, "size": float(asset["size"])}),  # equal as a number, never as a receipted key
     "state": (lambda asset: {k: v for k, v in asset.items() if k != "state"},
               lambda asset: {**asset, "state": "starter"}),
 }
@@ -2735,6 +2834,65 @@ class ClassCheckTest(unittest.TestCase):
                     "require", "refuse", "check_release", "require_tag_at_candidate"))]
             with self.subTest(judge=name):
                 self.assertTrue(refusals)
+
+    # What each poll reads, and the judges a poll of it may take. A release's records are judged one by one, each
+    # by the calls `PER_RECORD` pins, so that the record a poll settles on is judged on its facts and not only by
+    # how many there are; the tag by `require_tag_at_candidate`. The asset listings take list judges.
+    POLL_READS = {"release": {"judge_records"}, "releases_for_tag": {"judge_records", "judge_one_release"},
+                  "tag": {"judge_tag"}, "release_assets": {"judge_uploads", "judge_asset_lists"}}
+    PER_RECORD = {"judge_records": {"still_ours", "check_release"}, "judge_one_release": {"check_release"}}
+
+    def test_every_poll_judges_the_facts_of_the_record_it_settles_on(self):
+        """Polls, by what they read: every `readback` or `resolve` call reads one of the `POLL_READS` and takes one of
+        its judges. Each judge of a release's records calls the `PER_RECORD` checks on each record inside a loop
+        over the records (so `judge_one_release` judges the release a lost draft creation takes as its draft, not
+        only how many the listing shows); `judge_records(..., facts=False)`, which judges identity alone, is taken
+        only by `return_to_draft`, whose caller judges identity alone and ends no run `pass`; `judge_tag` calls
+        `require_tag_at_candidate` on the read. The asset listings take list judges: `judge_asset_lists` compares
+        the whole list, and `judge_uploads` refuses an unapproved name and a name listed twice (the behavior tests).
+        The upload poll is the one settle that may pass over an incomplete (`starter`) read: the upload state is
+        what that poll waits for, and the asset that ends up under the name is verified by its bytes, by its caller,
+        from the read the poll returned and before any further write (a starter-only poll ends `fail`:
+        `test_a_failed_upload_that_leaves_a_starter_asset_fails`). Covered: a judge of a release's records that
+        counts them only, a poll that takes a judge of another read, and an identity-only judge outside the revert.
+        Not covered: which facts `check_release` judges (the behavior tests)."""
+        polls = [(call, owner) for call, owner in self.calls("readback") + self.calls("resolve")
+                 if isinstance(call.func, ast.Name) and owner != "resolve"]
+        uploads = []
+        for call, owner in polls:
+            judge = call.args[2] if len(call.args) > 2 else next(
+                keyword.value for keyword in call.keywords if keyword.arg == "judge")
+            assert isinstance(judge, ast.Call) and isinstance(judge.func, ast.Name), ast.dump(call)
+            reads = {node.func.attr for node in ast.walk(call.args[0]) if isinstance(node, ast.Call)
+                     and isinstance(node.func, ast.Attribute) and node.func.attr in self.POLL_READS}
+            with self.subTest(owner=owner, line=call.lineno):
+                self.assertEqual(len(reads), 1, ast.unparse(call.args[0]))
+                self.assertIn(judge.func.id, self.POLL_READS[reads.pop()])
+                facts = next((keyword.value for keyword in judge.keywords if keyword.arg == "facts"), None)
+                self.assertTrue(facts is None or owner == "return_to_draft", ast.unparse(judge))
+            if judge.func.id == "judge_uploads":
+                uploads.append((call, owner))
+        for name, checks in self.PER_RECORD.items():
+            called = set()
+            for loop in (node for node in ast.walk(self.code.functions[name]) if isinstance(node, ast.For)):
+                target = getattr(loop.target, "id", None)
+                called |= {node.func.id for node in ast.walk(loop) if isinstance(node, ast.Call)
+                           and isinstance(node.func, ast.Name) and any(getattr(arg, "id", None) == target
+                                                                       for arg in node.args)}
+            with self.subTest(judge=name):
+                self.assertLessEqual(checks, called)
+        tag = self.code.functions["judge_tag"]
+        self.assertIn(f"require_tag_at_candidate(manifest, {tag.body[-1].value.args.args[0].arg})",
+                      ast.unparse(tag))
+        (call, owner), = uploads
+        handler = next(node for node in ast.walk(self.code.functions[owner]) if isinstance(node, ast.ExceptHandler)
+                       and call in list(ast.walk(node)))
+        text = [ast.unparse(statement) for statement in handler.body]
+        settled = next(index for index, line in enumerate(text) if "judge_uploads(" in line)
+        self.assertTrue(text[settled].startswith("assets = resolve("), text[settled])
+        self.assertTrue(text[settled + 1].startswith("visible = [asset for asset in assets "), text[settled + 1])
+        self.assertTrue(any("verify_asset(gh, visible[0]" in line for line in text[settled + 2:]))
+        self.assertFalse([line for line in text if "upload_asset(" in line or "record.write(" in line])
 
     def test_every_answer_to_a_release_update_is_judged_as_that_releases_record(self):
         """GitHub answers: every answer to an update sent to a release's own ID goes straight into `answer_record`,
@@ -3281,6 +3439,32 @@ class PublishTest(PublisherCase):
         self.assertIn("a record of it this run read no longer shows this run's publication, so the publisher sent no "
                       f"revert: release {self.release_id}'s record names another release ID", stderr)
         self.assertIs(self.stub.releases[self.release_id]["draft"], False)
+
+    def test_a_publication_answer_naming_another_release_escalates_whatever_assets_it_shows(self):
+        # GitHub's answer to the update names another release ID while the run's own reads of the assets agree with
+        # the draft receipt. An answer that names another release gets the identity escalation, `fail`, whether its
+        # asset list differs from the draft receipt's or not (the control): compare-and-retry is only for an answer
+        # that is this release. No revert is sent, and nothing is resent.
+        update = self.publisher.GitHub.update_release
+        for label, extra in (("other assets", True), ("the receipted assets", False)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, f"d-{extra}.json")
+
+                def answer(instance, released, payload, extra=extra):
+                    stored = update(instance, released, payload)
+                    if payload.get("draft") is not False:
+                        return stored
+                    assets = list(stored.get("assets") or []) + ([dict(self.EXTRA)] if extra else [])
+                    return dict(stored, id=self.release_id + 1, assets=assets)
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answer):
+                    receipt, stderr = self.publish(expect=3)
+                self.assertEqual((receipt["status"], self.effects(receipt)), ("fail", [("publish", "applied")]))
+                self.assertEqual(receipt["next_action"], self.publisher.PUBLISH_ANSWER_MOVED)
+                self.assertIn(f"release {self.release_id}'s record names another release ID", stderr)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.stub.count("publish"), 1)
 
     def test_a_changed_release_whose_pass_read_shows_another_tag_gets_no_revert(self):
         # The pass's read of the release's own endpoint shows another tag, and both reads of the assets confirm a
@@ -5793,7 +5977,7 @@ class PublishTest(PublisherCase):
             Path.write_text = write_text
 
     def test_a_receipt_that_cannot_be_written_ends_without_a_traceback(self):
-        original = Path.write_text
+        original, before = Path.write_text, dispositions()
 
         def full(path, *args, **kwargs):
             if path.name == "publish-receipt-full.json":
@@ -5810,9 +5994,7 @@ class PublishTest(PublisherCase):
         self.assertNotIn("No space left", stderr + stdout)
         self.assertEqual(json.loads(stdout)["status"], "pass")
         self.assertEqual(self.stub.count("publish"), 1)
-        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
-        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
-        self.assertFalse({signal.SIGTERM, signal.SIGINT} & signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        self.assertEqual(dispositions(), before)
 
     def test_changed_assets_are_contained_first_whatever_the_direct_read_shows(self):
         self.stub.before["publish"] = lambda stub: self.swap_asset()
@@ -5978,6 +6160,7 @@ class PublishTest(PublisherCase):
         def interrupt():
             raise KeyboardInterrupt()
 
+        before = dispositions()
         for label, fire in (("SIGTERM", terminate), ("interrupt", interrupt)):
             with self.subTest(label, write="sent"):
                 self.stub.releases[self.release_id]["draft"] = True  # each case starts from the staged draft
@@ -5995,7 +6178,7 @@ class PublishTest(PublisherCase):
                 self.assertEqual(receipt["status"], "refused")
                 self.assertEqual(self.stub.count("publish"), writes + 1)
                 self.assertRegex(receipt["observations"]["result"], "interrupted before any write")
-        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertEqual(dispositions(), before)
 
     def test_an_interrupted_publication_leaves_an_unknown_receipt(self):
         original = self.publisher.GitHub.update_release
@@ -6009,6 +6192,7 @@ class PublishTest(PublisherCase):
             os.kill(os.getpid(), signal.SIGTERM)
             return result
 
+        before = dispositions()
         for label, patched in (("interrupt", interrupt), ("SIGTERM", terminate)):
             with self.subTest(label):
                 self.stub.releases[self.release_id]["draft"] = True  # each case starts from the staged draft:
@@ -6018,7 +6202,7 @@ class PublishTest(PublisherCase):
                 self.assertEqual(receipt["status"], "unknown")
                 self.assertEqual(self.effects(receipt), [("publish", "sent")])
                 self.assertRegex(receipt["observations"]["result"], "interrupted after a write was sent")
-        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertEqual(dispositions(), before)
 
 
 class CaseEnvironmentTest(unittest.TestCase):
@@ -6044,10 +6228,14 @@ class PromoteTest(PublisherCase):
         publication, _ = self.operation("publish", receipts=self.publish_receipts(draft))
         self.publication = self.save(publication, "publication.json")
         self.remote = self.tmp / "remote.git"
-        subprocess.run(["git", "init", "--quiet", "--bare", str(self.remote)], check=True)
-        # As a branch rule would: the remote refuses any update that is not a fast-forward.
-        subprocess.run(["git", "-C", str(self.remote), "config", "receive.denyNonFastForwards", "true"], check=True)
+        # The fixture's Git commands ignore the caller's Git configuration, whose default object format, for one, would
+        # make the remote refuse the catalog's SHA-1 objects.
         self.git_env = builder_tests.git_env()
+        subprocess.run(["git", "init", "--quiet", "--bare", "--object-format=sha1", str(self.remote)], check=True,
+                       env=self.git_env)
+        # As a branch rule would: the remote refuses any update that is not a fast-forward.
+        subprocess.run(["git", "-C", str(self.remote), "config", "receive.denyNonFastForwards", "true"], check=True,
+                       env=self.git_env)
         self.pushes = []
         original = self.publisher.GIT
 
@@ -6197,18 +6385,18 @@ class PromoteTest(PublisherCase):
                               receipts=receipts or self.promote_receipts(), expect=expect, output=output)
 
     def git(self, *args):
-        return subprocess.run(["git", "-C", str(self.remote), *args], stdout=subprocess.PIPE,
-                              check=True).stdout.decode().strip()
+        return subprocess.run(["git", "-C", str(self.remote), *args], stdout=subprocess.PIPE, check=True,
+                              env=self.git_env).stdout.decode().strip()
 
     def stable(self):
         result = subprocess.run(["git", "-C", str(self.remote), "rev-parse", "--verify", "--quiet",
-                                 "refs/heads/latest-stable"], stdout=subprocess.PIPE)
+                                 "refs/heads/latest-stable"], stdout=subprocess.PIPE, env=self.git_env)
         return result.stdout.decode().strip() or None
 
     def make_commit(self, message, parent=None):
         """Create an empty-tree commit inside the remote and return it."""
         tree = subprocess.run(["git", "-C", str(self.remote), "mktree"], input=b"", stdout=subprocess.PIPE,
-                              check=True).stdout.decode().strip()
+                              check=True, env=self.git_env).stdout.decode().strip()
         return subprocess.run(["git", "-C", str(self.remote), "commit-tree", tree, *(["-p", parent] if parent else []),
                                "-m", message], stdout=subprocess.PIPE, check=True,
                               env=self.git_env).stdout.decode().strip()
@@ -6217,7 +6405,7 @@ class PromoteTest(PublisherCase):
         """Move or delete latest-stable inside the remote, as a writer outside the workflow would."""
         command = ["update-ref", "refs/heads/latest-stable", commit] if commit else \
             ["update-ref", "-d", "refs/heads/latest-stable"]
-        subprocess.run(["git", "-C", str(self.remote), *command], check=True)
+        subprocess.run(["git", "-C", str(self.remote), *command], check=True, env=self.git_env)
 
     def seed_stable(self, message="previous catalog", parent=None):
         """Point latest-stable at a new commit and return it."""
@@ -6385,12 +6573,13 @@ class PromoteTest(PublisherCase):
 
     def test_a_catalog_tree_with_workflow_files_refuses(self):
         probe = self.tmp / "probe.git"
-        subprocess.run(["git", "init", "--quiet", "--bare", str(probe)], check=True)
+        subprocess.run(["git", "init", "--quiet", "--bare", "--object-format=sha1", str(probe)], check=True,
+                       env=self.git_env)
         bundle = self.fixture.unit / f"computer-use-linux-{REAL}-catalog.bundle"
         subprocess.run(["git", "-C", str(probe), "fetch", "--quiet", str(bundle), "refs/heads/catalog:refs/heads/c"],
-                       check=True)
+                       check=True, env=self.git_env)
         entry = subprocess.run(["git", "-C", str(probe), "ls-tree", "--name-only", "refs/heads/c"],
-                               stdout=subprocess.PIPE, check=True).stdout.decode().split()[0]
+                               stdout=subprocess.PIPE, check=True, env=self.git_env).stdout.decode().split()[0]
         # Stand in for a catalog that carries workflow files: guard a directory this catalog does carry.
         with unittest.mock.patch.object(self.publisher, "CATALOG_FORBIDDEN_DIR", entry):
             receipt, stderr = self.promote(expect=2)
@@ -7342,13 +7531,15 @@ class WorkflowTest(unittest.TestCase):
     def test_receipt_lists_with_a_line_break_or_a_tab_are_refused_before_any_download(self):
         # `read` takes only the first line of its input: a list split across lines would lose its later entries. Each
         # list holds only its entries, commas (for digests), and spaces, and is refused otherwise before any download.
+        # A run named twice is refused there too: its receipt artifacts would be extracted twice into one folder.
         script = ROOT / ".agents/fork-release/run-in-actions.sh"
         digests = ("b" * 64, "c" * 64)
         refused = [("RECEIPT_SHA256", "\n".join(digests), "receipt_sha256 must hold only digests, commas, and spaces"),
                    ("RECEIPT_SHA256", "\t".join(digests), "receipt_sha256 must hold only digests, commas, and spaces"),
                    ("RECEIPT_SHA256", f"{digests[0]}\n", "receipt_sha256 must hold only digests, commas, and spaces"),
                    ("RECEIPT_RUNS", "7\n8", "receipt_runs must hold only run IDs and spaces"),
-                   ("RECEIPT_RUNS", "7\t8", "receipt_runs must hold only run IDs and spaces")]
+                   ("RECEIPT_RUNS", "7\t8", "receipt_runs must hold only run IDs and spaces"),
+                   ("RECEIPT_RUNS", "7 8 7", "receipt_runs names run 7 twice")]
         accepted = [("RECEIPT_SHA256", ",".join(digests)), ("RECEIPT_SHA256", " ".join(digests)),
                     ("RECEIPT_SHA256", f"{digests[0]}, {digests[1]}"), ("RECEIPT_RUNS", "7 8"), ("RECEIPT_RUNS", "")]
         with tempfile.TemporaryDirectory() as tmp:

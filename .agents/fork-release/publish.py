@@ -520,7 +520,7 @@ STAGE_AGAIN = "Run stage again and publish with the draft receipt it writes."
 RECEIPT_ASSET_FIELDS = {
     "id": lambda value, expected: api_id(value) is not None,
     "name": lambda value, expected: value == expected["name"],
-    "size": lambda value, expected: value == expected["size"],
+    "size": lambda value, expected: type(value) is int and value == expected["size"],
     "state": lambda value, expected: value == "uploaded",
 }
 
@@ -878,15 +878,19 @@ def judge_tag(manifest):
     return lambda current: require_tag_at_candidate(manifest, current)
 
 
-def judge_one_release(tag):
+def judge_one_release(manifest):
     """A poll's judge of the releases listing after a draft creation whose answer was lost: at most one names the
-    tag."""
+    tag, and the one it names passes the draft checks, since stage takes that record as its draft."""
+    tag = tag_name(manifest)
+
     def judge(listed):
         ids = [item.get("id") for item in listed]
         if len(ids) > 1:
             raise Stop("fail", f"the releases naming {tag} are {ids}: a competing writer created another",
                        "Reconcile the competing releases (Publisher, Recover, in docs/agents/release-unit.md); stage "
                        "refuses until exactly one draft names the tag.")
+        for record in listed:  # the listing validated the ID
+            check_release(record, manifest, True, record.get("id"))
     return judge
 
 
@@ -897,15 +901,22 @@ def judge_asset_lists(*expected):
                                  "the draft receipt's")
 
 
-def judge_uploads(uncertain):
-    """The upload gate, and a poll's judge of the asset listing: no asset whose upload had an unknown outcome
-    (`uncertain`, by name) may be listed more than once, since which of its listings that upload wrote is unknown."""
+def judge_uploads(manifest, uncertain):
+    """The upload gate, and a poll's judge of the asset listing: it refuses what `verify_release_assets` refuses from
+    the list alone, an asset under a name the manifest does not approve or an approved name listed more than once,
+    so that no later read replaces one that showed either. An asset whose upload had an unknown outcome (`uncertain`,
+    by name) listed twice is named as such, since which of its listings that upload wrote is unknown."""
+    expected = expected_assets(manifest)
+
     def judge(listed):
         names = [asset.get("name") for asset in listed]
-        twice = sorted(name for name in uncertain if names.count(name) > 1)
+        for asset in listed:  # an unapproved name is the provider's text: the message names the asset by its ID
+            require(asset.get("name") in expected, f"the release holds an unapproved asset (ID {asset.get('id')})",
+                    RECONCILE_UNAPPROVED)
+        twice = sorted(name for name in set(names) if names.count(name) > 1)
         if twice:
-            refuse(f"the release lists {twice[0]!r}, whose upload had an unknown outcome, more than once",
-                   RECONCILE_ASSET)
+            refuse(f"the release lists {twice[0]!r}" + (", whose upload had an unknown outcome," if twice[0] in
+                   uncertain else "") + " more than once", RECONCILE_ASSET)
     return judge
 
 
@@ -1033,6 +1044,7 @@ def verify_asset(gh, asset, expected):
 RECONCILE_ASSET = ("Preserve the exposed asset and reconcile it: an upload retry never replaces different bytes, "
                    "and changed content needs a new identity. An incomplete (starter) upload holds no bytes; "
                    "after reading it back, remove it by hand before staging again.")
+RECONCILE_UNAPPROVED = "Reconcile the unapproved asset; the publisher never deletes or replaces one."
 RECONCILE_PUBLISHED = ("Reconcile the published release's assets by hand: stage changes only a draft, and the "
                        "publisher never adds or replaces an asset of a published release; promotion is withheld.")
 CONFIRM_PUBLICATION = ("Read the release back before any further write; publish again only once it is confirmed to be "
@@ -1086,8 +1098,8 @@ def verify_release_assets(gh, release_id, manifest):
         if name not in expected:
             # An unapproved name is the provider's text: the message names the asset by its ID.
             change.add((asset["id"], name, "unapproved"))
-            refusals.append((0, f"the release holds an unapproved asset (ID {asset['id']})",
-                             "Reconcile the unapproved asset; the publisher never deletes or replaces one.", detail))
+            refusals.append((0, f"the release holds an unapproved asset (ID {asset['id']})", RECONCILE_UNAPPROVED,
+                             detail))
             continue
         if names.count(name) > 1:
             change.add((asset["id"], name, "duplicate"))
@@ -1588,7 +1600,7 @@ def stage(ctx, record, gh, args):
                 raise Stop("fail", f"GitHub's answer to draft creation shows that {stop}", stop.next_action) from None
         except UnknownOutcome as error:
             entry.update(outcome="unknown", error=str(error))
-            found = resolve(lambda: gh.releases_for_tag(tag), lambda value: len(value) > 0, judge_one_release(tag),
+            found = resolve(lambda: gh.releases_for_tag(tag), lambda value: len(value) > 0, judge_one_release(manifest),
                             f"draft creation for {tag} has an unknown outcome", readback_action("stage"))
             # `resolve` failed the run on a second release: which one this run created is unknown, and a later
             # listing that shows one is no proof of the other's absence.
@@ -1638,9 +1650,9 @@ def stage(ctx, record, gh, args):
     for name in missing:
         listed = gh.release_assets(release_id)
         try:  # no upload follows an upload with an unknown outcome whose asset is listed twice (the upload gate)
-            judge_uploads(uncertain)(listed)
-        except Stop as twice:
-            raise upload_stop("fail", str(twice), twice.next_action) from None
+            judge_uploads(manifest, uncertain)(listed)
+        except Stop as gate:  # `refused` before any write of this run, which `finish` makes `fail` after one
+            raise upload_stop(gate.status, str(gate), gate.next_action) from None
         # An asset of this name that a competing writer uploaded meanwhile is left alone; the final pass judges it.
         if any(asset.get("name") == name for asset in listed):
             record.effect("upload", name=name, outcome="present-before-write")
@@ -1673,15 +1685,15 @@ def stage(ctx, record, gh, args):
             uncertain.add(name)
             assets = resolve(lambda: gh.release_assets(release_id),
                              lambda value: any(asset.get("name") == name and asset.get("state") == "uploaded"
-                                               for asset in value), judge_uploads(uncertain), unknown, again,
+                                               for asset in value), judge_uploads(manifest, uncertain), unknown, again,
                              upload_stop)
-            # `resolve` failed the run on an uncertain upload's asset listed twice, before this asset's absence.
+            # `resolve` failed the run on an unapproved asset or one listed twice, this run's upload under another
+            # name included, before this asset's absence.
             visible = [asset for asset in assets if asset.get("name") == name]
             if not visible:
                 raise upload_stop("unknown", f"{unknown} and the asset is not visible",
-                                  "Read the draft's assets back again. If the draft holds an asset under a name "
-                                  "the manifest does not approve, reconcile its assets by hand before staging again; "
-                                  "otherwise stage again only once the asset's absence is confirmed.") from None
+                                  "Read the draft's assets back again; stage again only once the asset's absence "
+                                  "is confirmed.") from None
             # Judge the visible asset before any further write: a name alone does not show its state or bytes.
             try:
                 reason = verify_asset(gh, visible[0], expected[name])
@@ -1758,7 +1770,7 @@ def publish(ctx, record, gh, args):
         # An earlier run published this release; verify it, write nothing.
         entry = record.effect("publish", release_id=release_id, outcome="already-published")
     else:
-        require_workflows_match(ctx.workflows, candidate)  # only the write waits on matching workflow files
+        require_workflows_match(ctx.workflows, candidate)  # only the write needs matching workflow files
         # The last pass before the write: the provider offers no conditional publication. An asset changed after its
         # read is judged by the readback below: the same change on two reads of the assets returns the release to
         # draft, and one only GitHub's answer or a release record shows ends the run unknown with no revert. Nothing
@@ -1856,9 +1868,12 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
                      f", and its assets differ from the draft receipt: {assets}", assets.detail)
         conclude(manifest, release_id, endpoint, "unconfirmed", "unknown", lead, failed_reads(problems))
     answered = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None
-    if isinstance(answer, dict) and assets is None and answered != asset_keys(receipted):
+    if isinstance(answer, dict) and assets is None and answered != asset_keys(receipted) and (
+            outcome != "applied" or still_ours(answer, manifest, release_id)):
         # The run's own asset read agrees with the draft receipt, but the answer does not, or shows no complete asset
-        # list (GitHub documents one as required): one of the two was stale or faulty, so no revert is sent.
+        # list (GitHub documents one as required): one of the two was stale or faulty, so no revert is sent. An
+        # acknowledged answer that names another release gets the identity escalation instead
+        # (`classify_publication`); one that names none is judged as a read of this release.
         listed = answered is not None
         withhold_revert(record, manifest, release_id, "after publication, GitHub's answer to the update " + (
             "shows assets that differ from the draft receipt" if listed else "shows no complete asset list"), None,

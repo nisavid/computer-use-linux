@@ -42,8 +42,12 @@ for digest in "${digests[@]}"; do
   [[ $digest =~ ^[0-9a-f]{64}$ ]] || refuse "each receipt_sha256 entry must be a SHA-256 digest"
 done
 ((${#runs[@]} <= 4)) || refuse "receipt_runs names at most four runs"
+# A run named twice would extract its receipt artifacts twice into one folder, which gh refuses mid-download.
+declare -A named=()
 for run in "${runs[@]}"; do
   [[ $run =~ ^[0-9]{1,20}$ ]] || refuse "each receipt_runs entry must be a workflow run ID"
+  [[ -z ${named[$run]:-} ]] || refuse "receipt_runs names run $run twice"
+  named[$run]=1
 done
 # promote requires the destination preimage; stage and publish ignore it, but a value given must have the same shape.
 if [[ $STEP == promote || -n ${STABLE_PREIMAGE:-} ]]; then

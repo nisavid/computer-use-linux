@@ -457,6 +457,9 @@ The last two are accepted on a condition the owner set: every lost race in the
 window is caught, and the run never ends `pass` on a state different from what
 this run would have written. Residual windows, below, lists the windows known
 to remain, whether the owner has accepted each, and the cases that end `pass`.
+It also lists a sixth accepted window, outside the publisher and accepted by
+the owner's recorded decision rather than on this basis: the manual delete of a
+duplicate draft in Recover, step 3.
 
 Each write is checked by one verification pass: it reads the release's assets,
 verified by their bytes (with, for `promote`, their anonymous downloads); then
@@ -508,12 +511,18 @@ passes the judge of the read it returns, as follows.
 - The listing after stage creates its draft stops at the first listing that
   shows a release, and at one that shows a record other than the draft; after a
   creation whose answer was lost, at one that shows more than one release
-  naming the tag.
+  naming the tag, and the release it shows is judged by the draft checks before
+  stage takes it as its draft.
 - A tag poll waits for the tag to exist and stops at one that does not peel to
   the candidate.
 - The asset listing after an upload whose answer was lost stops at a listing
-  that shows that asset, or any other asset whose upload had an unknown
-  outcome, more than once.
+  that shows that asset complete, an asset under a name the manifest does not
+  approve, or an approved name more than once. An unapproved name ends the run
+  `fail` even when the uploaded name is not visible, since a confirmed fact
+  outranks an unsettled one: this run's own upload landing under another name
+  fails at once. A listing that shows the asset incomplete (`starter`) does not
+  settle the poll; the asset that ends up under the name is verified by its
+  bytes.
 - When GitHub's answer to the publication update lists assets other than the
   draft receipt's, the asset listing is read until it shows the answer's list,
   and stops at the first read that shows neither the answer's list nor the
@@ -562,10 +571,16 @@ repaired between the second read of the assets and the fresh read of the
 release just before the revert: that read checks identity only, since checking
 the assets again would only move the window to the next read. The run then
 ends `fail` with the release a draft again. If the draft receipt recorded the
-tag, publishing again on the same receipts restores it. Otherwise the
-publication created the tag, which the draft receipt does not record, so a
-retry on the same receipts refuses: run `stage` again and requalify, as Recover
-describes (`test_a_returned_tagless_draft_refuses_the_same_receipts`).
+tag, publishing again on the same receipts restores it, but only while
+`main`'s workflow files still match the candidate's: that publish is a pending
+write, which refuses a difference. Otherwise the publication created the tag,
+which the draft receipt does not record, so a retry on the same receipts
+refuses: run `stage` again and requalify, as Recover describes
+(`test_a_returned_tagless_draft_refuses_the_same_receipts`). In either case,
+once `main`'s workflow files differ, the next action is a new candidate cut
+from `main` and requalified: a new version, while the returned release's
+downloads stay withdrawn. Restoring them otherwise needs a recorded maintainer
+decision.
 
 Identity, not authorship, decides what this run's release is: the release ID it
 staged, with the manifest's tag and the candidate as its target. When GitHub's
@@ -695,13 +710,18 @@ the final pass fails and no fact contradicts the draft, the run ends `unknown`
 with the usual readback next action. An upload counts as applied only when
 GitHub's answer names a complete (`uploaded`) asset with the uploaded name; any
 other answer leaves its outcome unknown for a readback, as a lost answer does,
-and the upload is not resent. Once an upload's outcome is unknown, no later
-upload is sent while the release lists that asset more than once, since which
-of its listings the upload wrote is unknown: the upload gate checks the
-readback of every upload whose outcome is unknown, before that upload's own
-asset is judged visible or not, and the asset listing read before every later
-upload, and the run fails with the next action to reconcile the asset by hand
-(`test_no_upload_follows_an_uncertain_upload_whose_asset_is_listed_twice`).
+and the upload is not resent. No upload is sent while the release lists an
+asset under a name the manifest does not approve, or an approved name more
+than once: once an upload's outcome is unknown, which of its listings it wrote
+is unknown, and either fact is one the final pass refuses. The upload gate
+checks the readback of every upload whose outcome is unknown, before that
+upload's own asset is judged visible or not, and the asset listing read before
+every upload, so that no later read replaces one that showed such an asset.
+The run then stops with the next action to reconcile the asset by hand:
+`refused` before any write of this run, `fail` after one, the draft's creation
+included
+(`test_no_upload_follows_an_uncertain_upload_whose_asset_is_listed_twice`,
+`test_an_asset_listed_once_by_the_upload_gate_or_poll_is_judged_then`).
 The final pass reads the assets before both
 release records, so a draft published while its bytes are verified is not
 recorded as staged: the run refuses, or fails after an upload it made. A rerun
@@ -827,9 +847,13 @@ asset changed. When the run's own read of the assets agrees with the draft
 receipt but the answer does not (its assets differ, or it shows no complete
 list), one of the two was stale or faulty, so the run sends no revert, records
 a `revert-to-draft` effect `withheld`, and ends `unknown`, with the next action
-given below for a second read that agrees with the draft receipt. The same
-change on two reads of the asset listing is returned to draft, as below, and
-ends `fail` (the containment exception above).
+given below for a second read that agrees with the draft receipt. An answer
+that acknowledges the write but names another release is not compared this
+way: whatever assets it shows, it gets the identity escalation, ends `fail`,
+and no revert is sent
+(`test_a_publication_answer_naming_another_release_escalates_whatever_assets_it_shows`).
+The same change on two reads of the asset listing is returned to draft, as
+below, and ends `fail` (the containment exception above).
 When GitHub's answer is lost, or on a verify-only rerun, there is no answer, and
 the release's own records still carry its assets, so the asset agreement rule
 above keeps the asset listing from deciding alone. The readback after the
@@ -1183,7 +1207,7 @@ creates an annotated tag, fails the run.
 | `publish`: the last pass's reads of the tag, the release, and the listing before the publication update, to the update | Accepted, on the owner's condition above | A tag created, moved, or replaced; the release's tag name or target edited; the release marked prerelease or deleted; or a second release naming the tag. | The readback after the update, which fails the run for a recorded tag that moved or a tag that no longer peels to the candidate, also when the read of the release's own endpoint fails. When the draft receipt records none, a lightweight tag created at the candidate is recorded as the publication's tag, and an annotated tag fails the run and is not recorded. A record retagged or retargeted, in GitHub's answer to the update or in the readback, gets no revert, and the run's next action escalates; a second release never passes. Committed tests drive these cases: `test_a_publication_that_no_longer_shows_this_release_escalates` (a retag or retarget acknowledged by the update: `fail`, escalating), `test_a_draft_retagged_while_its_publication_has_an_unknown_outcome_escalates` (a retag with the update's outcome unknown: `unknown`, escalating), `test_a_draft_retargeted_while_its_publication_answer_is_lost_escalates` (a retarget with GitHub's answer lost: `unknown`, escalating), `test_a_tag_replaced_during_publication_fails_the_publication` (`fail`), `test_an_annotated_tag_created_during_a_tagless_publication_is_not_adopted` (an annotated tag: `fail`, not recorded; a lightweight tag at the candidate: `pass`, recorded), `test_a_tag_created_at_another_commit_during_a_tagless_publication_fails_it` (`fail`), `test_a_draft_marked_prerelease_during_its_publication_fails_it` (`fail`), `test_a_draft_deleted_during_its_publication_never_passes` (deleted before the update applies: GitHub answers 404, and the run is `refused` with nothing written; deleted while the update is in flight: `unknown`, escalating), `test_a_second_release_created_during_publication_fails_it` (a second release: `fail`), and `test_a_second_release_after_publication_does_not_skip_the_revert` (a second release with a changed asset: `fail`, returned to draft). |
 | `publish`: the read of the release just before a revert, to the revert | Accepted | The record is retargeted to another tag or commit. | GitHub's answer to the revert, when it shows the change: the run ends `unknown` and escalates. Otherwise nothing in the run: the revert may reach a record that is no longer this publication. |
 | `publish`: GitHub's answer to a revert, to the readback after it | Not recorded as accepted | The record is retargeted to another tag or commit. | The readback, which ends the run `unknown` and escalates when the record no longer shows the release ID this run recorded, the manifest's tag, and the candidate as its target, even when a later read of the poll shows a draft that does (the readback rule); the revert is not resent (`test_a_revert_readback_keeps_the_first_read_that_no_longer_shows_this_publication`). |
-| `stage`: the reads of the tag and the listing before the draft is created, to the creation | Not recorded as accepted | Another release naming the tag, or the tag itself, appears. | The listing read after the creation, which fails the run when it shows another release naming the tag; when the creation's answer was lost, a listing that shows one release takes it as this run's draft once it passes the draft checks. The final pass checks the tag. |
+| `stage`: the reads of the tag and the listing before the draft is created, to the creation | Not recorded as accepted | Another release naming the tag, or the tag itself, appears. | The listing read after the creation, which fails the run when it shows another release naming the tag; when the creation's answer was lost, a listing that shows one release takes it as this run's draft only when that release, as that listing shows it, passes the draft checks; a release that fails them fails the run (`test_an_unknown_create_judges_the_release_it_takes_from_the_first_listing`). The final pass checks the tag. |
 | `stage`: the read of the draft just before an upload, to the upload | Accepted, on the owner's condition above | The draft is published, retagged, retargeted, marked prerelease, or deleted, or a competing writer uploads an asset of the same name. | The read before the next upload, or the final pass. When the release reads as published there, or in a final pass that confirms it, the run fails; its next action is to make the release a draft by hand and reconcile its assets while it still shows the release ID this run recorded, the manifest's tag, and the candidate as its target, and otherwise to leave its visibility alone and escalate. Any other difference from the manifest stops the run, `fail` after an upload of this run and `refused` before one, and a confirmed difference is reported before a failed read. When a read in the final pass fails and no fact contradicts the draft, the run ends `unknown` with the usual readback next action. Committed tests drive these cases: `test_a_draft_published_while_staging_uploads_names_the_manual_repair` (published: `fail`), `test_a_staged_record_retargeted_and_published_is_not_named_for_a_manual_draft` (retagged and published: `fail`, escalating), `test_a_final_pass_contradiction_is_reported_before_a_failed_read` (marked prerelease: `fail`), `test_a_draft_retagged_or_retargeted_while_staging_uploads_fails` (retagged or retargeted, still a draft: `fail`), `test_an_uncertain_upload_on_a_draft_published_meanwhile_names_the_publication` (published while an upload's outcome is uncertain: the upload's own exit reads the release once by its ID and names the publication, `fail` or `unknown`), `test_a_draft_deleted_while_staging_uploads_never_passes` (deleted before the upload applies: GitHub answers 404, and the run fails with the releases to reconcile; deleted while the upload is in flight, with its answer lost: `unknown`), `test_a_competing_upload_of_other_bytes_fails_and_is_preserved` (`fail`), and `test_a_competing_upload_of_the_same_bytes_is_reconciled` (the manifest's bytes: `pass`, recorded). |
 | `promote`: the last pass before the push, to the push | Not recorded as accepted | An asset or the tag changes, or a second release names the tag (a same-name upload with the manifest's exact bytes is the same-bytes upload above and passes, `test_a_same_bytes_upload_passes_promotion`); the lease covers only the ref. | The pass after the push, which ends the run `fail` with the stable ref already naming the release, or `unknown` when the release's reads of its assets disagree (the asset agreement rule; `refused` before the push or after a push that wrote nothing, `test_an_asset_disagreement_after_the_push_leaves_the_promotion_unknown`, `test_an_asset_disagreement_after_a_push_that_wrote_nothing_refuses`). A confirmed change is reported first, naming any read of the pass that failed; with no confirmed change, a failed read ends the run `unknown`. A release retargeted after publish's readback, in this gap or before promote starts, does not stop promotion, and what it serves is unaffected: promote does not judge a published release's target, for the reasons given above, and publish's identity check judges it through publish's readback. |
 | `stage` and `publish`: after the final pass | Not recorded as accepted | Any fact the receipt binds. | The next step's own checks; the receipt's `observed_at` dates the pass. |
@@ -1329,7 +1353,7 @@ repository, digests, and a commit ID.
 | `unit_artifact` | That artifact's name, by default `fork-release-unit`. |
 | `manifest_sha256` | The reviewed manifest digest. |
 | `receipt_sha256` | The step's prerequisite receipt digests, separated by spaces. |
-| `receipt_runs` | Earlier `fork-release-publish` runs whose receipt artifacts hold named receipts, separated by spaces. |
+| `receipt_runs` | Earlier `fork-release-publish` runs whose receipt artifacts hold named receipts, separated by spaces, each named once. |
 | `stable_preimage` | `promote` only: the authorized preimage, or `absent`. Other steps ignore it, but refuse a value of another shape. |
 
 The unit artifact holds `release-unit.tar`, a tar of the construction
@@ -1354,7 +1378,11 @@ uploads them.
 An artifact expires after 90 days, and construction cannot replace an expired
 unit once the version's tag or draft exists: it refuses to construct a version
 that has either. So retain the exact `release-unit.tar` and every receipt a
-later step names outside workflow artifacts until promotion passes. When the
+later step names outside workflow artifacts while the stable catalog names the
+release, that is, until a later promotion supersedes it, not only until
+promotion passes: repairing a promoted release that loses an asset (Recover)
+restores it with the retained unit's bytes, and the `promote` rerun after that
+repair takes the same receipts. When the
 unit artifact or a receipt artifact has expired, upload the retained files
 unchanged as a unit artifact from a run in this repository, with the receipts
 as top-level `.json` files, and dispatch with that run's ID and the original
@@ -1519,8 +1547,9 @@ fails. The way out is by hand:
 After an unknown or failed `publish` result, dispatch `publish` again: a
 release that reads as published with the receipted assets is verified without a
 write, whatever workflow changes `main` has taken meanwhile. A release that
-still reads as a draft needs the write, which waits until `main`'s workflow
-files match the candidate's. The exception is a `publish` that failed because
+still reads as a draft needs the write, which refuses while `main`'s workflow
+files differ from the candidate's; its next action is then a new candidate cut
+from `main` and requalified. The exception is a `publish` that failed because
 the tag was replaced during publication or no longer peels to the candidate
 (its receipt says to reconcile the tag, and that promotion is withheld):
 dispatching it again cannot recover it, since a rerun refuses such a tag, or a
@@ -1537,9 +1566,14 @@ stays withheld, and the release needs a recorded maintainer decision. A
 applied) leaves a draft whose assets differ from the draft receipt: reconcile
 them by hand. `publish` refuses that draft while its assets differ from the
 draft receipt. Once they are exactly the receipted assets again, and the draft
-receipt recorded the tag, dispatch `publish` again with the same receipts;
+receipt recorded the tag, dispatch `publish` again with the same receipts,
+which works only while `main`'s workflow files still match the candidate's;
 otherwise, including a draft receipt that recorded no tag (the first
-publication created it), run `stage` again and requalify. When GitHub did not
+publication created it), run `stage` again and requalify. Once `main`'s
+workflow files differ, either rerun refuses, and its next action is a new
+candidate cut from `main` and requalified: a new version, while the returned
+release's downloads stay withdrawn. Restoring them otherwise needs a recorded
+maintainer decision. When GitHub did not
 acknowledge the publication, that `fail` says another writer may have published
 the release: it is reconciled with the manifest the same way before it is
 published again. A `publish` whose next action is to read the assets back and

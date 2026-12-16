@@ -203,8 +203,13 @@ consume the interfaces; neither operation allocates or publishes by itself.
    `refs/heads/latest-stable` with the authorized preimage and fast-forward the
    ref to a commit whose parent is that preimage and whose tree is the verified
    catalog tree. Handle an absent ref explicitly: the parentless catalog commit
-   creates it. Reobserve the ref, its tree, and its parent. A competing writer,
-   failed public download, or incomplete receipt withholds promotion.
+   creates it. Reobserve the ref, its tree, and its parent. Before the push, a
+   competing writer, a failed public download, or an incomplete receipt
+   withholds promotion and leaves the ref where it was. After the push, the ref
+   already names the promotion commit: a competing writer's change or a failed
+   public download that the pass after the push finds ends the run `fail` (a
+   read that fails, `unknown`); repair it as Publisher, Recover, in
+   `release-unit.md` describes for a `promote` that failed after its push.
 
 The publisher in `release-unit.md` (Publisher) implements steps 1, 3, and 4
 as the `stage`, `publish`, and `promote` steps of the dispatched
