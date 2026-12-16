@@ -751,7 +751,11 @@ write too, so treat it the same way. Recover gives the wait, the second read,
 and the way out when a second draft names the tag. When the receipt reports a
 created draft (with a release ID) that the listing did not show, wait until
 `observe` shows that draft before staging again: staging while it is invisible
-creates a second draft.
+creates a second draft. `observe` lists by tag, so a draft that another writer
+retagged never shows there: read the recorded release ID back by its own
+endpoint, and when that release no longer names the manifest's tag, do not
+change its visibility and escalate rather than wait. Do not run `stage` again
+while the recorded release ID still exists.
 
 `publish` requires that exactly the receipted release names the tag. It reads
 the release at its own endpoint and in the releases listing to decide whether
@@ -1264,7 +1268,10 @@ repository, the workflow ref, and the branch ref. In Actions an operation
 prints only a summary of its receipt (status, kind, digests, identities,
 effects, procedure revision, and next action) and its message, and `check`
 prints only its result or its refusal message; the local detail of a stop is
-printed only outside Actions. Argument parsing is the one exception: it
+printed only outside Actions. `observe` is local-only: its full observation
+holds provider fields that it has not validated, so in Actions it refuses and
+prints nothing, apart from `--publication-state`, which prints only validated
+identifiers (`test_the_full_observation_is_refused_in_actions`). Argument parsing is the one exception: it
 rejects an argument it cannot parse by echoing it before any receipt exists,
 so the workflow passes only arguments its wrapper has validated.
 
@@ -1512,11 +1519,14 @@ and a next action that names `observe` to compare asset lists names only what
 it shows
 (`test_observation_shows_the_asset_list_of_every_read_publish_compares`). It
 does not read `refs/heads/latest-stable`: read that ref back with
-`git ls-remote` and compare it with the authorized preimage and the derived
-promotion commit.
+`git ls-remote` and compare it with the authorized preimage and the promotion
+commit that the run's receipt records (`identities.promotion_commit`, bound
+before any push).
 Dispatching `promote` again with the same preimage is a retry, not a read: it
-verifies a ref already at the derived promotion commit without a write, and
-pushes a ref still at the preimage.
+verifies a ref already at the promotion commit without a write, and pushes a
+ref still at the preimage. With no receipt (SIGKILL), or one that records no
+promotion commit, that retry is the route: nothing else derives the commit
+without a write.
 After an unknown `stage` result, read the draft and its assets back with
 `observe`, run locally; a workflow change on `main` does not block it.
 When it shows the draft with assets missing, or the complete draft, which
@@ -1534,7 +1544,11 @@ again only if a second `observe` still shows no release: the write may have
 applied while the listing lags. If a second draft names the tag later, use
 the way out below. When the receipt reports a created draft (with a release ID)
 that the listing did not show, wait until `observe` shows that draft before
-staging again: staging while it is invisible creates a second draft. A
+staging again: staging while it is invisible creates a second draft. If it
+never shows there, read that release ID back by its own endpoint: a release
+that no longer names the manifest's tag (another writer retagged it) gets the
+escalation, with its visibility unchanged, and `stage` is not run again while
+that release ID still exists. A
 `starter` asset holds no bytes; after reading it back, remove it by hand, then
 stage again. An asset with different bytes stays exposed and needs
 reconciliation and a new identity, never a replacement.
@@ -1649,10 +1663,11 @@ tag object that the publication receipt records needs that tag object restored
 by hand, outside the publisher; then dispatch `promote` again with the same
 preimage, which verifies the ref without a write and checks the tag and the
 assets again. After an unknown push, read the ref back with `git ls-remote` and
-compare it with the authorized preimage and the derived promotion commit. When
-it is one of the two and the authority for that preimage still holds, retry by
-dispatching `promote` again with the same preimage: a ref that already is the
-derived promotion commit is verified without a write. After a "ref moved"
+compare it with the authorized preimage and the promotion commit that the
+receipt records (`identities.promotion_commit`). When it is one of the two and
+the authority for that preimage still holds, retry by dispatching `promote`
+again with the same preimage: a ref that already is the promotion commit is
+verified without a write. With no receipt, that retry is the route. After a "ref moved"
 result, read the ref and obtain authority for its current preimage before
 promoting again. After a refused push that left the ref at its preimage (a
 branch rule or a hook refused the update), resolve that cause, then dispatch

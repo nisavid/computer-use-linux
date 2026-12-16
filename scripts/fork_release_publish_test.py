@@ -1055,6 +1055,12 @@ class StageTest(PublisherCase):
         self.assertEqual(receipt["status"], "unknown")
         self.assertRegex(stderr, "not visible in the listing")
         self.assertNotRegex(stderr, "competing")
+        # `observe` lists by tag, so the wait has a way out for a draft another writer retagged: a read by its ID.
+        self.assertIn(self.publisher.CREATED_NOT_VISIBLE, receipt["next_action"])
+        self.assertIn("read it by its ID (`gh api repos/<owner>/<repo>/releases/<release-id>`)",
+                      self.publisher.CREATED_NOT_VISIBLE)
+        self.assertIn(self.publisher.ESCALATE, self.publisher.CREATED_NOT_VISIBLE)
+        self.assertIn("Staging again while it exists can create a second draft", self.publisher.CREATED_NOT_VISIBLE)
         self.assertEqual([c for c in self.stub.calls if c.startswith("upload")], [])
         self.stage()  # once the listing shows the draft, staging reconciles it without creating another
         self.assertEqual(self.stub.count("create"), 1)
@@ -1103,6 +1109,7 @@ class StageTest(PublisherCase):
                       "receipt does not name, is removed by hand; then dispatch again the step that refused", action)
         self.assertIn("(Publisher, Recover, in docs/agents/release-unit.md)", action)
         self.assertIn("wait until `observe` shows", action)
+        self.assertIn(self.publisher.CREATED_NOT_VISIBLE, action)
 
     def test_both_exits_of_an_unknown_create_name_the_stage_recovery(self):
         self.stub.faults["create"] = "drop-before"
@@ -6922,6 +6929,10 @@ class PromoteTest(PublisherCase):
         self.assertIn("Read refs/heads/latest-stable back with `git ls-remote`", receipt["next_action"])
         self.assertIn("with the same preimage is a retry, not a read", receipt["next_action"])
         self.assertNotIn("observe", receipt["next_action"])
+        # The promotion commit to compare with is the one the receipt binds before the push, not a local derivation.
+        self.assertIn("the promotion commit this receipt records (`identities.promotion_commit`",
+                      receipt["next_action"])
+        self.assertRegex(receipt["identities"]["promotion_commit"], "^[0-9a-f]{40}$")
 
     def test_promotion_after_a_workflow_change_on_main_records_it_and_proceeds(self):
         change_workflows(self, self.fixture.repo)
@@ -7630,6 +7641,18 @@ class ObserveTest(PublisherCase):
         # Once staged, the draft's identity belongs in the draft receipt, so a renewed construction refuses (#69).
         status, _, stderr = builder_tests.run_cli(builder, "validate", manifest, "--publication-state", path)
         self.assertEqual(status, 2, stderr)
+
+    def test_the_full_observation_is_refused_in_actions(self):
+        # Workflow logs are public: in Actions only the validated publication state is printed.
+        self.stage()
+        with unittest.mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+            status, stdout, stderr = self.run_cli("observe", "--api-url", self.stub.base, "--full-version", REAL)
+            self.assertEqual((status, stdout), (2, ""))
+            self.assertIn("the full observation is local-only", stderr)
+            status, stdout, _ = self.run_cli("observe", "--api-url", self.stub.base, "--full-version", REAL,
+                                             "--publication-state")
+            self.assertEqual(status, 0)
+            self.assertIn("release_id", json.loads(stdout))
 
     def test_observation_reads_drafts_and_assets_without_writing(self):
         self.stage()

@@ -1156,6 +1156,10 @@ READ_BY_ID = ("Read it back by the release ID this run recorded, with a read-onl
 MOVED = (f"no longer shows {THIS_RELEASE}: it may now serve another release. {READ_BY_ID}; {ESCALATE}. Promotion is "
          "withheld.")
 STAGED_RELEASE_MOVED = f"The release this run staged is published and {MOVED}"
+# `observe` lists by tag, so a created draft that another writer retagged never shows there: the wait needs a way out.
+CREATED_NOT_VISIBLE = ("A retagged draft never shows there: read it by its ID (`gh api "
+                       f"repos/<owner>/<repo>/releases/<release-id>`); if it no longer names the tag, {ESCALATE}. "
+                       "Staging again while it exists can create a second draft.")
 REVERT_ANSWER_MOVED = f"In GitHub's answer to the revert, the release {MOVED}"
 REVERT_READBACK_MOVED = f"After the revert, the release {MOVED}"
 PUBLISH_ANSWER_MOVED = f"In GitHub's answer to the publication, the release {MOVED}"
@@ -1637,7 +1641,7 @@ def stage(ctx, record, gh, args):
             # The listing may lag the write; an empty one shows no competitor, only that the draft is not visible yet.
             raise Stop("unknown", f"draft {created_id} was created, but it is not visible in the listing of "
                        f"the releases naming {tag}", "Read the releases for this tag back with `observe` before any "
-                       "further write; once the draft is visible, stage again to reconcile it.")
+                       f"further write; once the draft is visible, stage again to reconcile it. {CREATED_NOT_VISIBLE}")
         if ids != [created_id]:
             raise Stop("fail", f"after creating draft {created_id}, the releases naming {tag} are {ids}: a "
                        "competing writer created another", "Reconcile the competing releases; stage refuses until "
@@ -2269,9 +2273,10 @@ def readback_action(operation, tail="before any further write"):
     """The recovery read for an unresolved run: `observe` covers the release, tag, and assets, not the stable ref."""
     if operation == "promote":
         return (f"Read {STABLE_REF} back with `git ls-remote` and compare it with the authorized preimage and the "
-                f"derived promotion commit, {tail}. Dispatching promote again with the same preimage is a retry, not a "
-                "read: it verifies a ref already at the promotion commit without a write, and pushes a ref still at "
-                "the preimage.")
+                "promotion commit this receipt records (`identities.promotion_commit`, bound before any push), "
+                f"{tail}. Dispatching promote again with the same preimage is a retry, not a read: it verifies a ref "
+                "already at the promotion commit without a write, and pushes a ref still at the preimage; it is also "
+                "the route when no receipt, or no recorded promotion commit, is at hand.")
     action = f"Read the release, tag, and assets back with `observe`, {tail}."
     if operation == "stage":
         # The docs' stage recovery: an absent release is staged again, but a reported draft is waited for first.
@@ -2283,8 +2288,8 @@ def readback_action(operation, tail="before any further write"):
                    "second `observe` still shows no release. If a second draft later names the tag, `stage`, "
                    "`publish`, and `promote` refuse until the extra draft, the one the passing draft receipt does "
                    "not name, is removed by hand; then dispatch again the step that refused (Publisher, Recover, in "
-                   "docs/agents/release-unit.md). When this receipt reports a created draft (with a release ID), "
-                   "wait until `observe` shows it before staging again.")
+                   "docs/agents/release-unit.md). For a created draft, wait until `observe` shows it. "
+                   f"{CREATED_NOT_VISIBLE}")
     return action
 
 
@@ -2675,6 +2680,11 @@ def public_summary(receipt, text):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command in ("observe", "check"):
+        if args.command == "observe" and in_actions() and not args.publication_state:
+            # The full observation prints provider fields that are not validated; workflow logs are public.
+            print("fork-release publish: refused: the full observation is local-only; in Actions, use "
+                  "--publication-state", file=sys.stderr)
+            return EXIT["refused"]
         with tempfile.TemporaryDirectory(prefix="cul-publish-") as scratch:
             try:
                 output = observe(args) if args.command == "observe" else check(args, scratch)
