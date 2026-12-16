@@ -11,6 +11,7 @@ or writes a real release, tag, asset, or ref.
 import ast
 import contextlib
 import copy
+import email.message
 import hashlib
 import http.server
 import importlib.util
@@ -28,6 +29,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+import urllib.error
 import urllib.parse
 import warnings
 from pathlib import Path
@@ -3195,8 +3197,8 @@ class PublishTest(PublisherCase):
             self.assertEqual(self.publish()[0]["status"], "pass")
         sent = [header for header in self.stub.authorizations if header is not None]
         self.assertTrue(sent)
-        self.assertEqual(set(sent), {f"Bearer {self.publisher.PLAIN_HTTP_TOKEN}"})
-        self.assertEqual(self.publisher.PLAIN_HTTP_TOKEN, TOKEN)
+        self.assertEqual(set(sent), {f"Bearer {self.publisher.PLACEHOLDER_TOKEN}"})
+        self.assertEqual(self.publisher.PLACEHOLDER_TOKEN, TOKEN)
         self.assertNotIn(other, repr(self.stub.authorizations))
 
     def test_every_escalation_reads_the_release_by_its_recorded_id(self):
@@ -4218,26 +4220,51 @@ class PublishTest(PublisherCase):
                         gh.release(release_id)
                 self.assertIn("another release ID", str(raised.exception))
 
-    def test_https_carries_the_exported_token_and_plain_http_only_the_placeholder(self):
-        # The placeholder stands in for GITHUB_TOKEN only over plain HTTP: a request over HTTPS carries the token.
-        sent = []
+    def test_only_github_api_and_upload_hosts_over_https_get_the_exported_token(self):
+        # The value of GITHUB_TOKEN goes only over HTTPS to GitHub's own API and upload hosts; every other URL, a
+        # loopback stub over HTTPS or plain HTTP or another HTTPS host, gets the placeholder. A redirect to another
+        # host still carries no authorization.
+        placeholder = f"Bearer {self.publisher.PLACEHOLDER_TOKEN}"
+        stub = urllib.parse.urlsplit(self.stub.base)
+        cases = [("https://api.github.com", "Bearer exported-value"),
+                 ("https://uploads.github.com", "Bearer exported-value"),
+                 ("https://127.0.0.1:8443", placeholder),
+                 (f"http://127.0.0.1:{stub.port}", placeholder),
+                 ("https://api.example.invalid", placeholder)]
+        gh = self.publisher.GitHub(OWNER_REPO, "exported-value")
+        for base, expected in cases:
+            with self.subTest(base=base):
+                sent = []
 
-        class Answer(io.BytesIO):
-            status, headers = 200, {}
+                def capture(request, timeout=None):
+                    sent.append(request.get_header("Authorization"))
+                    return self.Answer(b"[]")
+                with unittest.mock.patch.object(gh.opener, "open", capture), \
+                        unittest.mock.patch.object(gh.direct, "open", capture):
+                    gh._send("GET", f"{base}/repos/{OWNER_REPO}/releases")
+                self.assertEqual(sent, [expected])
+        for base in ("https://api.github.com", "https://127.0.0.1:8443"):
+            with self.subTest(redirect_from=base):
+                sent = []
 
-            def __enter__(self):
-                return self
+                def redirect(request, timeout=None):
+                    sent.append(request.get_header("Authorization"))
+                    if len(sent) == 1:
+                        headers = email.message.Message()
+                        headers["Location"] = "https://objects.example.invalid/asset"
+                        raise urllib.error.HTTPError(request.full_url, 302, "Found", headers, io.BytesIO(b""))
+                    return self.Answer(b"x")
+                with unittest.mock.patch.object(gh.opener, "open", redirect):
+                    gh._send("GET", f"{base}/repos/{OWNER_REPO}/releases/assets/1")
+                self.assertEqual(len(sent), 2)
+                self.assertIsNotNone(sent[0])
+                self.assertIsNone(sent[1])
 
-        def capture(request, timeout=None):
-            sent.append((urllib.parse.urlsplit(request.full_url).scheme, request.get_header("Authorization")))
-            return Answer(b"[]")
-        for base in ("https://api.example.invalid", self.stub.base):
-            gh = self.publisher.GitHub(OWNER_REPO, "exported-value", base, f"{base}/uploads", base)
-            with unittest.mock.patch.object(gh.opener, "open", capture), \
-                    unittest.mock.patch.object(gh.direct, "open", capture):
-                gh.releases_for_tag(TAG)
-        self.assertEqual(sent, [("https", "Bearer exported-value"),
-                                ("http", f"Bearer {self.publisher.PLAIN_HTTP_TOKEN}")])
+    class Answer(io.BytesIO):
+        status, headers = 200, {}
+
+        def __enter__(self):
+            return self
 
     def test_a_listing_whose_page_repeats_the_previous_one_or_runs_past_the_page_limit_fails_the_read(self):
         # A listing is read 100 items a page. A page whose IDs are the previous page's, or a listing past the page

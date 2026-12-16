@@ -83,9 +83,12 @@ DEFAULT_API = "https://api.github.com"
 DEFAULT_UPLOADS = "https://uploads.github.com"
 DEFAULT_DOWNLOADS = "https://github.com"
 USER_AGENT = "computer-use-linux-fork-release-publisher"
-# The one bearer token sent over plain HTTP, which reaches only a loopback test stub (`check_url`): the value of
-# GITHUB_TOKEN is never sent in clear text, whatever it holds.
-PLAIN_HTTP_TOKEN = "fixture-token"
+# The value of GITHUB_TOKEN is sent only over HTTPS to GitHub's own API and upload hosts. Every other URL, such as a
+# loopback test stub over plain HTTP or HTTPS (`check_url`, `check_context`), gets this fixed placeholder instead,
+# whatever GITHUB_TOKEN holds.
+GITHUB_TOKEN_ORIGINS = {(urllib.parse.urlsplit(url).scheme, urllib.parse.urlsplit(url).hostname)
+                        for url in (DEFAULT_API, DEFAULT_UPLOADS)}
+PLACEHOLDER_TOKEN = "fixture-token"
 CONTENT_TYPES = {"runtime": "application/octet-stream", "account_zip": "application/zip", "catalog": "application/zip"}
 EXIT = {"pass": 0, "refused": 2, "fail": 3, "unknown": 4}
 READBACK_ATTEMPTS = 5
@@ -677,9 +680,11 @@ class GitHub:
             request.add_header("X-GitHub-Api-Version", "2022-11-28")
             for name, value in (headers or {}).items():
                 request.add_header(name, value)
-            plain = urllib.parse.urlsplit(url).scheme == "http"
-            if auth and self.token and urllib.parse.urlsplit(url).netloc == origin:
-                request.add_header("Authorization", f"Bearer {PLAIN_HTTP_TOKEN if plain else self.token}")
+            parts = urllib.parse.urlsplit(url)
+            plain = parts.scheme == "http"
+            if auth and self.token and parts.netloc == origin:
+                github = (parts.scheme, parts.hostname) in GITHUB_TOKEN_ORIGINS
+                request.add_header("Authorization", f"Bearer {self.token if github else PLACEHOLDER_TOKEN}")
             opener = self.direct if plain else self.opener
             try:
                 with opener.open(request, timeout=self.timeout) as response:
