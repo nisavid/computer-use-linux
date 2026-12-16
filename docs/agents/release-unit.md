@@ -1408,10 +1408,18 @@ construction cannot resume the same release. The examples below are ordinary
 dispatches, whose `receipt_runs` name runs with live receipt artifacts.
 
 Before each `publish` dispatch, confirm that immutable releases are off for the
-repository, whether set on it or enforced by its owner:
-`gh api repos/nisavid/computer-use-linux/immutable-releases` answers 404 while
-they are off, and `"enabled": true` while they are on (the call needs admin
-read access). A published immutable release cannot be returned to draft, and
+repository, whether set on it or enforced by its owner, with
+`gh api repos/nisavid/computer-use-linux/immutable-releases` and a credential
+that has admin read access to the repository (for a fine-grained token, the
+Administration permission, read). Only a `200` answer with `"enabled": false`
+shows them off; `"enabled": true` shows them on. A `404` or `403` does not
+show them off. GitHub's reference documents `404` for "not enabled", but
+observed answers differ: with the owner's credential this repository answered
+`200` with `"enabled": false`, and a credential with read access alone got
+`404` from another repository, so a `404` cannot tell "off" from a caller
+without admin read. Treat a `404` or `403` as unread, and confirm with such a
+credential, or in the repository's settings, before dispatching. A published
+immutable release cannot be returned to draft, and
 its assets cannot be changed or deleted, so neither the publisher's revert nor
 the repairs by hand under Recover can work. While they are on, do not dispatch
 `publish`: escalate for a recorded maintainer decision.
@@ -1602,7 +1610,15 @@ found the published assets differing, needs the release made a draft by hand
 first, while it still shows the release ID this run recorded, the manifest's
 tag, and the candidate as its target; a record that does not may now serve
 another release: leave its visibility alone and escalate for a recorded
-maintainer decision. When the release reads as immutable, or a revert was
+maintainer decision. Every route back to a draft ends at the same receipt rule:
+a revert that GitHub acknowledged, a revert whose answer was lost, and a draft
+made by hand. Once the draft's assets are exactly the receipted ones again,
+dispatch `publish` again with the same receipts only when the draft receipt
+recorded the tag. When it recorded none, the first publication created the tag,
+so run `stage` again and requalify: `publish` on that receipt refuses with no
+write and says so. A release that still reads as published with the receipted
+assets needs none of this: dispatch `publish` again to verify it without a
+write, as above. When the release reads as immutable, or a revert was
 refused while immutable releases were on, neither the draft state nor the
 assets can be repaired: keep promotion withheld and escalate for a recorded
 maintainer decision instead. A `promote` that failed after its push because an
