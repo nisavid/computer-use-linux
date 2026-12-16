@@ -5933,10 +5933,12 @@ class PublishTest(PublisherCase):
                 null = os.open(os.devnull, os.O_WRONLY)
                 os.dup2(null, 1)
                 os.dup2(null, 2)
-                # Python's own dispositions, whatever this process inherited (a background job ignores SIGINT), so
-                # that a signal the publisher leaves unhandled interrupts the child rather than being ignored.
+                # Python's own dispositions, unblocked, whatever this process inherited (a background job ignores
+                # SIGINT; a caller may block both), so that a signal the publisher leaves unhandled interrupts the
+                # child rather than being ignored or held.
                 signal.signal(signal.SIGINT, signal.default_int_handler)
                 signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
                 inject()
                 code = self.publisher.main([str(arg) for arg in args])
             finally:
@@ -7035,6 +7037,24 @@ class PromoteTest(PublisherCase):
             receipt, _ = self.promote(preimage=previous, expect=2)
         self.assertEqual(receipt["status"], "refused")
         self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
+
+    def test_a_failed_last_ref_read_after_an_up_to_date_push_refuses(self):
+        # Git reported the ref up to date, so this run wrote nothing: the last read of the ref, at the end of the
+        # readback pass, failing is a refusal, not an unknown outcome.
+        previous, original, reads = self.seed_stable(), self.publisher.remote_ref, []
+
+        def last_read_fails(remote, env):
+            reads.append(remote)
+            if len(reads) == 3:  # the observation, the read after the push, and the last read of the readback pass
+                raise self.publisher.ApiError("git ls-remote", "refs/heads/latest-stable", 128, unit="exit")
+            return original(remote, env)
+        with self.competitor_pushes_the_same_commit(), \
+                unittest.mock.patch.object(self.publisher, "remote_ref", last_read_fails):
+            receipt, stderr = self.promote(preimage=previous, expect=2)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(self.effects(receipt), [("push", "already-promoted")])
+        self.assertIn("assets_after_push", receipt["observations"])
+        self.assertIn("at the end of the readback", stderr)
 
     def test_a_failed_tag_read_after_the_push_is_unknown(self):
         previous = self.seed_stable()
