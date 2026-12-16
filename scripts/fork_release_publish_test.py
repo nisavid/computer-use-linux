@@ -413,6 +413,10 @@ def case_environment(environ):
 
 class PublisherCase(unittest.TestCase):
     def setUp(self):
+        # A caller may block SIGINT and SIGTERM, and the in-process signal tests send them to this process: each case
+        # runs with both unblocked, and the caller's mask is restored after it.
+        mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, mask)
         self.fixture = Fixture.get()
         self.publisher = load_module(self.fixture.publisher_path, f"publisher_{id(self)}")
         self.publisher.READBACK_DELAY = 0
@@ -1576,7 +1580,7 @@ class WorkflowFilesTest(PublisherCase):
         repo, decoy = self.fixture.repo, self.tmp / "decoy"
         head = builder_tests.sh("git", "-C", repo, "rev-parse", "HEAD").stdout.decode().strip()
         tree = builder_tests.sh("git", "-C", repo, "rev-parse", f"{self.fixture.candidate}:.github/workflows")
-        builder_tests.sh("git", "init", "--quiet", decoy, env=builder_tests.git_env())
+        builder_tests.sh("git", "init", "--quiet", "--template=", decoy, env=builder_tests.git_env())
         builder_tests.commit_all(decoy, "decoy: another repository")
         paths = [self.receipt("construction")]
         for label, work_tree in (("the decoy's", decoy), ("this checkout's", repo)):
@@ -3332,13 +3336,14 @@ class PublishTest(PublisherCase):
         saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
         self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
         with unittest.mock.patch.object(publisher, "prepare", prepare):
+            previous = sys.gettrace()  # a caller's tracer (coverage, a debugger) is restored, not cleared
             sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
             try:
                 receipt, _ = self.publish(expect=2)
             except (KeyboardInterrupt, publisher.Interrupted) as error:
                 self.fail(f"{type(error).__name__} escaped main, and no receipt was written")
             finally:
-                sys.settrace(None)
+                sys.settrace(previous)
         self.assertEqual(delivered, [outer])
         self.assertEqual(receipt["status"], "refused")
         self.assertEqual(receipt["observations"]["result"], "the run was interrupted before any write")
@@ -3422,13 +3427,14 @@ class PublishTest(PublisherCase):
         code = publisher.main.__code__
         saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
         self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
+        previous = sys.gettrace()  # a caller's tracer (coverage, a debugger) is restored, not cleared
         sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
         try:
             receipt, _ = self.publish()
         except (KeyboardInterrupt, publisher.Interrupted) as error:
             self.fail(f"{type(error).__name__} escaped main, and no receipt was written")
         finally:
-            sys.settrace(None)
+            sys.settrace(previous)
         self.assertEqual(delivered, [after])
         self.assertEqual(receipt["status"], "pass")
 
@@ -5669,12 +5675,13 @@ class PublishTest(PublisherCase):
                         os.kill(os.getpid(), signal.SIGINT)
                     return local
                 with unittest.mock.patch.object(publisher.GitHub, "release", reading):
+                    previous = sys.gettrace()  # a caller's tracer (coverage, a debugger) is restored, not cleared
                     if label in lines:
                         sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
                     try:
                         receipt, stderr = self.publish(expect=4)
                     finally:
-                        sys.settrace(None)
+                        sys.settrace(previous)
                 self.assertEqual((swallowed, delivered), ([True], []) if label == "a swallowed signal"
                                  else ([], [lines[label]]))
                 sent = label == "after the revert's write"
@@ -6426,8 +6433,8 @@ class PromoteTest(PublisherCase):
         # The fixture's Git commands ignore the caller's Git configuration, whose default object format, for one, would
         # make the remote refuse the catalog's SHA-1 objects.
         self.git_env = builder_tests.git_env()
-        subprocess.run(["git", "init", "--quiet", "--bare", "--object-format=sha1", str(self.remote)], check=True,
-                       env=self.git_env)
+        subprocess.run(["git", "init", "--quiet", "--bare", "--template=", "--object-format=sha1", str(self.remote)],
+                       check=True, env=self.git_env)
         # As a branch rule would: the remote refuses any update that is not a fast-forward.
         subprocess.run(["git", "-C", str(self.remote), "config", "receive.denyNonFastForwards", "true"], check=True,
                        env=self.git_env)
@@ -6768,8 +6775,8 @@ class PromoteTest(PublisherCase):
 
     def test_a_catalog_tree_with_workflow_files_refuses(self):
         probe = self.tmp / "probe.git"
-        subprocess.run(["git", "init", "--quiet", "--bare", "--object-format=sha1", str(probe)], check=True,
-                       env=self.git_env)
+        subprocess.run(["git", "init", "--quiet", "--bare", "--template=", "--object-format=sha1", str(probe)],
+                       check=True, env=self.git_env)
         bundle = self.fixture.unit / f"computer-use-linux-{REAL}-catalog.bundle"
         subprocess.run(["git", "-C", str(probe), "fetch", "--quiet", str(bundle), "refs/heads/catalog:refs/heads/c"],
                        check=True, env=self.git_env)
