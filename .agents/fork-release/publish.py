@@ -326,7 +326,10 @@ GIT_LOCATION = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFI
 
 
 def checkout_env():
-    return {key: value for key, value in os.environ.items() if key not in GIT_LOCATION}
+    """The environment of the publisher's Git calls on its own checkout: no location variable, and no replacement
+    objects, so Git reads each commit's own tree, as the builder does."""
+    return {**{key: value for key, value in os.environ.items() if key not in GIT_LOCATION},
+            "GIT_NO_REPLACE_OBJECTS": "1"}
 
 
 def repository_top():

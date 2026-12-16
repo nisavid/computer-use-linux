@@ -1437,6 +1437,36 @@ class StageTest(PublisherCase):
         self.assertRegex(stderr, "differs from revision")
         self.assertEqual(self.stub.requests, [])
 
+    def test_a_replacement_ref_does_not_hide_a_changed_publisher_file(self):
+        # A replacement ref in the checkout maps the revision, or the committed publisher file, to an object that holds
+        # the edited file. The publisher compares its files with the revision's own tree, as the builder does, and
+        # still refuses.
+        repo, env = self.fixture.repo, builder_tests.git_env()
+        path = self.fixture.publisher_path.relative_to(repo).as_posix()
+        original = self.fixture.publisher_path.read_bytes()
+        self.addCleanup(self.fixture.publisher_path.write_bytes, original)
+        self.fixture.publisher_path.write_bytes(original + b"\n# edit\n")
+
+        def git(*args, **extra):
+            return builder_tests.sh("git", "-C", repo, *args, env={**env, **extra}).stdout.decode().strip()
+        head, committed, blob = git("rev-parse", "HEAD"), git("rev-parse", f"HEAD:{path}"), git("hash-object", "-w",
+                                                                                                "--", path)
+        mode, index = git("ls-tree", "HEAD", "--", path).split()[0], str(self.tmp / "twin.index")
+        git("read-tree", "HEAD", GIT_INDEX_FILE=index)
+        git("update-index", "--cacheinfo", f"{mode},{blob},{path}", GIT_INDEX_FILE=index)
+        twin = git("commit-tree", git("write-tree", GIT_INDEX_FILE=index), "-p", head, "-m", "twin")
+        for label, replaced, replacement in (("the revision", head, twin), ("the committed file", committed, blob)):
+            with self.subTest(label):
+                git("replace", replaced, replacement)
+                try:
+                    status, _, stderr = self.run_cli("check", "--operation", "stage", *self.common()[6:],
+                                                     "--receipt", self.receipt("construction"))
+                finally:
+                    git("replace", "-d", replaced)
+                self.assertEqual(status, 2, stderr)
+                self.assertRegex(stderr, "differs from revision")
+        self.assertEqual(self.stub.requests, [])
+
     def test_writes_run_only_in_the_dispatched_workflow(self):
         args = ["--api-url", "https://api.github.invalid", "--unit", self.fixture.unit,
                 "--manifest-sha256", self.fixture.digest, "--receipt", self.receipt("construction")]
@@ -1473,12 +1503,28 @@ class WorkflowFilesTest(PublisherCase):
         self.assertRegex(stderr, "carries other .github/workflows files")
         self.assertEqual(self.stub.requests, [])
 
+    def test_a_replacement_ref_does_not_hide_the_candidates_workflow_files(self):
+        # A replacement ref in the checkout maps the candidate to a commit with the dispatched revision's workflow
+        # files. The publisher reads the candidate's own tree, as the builder does, and still refuses.
+        paths = [self.receipt("construction")]
+        candidate = self.fixture.candidate
+        change_workflows(self, self.fixture.repo)
+        repo, env = self.fixture.repo, builder_tests.git_env()
+        twin = builder_tests.sh("git", "-C", repo, "commit-tree", "HEAD^{tree}", "-p", candidate, "-m", "twin",
+                                env=env).stdout.decode().strip()
+        builder_tests.sh("git", "-C", repo, "replace", candidate, twin, env=env)
+        self.addCleanup(builder_tests.sh, "git", "-C", repo, "replace", "-d", candidate, env=env)
+        status, _, stderr = self.run_cli("check", "--operation", "stage", *self.common()[6:],
+                                         *sum((["--receipt", path] for path in paths), []))
+        self.assertEqual(status, 2, stderr)
+        self.assertRegex(stderr, "carries other .github/workflows files")
+
     def test_every_workflow_mismatch_is_sent_to_a_new_candidate(self):
         # Every refusal of a candidate whose workflow files differ from main's, in stage and before publish's write, and
         # whether or not the candidate carries the publisher's workflow, says to cut a new candidate from main and
         # requalify it. None says to restore, delete, or roll back workflow files: main's hold the publisher's own.
         repo, env = self.tmp / "workflows", builder_tests.git_env()
-        builder_tests.sh("git", "init", "--quiet", repo, env=env)
+        builder_tests.sh("git", "init", "--quiet", "--template=", repo, env=env)
         workflows = repo / ".github/workflows"
         workflows.mkdir(parents=True)
         commits = []
