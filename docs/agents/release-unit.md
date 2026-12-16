@@ -692,7 +692,14 @@ to bind existing identities (#69).
 `stage` refuses a published release, a prerelease, a draft for another source,
 two releases for the tag, an unapproved asset, an incomplete (`starter`)
 upload, and any asset whose provider digest, size, or retrieved bytes differ
-from the manifest. Before each upload it reads the draft's assets again,
+from the manifest. A provider value of another JSON type that Python compares
+equal is not a match: a size must be an integer, so 36049.0 differs from 36049
+(`test_an_asset_size_that_is_not_an_integer_fails_staging`); a release's
+`draft` must be `true` or `false`, and 1 or 0 shows no known state
+(`test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state`); and a
+release record's ID must be an integer
+(`test_a_release_record_whose_id_is_another_json_type_is_another_release`).
+Before each upload it reads the draft's assets again,
 leaving alone an asset a competing writer uploaded meanwhile for the final pass
 to judge, and then reads the draft itself, as the last read before the upload.
 There is no conditional upload, so a release published or otherwise changed
@@ -1113,9 +1120,11 @@ value of a published release's target later than publish's own readback. So a
 release retargeted after publish's readback does not stop promotion, and what
 it serves is unaffected.
 
-A write whose result is unknown (a transport error, a timeout, a 5xx, 408, or
-429 response, a redirect to a location that cannot be parsed, a 2xx response
-with an unreadable body, or a draft creation or
+Only a 4xx answer other than 408 or 429 shows a write rejected
+(`test_only_a_client_error_shows_a_write_rejected`). A write whose
+result is unknown (a transport error, a timeout, any other answer than the
+expected status, a redirect to a location that cannot be parsed, a 2xx
+response with an unreadable body, or a draft creation or
 publication update whose answer names no valid release ID) is never sent again
 in the same run. The publisher reads the destination back: when the effect is
 visible it continues; otherwise, or when the readback itself fails, it stops
@@ -1136,6 +1145,10 @@ The first signal stays recorded whether or not the exception raised for it
 reaches a handler, since a finalizer or a library callback can swallow it: the
 run sends no write after it, and a run that would pass ends interrupted instead
 (`test_a_swallowed_signal_ends_the_run_interrupted_and_sends_no_further_write`).
+The check is the last step before a write's request is handed to the HTTP
+client, or the push to Git; a signal after that counts as in flight: the write
+may have applied, and the run ends `unknown`
+(`test_a_swallowed_signal_after_the_push_is_recorded_sends_no_push`).
 Every poll checks for that signal before each wait, so a cancelled run does not
 read on until it is killed before its receipt: the run ends as an interruption
 at that point does

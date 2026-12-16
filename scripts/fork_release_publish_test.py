@@ -1239,6 +1239,19 @@ class StageTest(PublisherCase):
                 self.assertIn(receipt["next_action"], (self.publisher.RECONCILE_UNAPPROVED,
                                                        self.publisher.RECONCILE_ASSET))
 
+    def test_an_asset_size_that_is_not_an_integer_fails_staging(self):
+        # A JSON size of another type that Python compares equal (36049.0 == 36049) is not the manifest's size: staging
+        # stops on it, so it issues no passing draft receipt that publish would refuse as it loads.
+        listing = self.publisher.GitHub.release_assets
+
+        def floats(instance, release_id):
+            return [dict(asset, size=float(asset["size"])) for asset in listing(instance, release_id)]
+        self.reset()
+        with unittest.mock.patch.object(self.publisher.GitHub, "release_assets", floats):
+            receipt, stderr = self.stage(expect=3)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("differs from the manifest: its size differs from", stderr)
+
     def test_the_upload_gate_names_a_publication_only_after_an_upload_of_this_run(self):
         # The upload gate refuses another writer's unapproved asset in the same read in which the release turns
         # published. Before any upload of this run, the stop keeps the gate's own next action: no asset of this run
@@ -3369,6 +3382,9 @@ class PublishTest(PublisherCase):
     def test_a_swallowed_signal_ends_the_run_interrupted_and_sends_no_further_write(self):
         # A finalizer swallows the exception the first signal raises, and a second signal follows. The first signal
         # stays recorded: no write is sent after it, the run never ends pass, and the second signal changes nothing.
+        # One swallowed after the publication write is recorded, before its request is handed to the HTTP client,
+        # still stops it: zero requests, the write recorded `sent`. One after the request is handed over is in
+        # flight: the write applies.
         class Finalized:
             def __del__(self):
                 signal.raise_signal(signal.SIGINT)  # the handler runs here, and the finalizer swallows its exception
@@ -3380,11 +3396,13 @@ class PublishTest(PublisherCase):
             sum(range(10))
         saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
         self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
-        tag, update = self.publisher.GitHub.tag, self.publisher.GitHub.update_release
-        for label, method, expect, result in (
-                ("before the publication write", "tag", 2, "the run was interrupted before any write"),
-                ("during the publication write", "update_release", 4,
-                 "the run was interrupted after a write was sent")):
+        tag, update, send = self.publisher.GitHub.tag, self.publisher.GitHub.update_release, self.publisher.GitHub._send
+        for label, method, expect, result, sent in (
+                ("before the publication write", "tag", 2, "the run was interrupted before any write", None),
+                ("after the write is recorded, before its request", "update_release", 4,
+                 "the run was interrupted after a write was sent", ("sent", 0)),
+                ("with the publication request in flight", "_send", 4, "the run was interrupted after a write was "
+                 "sent", ("applied", 1))):
             with self.subTest(label):
                 self.reset()
                 staged, _ = self.stage()
@@ -3401,12 +3419,59 @@ class PublishTest(PublisherCase):
                     if payload.get("draft") is False:
                         swallow_then_cancel()
                     return update(instance, released, payload)
-                patch = (method, reading) if method == "tag" else (method, publishing)
-                with unittest.mock.patch.object(self.publisher.GitHub, *patch):
+
+                def in_flight(instance, method, url, *rest):
+                    answer = send(instance, method, url, *rest)  # the stub has applied the write
+                    if method == "PATCH":
+                        swallow_then_cancel()
+                    return answer
+                patch = {"tag": reading, "update_release": publishing, "_send": in_flight}[method]
+                with unittest.mock.patch.object(self.publisher.GitHub, method, patch):
                     receipt, _ = self.publish(expect=expect)
                 self.assertEqual(receipt["observations"]["result"], result)
-                self.assertEqual(self.stub.count("publish"), 0 if method == "tag" else 1)
-                self.assertEqual(self.effects(receipt), [] if method == "tag" else [("publish", "applied")])
+                self.assertEqual(self.stub.count("publish"), 0 if sent is None else sent[1])
+                self.assertEqual(self.effects(receipt), [] if sent is None else [("publish", sent[0])])
+
+    def test_only_a_client_error_shows_a_write_rejected(self):
+        # GitHub applies the write in full, then answers a 303 or a 2xx other than the expected one (201 for a POST,
+        # 200 for a PATCH). Only a 4xx other than 408 or 429 shows a write rejected: each of these answers leaves the
+        # write unknown, it is not sent again, and the readback decides, as it does after a lost answer.
+        def changed_digest(stub):
+            asset_id = stub.releases[self.release_id]["assets"][0]
+            stub.assets[asset_id].update(digest="sha256:" + "0" * 64)
+        for write, target, codes in (("draft creation", "create", (200, 303)), ("upload", "upload:", (200, 303)),
+                                     ("publication", "publish", (202, 303)), ("revert", "unpublish", (202, 303))):
+            for code in codes:
+                with self.subTest(write=write, status=code):
+                    self.reset()
+                    apply, answered = self.stub.apply, []
+
+                    def answering(operation, effect, target=target, code=code, apply=apply, answered=answered):
+                        result = apply(operation, effect)
+                        if operation.startswith(target) and not answered and isinstance(result, tuple):
+                            answered.append(operation)
+                            return (code, *result[1:])
+                        return result
+                    with unittest.mock.patch.object(self.stub, "apply", answering):
+                        if target in ("create", "upload:"):
+                            receipt, _ = self.stage()
+                            self.assertIn((write.replace("draft creation", "create-draft"), "unknown"),
+                                          self.effects(receipt))
+                            self.assertIn(("create-draft-readback" if target == "create" else "upload-readback",
+                                           "visible"), self.effects(receipt))
+                        else:
+                            staged, _ = self.stage()
+                            self.release_id = staged["identities"]["release_id"]
+                            self.draft = self.save(staged, "draft.json")
+                            if target == "unpublish":
+                                self.stub.before["publish"] = changed_digest
+                            receipt, _ = self.publish(expect=4 if target == "unpublish" else 0)
+                            self.assertEqual(self.effects(receipt), [("publish", "unknown")] if target == "publish"
+                                             else [("publish", "applied"), ("revert-to-draft", "unknown"),
+                                                   ("revert-to-draft-readback", "visible")])
+                            self.assertIs(self.stub.releases[self.release_id]["draft"], target == "unpublish")
+                    self.assertEqual(answered and self.stub.calls.count(answered[0]), 1)  # sent once, never again
+                    self.assertNotIn("rejected", [outcome for _, outcome in self.effects(receipt)])
 
     def test_a_signal_as_the_outcome_is_decided_changes_nothing(self):
         # A signal delivered at the first line after main's interruption boundary finds the outcome decided, by the
@@ -3888,6 +3953,40 @@ class PublishTest(PublisherCase):
             self.assertIn("its provider digest differs from sha256:", stderr)
             self.assertIs(self.stub.releases[self.release_id]["draft"], True)
 
+    def test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state(self):
+        # `draft` 1 or 0 compares equal to true or false in Python, but a record that holds it shows no known state:
+        # before publication the run refuses with no write, and after it the readback fails, naming that state.
+        read = self.publisher.GitHub.release
+        for label, value, published in (("1 before publication", 1, False), ("0 before publication", 0, False),
+                                        ("1 after publication", 1, True), ("0 after publication", 0, True)):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
+
+                def reading(instance, released, value=value, published=published):
+                    record = read(instance, released)
+                    after = isinstance(record, dict) and record.get("draft") is False
+                    return dict(record, draft=value) if isinstance(record, dict) and after == published else record
+                with unittest.mock.patch.object(self.publisher.GitHub, "release", reading):
+                    receipt, _ = self.publish(expect=3 if published else 2)
+                self.assertEqual(self.effects(receipt), [("publish", "applied")] if published else [])
+                self.assertIn(f"release {self.release_id}", receipt["observations"]["result"])
+                self.assertIn("is in no known state", receipt["observations"]["result"])
+                self.assertNotIn("already published", receipt["observations"]["result"])
+                self.assertNotIn("still a draft", receipt["observations"]["result"])
+
+    def test_a_release_record_whose_id_is_another_json_type_is_another_release(self):
+        # A JSON ID of another type that Python compares equal (5.0 == 5, true == 1) does not name the release.
+        gh = self.publisher.GitHub(OWNER_REPO, TOKEN, self.stub.base, f"{self.stub.base}/uploads", self.stub.base)
+        for release_id, shown in ((self.release_id, float(self.release_id)), (1, True)):
+            with self.subTest(shown=shown):
+                record = self.stub.release_json(self.release_id) | {"id": shown}
+                with unittest.mock.patch.object(self.publisher.GitHub, "get_json", lambda *args, **kwargs: record):
+                    with self.assertRaises(self.publisher.ApiError) as raised:
+                        gh.release(release_id)
+                self.assertIn("another release ID", str(raised.exception))
+
     def test_a_refused_asset_read_judges_every_asset_and_names_the_first_by_kind(self):
         # A read of the assets judges every listed asset before it refuses, whatever it finds first, reading the bytes
         # of every listing of an approved name. Its refusal names the first unapproved asset, else the first listed
@@ -4007,6 +4106,10 @@ class PublishTest(PublisherCase):
                                                      *sum((["--receipt", path] for path in paths), []))
                     self.assertEqual(status, 2, stderr)
                     self.assertIn(f"the {kind} receipt", stderr)
+                    if kind == "draft":  # promote's side runs in `PromoteTest`, which can promote
+                        self.stub.requests.clear()
+                        receipt, _ = self.publish(expect=2, receipts=paths)
+                        self.assertEqual((self.effects(receipt), self.stub.requests), ([], []))
 
     def test_check_refuses_a_receipted_asset_field_that_staging_did_not_verify(self):
         # Each field of a receipted asset that publish compares with the release must hold what staging verified, or
@@ -5686,12 +5789,14 @@ class PublishTest(PublisherCase):
                     return local
                 with unittest.mock.patch.object(publisher.GitHub, "release", reading):
                     previous = sys.gettrace()  # a caller's tracer (coverage, a debugger) is restored, not cleared
-                    if label in lines:
+                    installed = label in lines  # the swallowed signal needs no tracer, so none is installed or restored
+                    if installed:
                         sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
                     try:
                         receipt, stderr = self.publish(expect=4)
                     finally:
-                        sys.settrace(previous)
+                        if installed:
+                            sys.settrace(previous)
                 self.assertEqual((swallowed, delivered), ([True], []) if label == "a swallowed signal"
                                  else ([], [lines[label]]))
                 sent = label == "after the revert's write"
@@ -6750,6 +6855,51 @@ class PromoteTest(PublisherCase):
         self.assertEqual(self.effects(receipt), [("push", "applied")])
         self.assertEqual(self.stable(), receipt["identities"]["promotion_commit"])
         self.assert_stable_ref_recovery(receipt)
+
+    def test_promote_refuses_every_publication_identity_that_check_refuses(self):
+        # The promote side of `test_check_refuses_every_receipt_identity_that_a_write_path_refuses`: each corruption of
+        # a publication receipt's identities refuses promote itself, with no effect and no push.
+        publication = json.loads(Path(self.publication).read_text())
+        for (kind, field), corruptions in IDENTITY_CORRUPTIONS.items():
+            if kind != "publication":
+                continue
+            for index, corrupt in enumerate(corruptions):
+                with self.subTest(field=field, index=index):
+                    receipt = json.loads(json.dumps(publication))
+                    receipt["identities"][field] = corrupt(receipt["identities"].get(field))
+                    path = self.save(receipt, f"publication-{field}-{index}.json")
+                    receipts = [path if str(item) == str(self.publication) else item
+                                for item in self.promote_receipts()]
+                    self.assertIn(path, receipts)
+                    result, _ = self.promote(expect=2, receipts=receipts)
+                    self.assertEqual((self.effects(result), self.pushes), ([], []))
+                    self.assertIn("the publication receipt", result["observations"]["result"])
+
+    def test_a_swallowed_signal_after_the_push_is_recorded_sends_no_push(self):
+        # A finalizer swallows the exception a signal raises after the push is recorded, before Git runs it: the check
+        # just before the push stops it. No push, the write recorded `sent`, and the stable ref unchanged.
+        previous = self.seed_stable()
+
+        class Finalized:
+            def __del__(self):
+                signal.raise_signal(signal.SIGINT)  # the handler runs here, and the finalizer swallows its exception
+                sum(range(10))
+        saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
+        self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in saved.items()])
+        write = self.publisher.Record.write
+
+        def recording(instance, action, **details):
+            entry = write(instance, action, **details)
+            if action == "push":
+                Finalized()
+                sum(range(10))
+            return entry
+        with unittest.mock.patch.object(self.publisher.Record, "write", recording):
+            receipt, _ = self.promote(preimage=previous, expect=4)
+        self.assertEqual(receipt["observations"]["result"], "the run was interrupted after a write was sent")
+        self.assertEqual(self.effects(receipt), [("push", "sent")])
+        self.assertEqual(self.pushes, [])
+        self.assertEqual(self.stable(), previous)
 
     def test_an_interrupt_after_the_push_is_unknown_and_names_the_stable_ref(self):
         previous = self.seed_stable()

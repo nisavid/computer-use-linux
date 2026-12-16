@@ -713,9 +713,14 @@ class GitHub:
         return status, response_headers, payload
 
     def _write(self, method, url, body, headers, expected):
+        check_boundary()  # the last check before the HTTP client sends the request: a signal after it is in flight
         status, _, payload = self._call(method, url, body, headers, write=True)
         if status != expected:
-            raise ApiError(method, self.label(url), status, payload)
+            # Only a 4xx other than 408 or 429 shows the write rejected; any other answer (a 3xx, or a 2xx other than
+            # the expected one) may follow a write that applied.
+            if 400 <= status < 500 and status not in (408, 429):
+                raise ApiError(method, self.label(url), status, payload)
+            raise UnknownOutcome(f"{method} {self.label(url)} returned HTTP {status}")
         try:
             result = strict_json(payload, f"the {method} response")
         except Stop:
@@ -768,7 +773,7 @@ class GitHub:
 
     def release(self, release_id):
         release = self.get_json(f"/releases/{release_id}", absent_ok=True)
-        if release is not None and (not isinstance(release, dict) or release.get("id") != release_id):
+        if release is not None and (not isinstance(release, dict) or api_id(release.get("id")) != release_id):
             raise ApiError("GET", f"releases/{release_id}", 200, reason="another release ID")
         return release
 
@@ -1014,14 +1019,18 @@ def check_release(release, manifest, draft, release_id):
     require(release.get("id") == release_id, f"release {release_id}'s record names another release ID")
     require(release.get("tag_name") == tag, f"release {release_id} names another tag")
     require(release.get("prerelease") is False, f"release {release_id} is a prerelease")
+    state = release_state(release)  # a `draft` that is not JSON true or false is in no known state
     if draft:
-        require(release.get("draft") is True, f"release {release_id} for {tag} is already published",
-                "Staging changes only a draft; use publish/promote, or reconcile the published release.")
+        require(state == "a draft",
+                f"release {release_id} for {tag} is {'already published' if state == 'published' else state}",
+                "Staging changes only a draft; use publish/promote, or reconcile the published release."
+                if state == "published" else None)
         require(release.get("target_commitish") == candidate,
                 f"draft {release_id} targets another commit than the candidate {candidate}",
                 "Reconcile the draft: it was staged for another source.")
     elif draft is False:
-        require(release.get("draft") is False, f"release {release_id} for {tag} is still a draft")
+        require(state == "published",
+                f"release {release_id} for {tag} is {'still a draft' if state == 'a draft' else state}")
 
 
 def describe_asset(asset):
@@ -1033,7 +1042,7 @@ def verify_asset(gh, asset, expected):
     # A reason names only the expected values: the provider's own fields are outside text.
     if asset.get("state") != "uploaded":
         return "its state is not 'uploaded' (an incomplete upload)"
-    if asset.get("size") != expected["size"]:
+    if not RECEIPT_ASSET_FIELDS["size"](asset.get("size"), expected):  # an integer: 36049.0 == 36049 in Python
         return f"its size differs from {expected['size']}"
     digest = asset.get("digest")
     if digest is not None and digest != f"sha256:{expected['sha256']}":
@@ -1169,7 +1178,8 @@ def release_state(release):
     """How one read shows the release: absent, a draft, or published."""
     if release is None:
         return "absent"
-    return {True: "a draft", False: "published"}.get(release.get("draft"), "in no known state")
+    draft = release.get("draft")  # only JSON true or false: 1 == True in Python
+    return "a draft" if draft is True else "published" if draft is False else "in no known state"
 
 
 def wrote_upload(record):
@@ -1941,7 +1951,8 @@ def classify_publication(record, manifest, release_id, final, problems, outcome,
         require_ours(manifest, release_id, read, "publish-readback", unacknowledged, "after publication", note)
     endpoint, status = final.endpoint, failed
     readable = not isinstance(endpoint, Failed)
-    if readable and release_state(endpoint) != "published":
+    # A `draft` that is neither true nor false is a contradiction, judged below by `check_release`.
+    if readable and release_state(endpoint) not in ("published", "in no known state"):
         conclude(manifest, release_id, endpoint, "still-draft", "refused" if already else "unknown",
                  "after publication")
     # With the endpoint unread, the answer's state is not judged either: only the endpoint decides it.
@@ -2387,6 +2398,7 @@ def promote(ctx, record, gh, args):
         except Stop as stop:
             raise Stop(stop.status, f"just before the push: {stop}", stop.next_action, stop.detail) from None
         entry = record.write("push", ref=STABLE_REF, commit=target, preimage=expected_pre)
+        check_boundary()  # the last check before Git runs the push: a signal after it is in flight
         result = GIT(["git", "-C", str(work), "push", "--porcelain", "--no-verify", lease, remote,
                       f"{target}:{STABLE_REF}"], env)
         entry["exit"] = result.returncode
