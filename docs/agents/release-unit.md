@@ -719,9 +719,11 @@ upload's own asset is judged visible or not, and the asset listing read before
 every upload, so that no later read replaces one that showed such an asset.
 The run then stops with the next action to reconcile the asset by hand:
 `refused` before any write of this run, `fail` after one, the draft's creation
-included
+included. The gate names a publication shown in the same read only after an
+upload of this run, as the read before an upload does
 (`test_no_upload_follows_an_uncertain_upload_whose_asset_is_listed_twice`,
-`test_an_asset_listed_once_by_the_upload_gate_or_poll_is_judged_then`).
+`test_an_asset_listed_once_by_the_upload_gate_or_poll_is_judged_then`,
+`test_the_upload_gate_names_a_publication_only_after_an_upload_of_this_run`).
 The final pass reads the assets before both
 release records, so a draft published while its bytes are verified is not
 recorded as staged: the run refuses, or fails after an upload it made. A rerun

@@ -1645,14 +1645,18 @@ def stage(ctx, record, gh, args):
     expected, uncertain = expected_assets(manifest), set()
 
     def upload_stop(status, message, action, detail=None):
-        """A stop after an upload, its next action chosen from one read of the release by its ID."""
+        """A stop in the upload loop. After an upload of this run, its next action is chosen from one read of the
+        release by its ID; before one (the upload gate), the stop is kept as it is, as the read before an upload
+        does."""
+        if not wrote_upload(record):
+            return Stop(status, message, action, detail)
         current = attempt(lambda: gh.release(release_id))
         note, reads = also_failed([current.error]) if isinstance(current, Failed) else "", [current]
         reads = reads if isinstance(current, dict) else []
         return Stop(status, message + note, staging_action(reads, manifest, release_id, action), detail)
     for name in missing:
         listed = gh.release_assets(release_id)
-        try:  # no upload follows an upload with an unknown outcome whose asset is listed twice (the upload gate)
+        try:  # the upload gate: no upload follows a listing with an unapproved asset or an approved name listed twice
             judge_uploads(manifest, uncertain)(listed)
         except Stop as gate:  # `refused` before any write of this run, which `finish` makes `fail` after one
             raise upload_stop(gate.status, str(gate), gate.next_action) from None

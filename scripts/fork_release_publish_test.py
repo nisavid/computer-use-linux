@@ -1235,6 +1235,31 @@ class StageTest(PublisherCase):
                 self.assertIn(receipt["next_action"], (self.publisher.RECONCILE_UNAPPROVED,
                                                        self.publisher.RECONCILE_ASSET))
 
+    def test_the_upload_gate_names_a_publication_only_after_an_upload_of_this_run(self):
+        # The upload gate refuses another writer's unapproved asset in the same read in which the release turns
+        # published. Before any upload of this run, the stop keeps the gate's own next action: no asset of this run
+        # can be on the release, so the run never tells the operator to make it a draft. After one, it names the
+        # manual repair.
+        def unapproved_and_published(listed):
+            for release in self.stub.releases.values():
+                release["draft"] = False
+            return dict(self.EXTRA)
+        cases = (("before any write", True, 2, "refused", 0, self.publisher.RECONCILE_UNAPPROVED),
+                 ("after the draft's creation", False, 2, "fail", 0, self.publisher.RECONCILE_UNAPPROVED),
+                 ("after an upload", False, 3, "fail", 1, self.publisher.PUBLISHED_DURING_STAGING))
+        for label, existing, reads_at, status, uploads, action in cases:
+            with self.subTest(label):
+                self.reset()
+                if existing:
+                    self.stub.add_release(target=self.fixture.candidate)
+                patch, shown = self.shows_once(unapproved_and_published, lambda calls, reads: reads == reads_at)
+                with patch:
+                    receipt, stderr = self.stage(expect=self.publisher.EXIT[status])
+                self.assertEqual(shown, [True])
+                self.assertEqual((receipt["status"], receipt["next_action"]), (status, action))
+                self.assertEqual(len([c for c in self.stub.calls if c.startswith("upload:")]), uploads)
+                self.assertIn("unapproved asset", stderr)
+
     def test_an_uncertain_upload_that_lands_under_an_unapproved_name_fails(self):
         # This run's upload, its answer lost, lands under a name the manifest does not approve: the readback's listing
         # confirms an unapproved asset, which outranks the uploaded name not being visible, so the run fails at once.
