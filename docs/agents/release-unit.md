@@ -1377,11 +1377,13 @@ The `stage`, `publish`, and `promote` lines are direct runs against a loopback
 test stub: the publisher runs a write operation outside the dispatched workflow
 only when the API, upload, and download URLs are all loopback addresses, and,
 for `promote`, `--git-remote` is an absolute local path. A stub run needs no
-real token, and sends none: the publisher sends the value of `GITHUB_TOKEN`
-only over HTTPS to GitHub's own API and upload hosts (`api.github.com` and
-`uploads.github.com`), and a fixed placeholder token to every other URL, a
-loopback stub over plain HTTP or HTTPS among them, whatever `GITHUB_TOKEN`
-holds. A plain-HTTP request goes straight to the stub, never through a proxy.
+real token, and sends none: in its API and upload requests, the publisher
+sends the value of `GITHUB_TOKEN` only over HTTPS to GitHub's own API and upload
+hosts (`api.github.com` and `uploads.github.com`), and a fixed placeholder token
+to every other host, a loopback stub among them, whatever `GITHUB_TOKEN` holds.
+A public download, and a request redirected to another host, carry none, and
+`promote`'s push gives the token to Git only for an `https://github.com/`
+remote. A plain-HTTP request goes straight to the stub, never through a proxy.
 A run pointed at another HTTPS host sends it only the placeholder. The
 workflow's runner (`run-in-actions.sh`) passes the unit as `--unit-archive` and its receipts by
 digest, with `--receipt-dir` and `--receipt-sha256`, instead. `check` validates

@@ -83,9 +83,9 @@ DEFAULT_API = "https://api.github.com"
 DEFAULT_UPLOADS = "https://uploads.github.com"
 DEFAULT_DOWNLOADS = "https://github.com"
 USER_AGENT = "computer-use-linux-fork-release-publisher"
-# The value of GITHUB_TOKEN is sent only over HTTPS to GitHub's own API and upload hosts. Every other URL, such as a
-# loopback test stub over plain HTTP or HTTPS (`check_url`, `check_context`), gets this fixed placeholder instead,
-# whatever GITHUB_TOKEN holds.
+# In API and upload requests, the value of GITHUB_TOKEN goes only over HTTPS to GitHub's own API and upload hosts;
+# every other host, such as a loopback test stub (`check_url`, `check_context`), gets this fixed placeholder instead.
+# A public download, and a redirect to another host, carry none; `promote` gives Git the token only for github.com.
 GITHUB_TOKEN_ORIGINS = {(urllib.parse.urlsplit(url).scheme, urllib.parse.urlsplit(url).hostname)
                         for url in (DEFAULT_API, DEFAULT_UPLOADS)}
 PLACEHOLDER_TOKEN = "fixture-token"

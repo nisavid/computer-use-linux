@@ -4221,16 +4221,21 @@ class PublishTest(PublisherCase):
                 self.assertIn("another release ID", str(raised.exception))
 
     def test_only_github_api_and_upload_hosts_over_https_get_the_exported_token(self):
-        # The value of GITHUB_TOKEN goes only over HTTPS to GitHub's own API and upload hosts; every other URL, a
-        # loopback stub over HTTPS or plain HTTP or another HTTPS host, gets the placeholder. A redirect to another
-        # host still carries no authorization.
+        # The value of GITHUB_TOKEN goes only over HTTPS to GitHub's own API and upload hosts, matched by host; every
+        # other host, a loopback stub over HTTPS or plain HTTP, another HTTPS host or one that only resembles GitHub's,
+        # gets the placeholder. A redirect to another host still carries no authorization.
         placeholder = f"Bearer {self.publisher.PLACEHOLDER_TOKEN}"
         stub = urllib.parse.urlsplit(self.stub.base)
         cases = [("https://api.github.com", "Bearer exported-value"),
                  ("https://uploads.github.com", "Bearer exported-value"),
+                 ("https://API.github.com:443", "Bearer exported-value"),
                  ("https://127.0.0.1:8443", placeholder),
                  (f"http://127.0.0.1:{stub.port}", placeholder),
-                 ("https://api.example.invalid", placeholder)]
+                 ("https://api.example.invalid", placeholder),
+                 ("https://api.github.com.example.invalid", placeholder),
+                 ("https://xapi.github.com", placeholder),
+                 ("https://api.github.com@example.invalid", placeholder),
+                 ("https://github.com", placeholder)]
         gh = self.publisher.GitHub(OWNER_REPO, "exported-value")
         for base, expected in cases:
             with self.subTest(base=base):
