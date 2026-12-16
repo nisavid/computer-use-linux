@@ -209,12 +209,14 @@ consume the interfaces; neither operation allocates or publishes by itself.
    names the promotion commit once its readback confirms it. A competing
    writer's change to the release's assets or tag, or a failed public
    download, that the pass after the push finds then ends the run `fail` (a
-   read that fails, `unknown`); repair it as Publisher, Recover, in
+   read that fails, `unknown`, or `refused` after a push that Git reported up
+   to date); repair it as Publisher, Recover, in
    `release-unit.md` describes for a `promote` that failed after its push. A
-   push whose outcome is unknown, or a ref read that fails, and a ref that
-   moved after its readback, take Recover's own routes instead: read the ref
-   back with `git ls-remote` after an unknown push, and obtain authority for
-   the ref's current preimage after a "ref moved" result.
+   push whose outcome is unknown, a ref read that fails, and a ref that moved
+   take Recover's own routes instead: read the ref back with `git ls-remote`
+   after an unknown push or a failed ref read, and obtain authority for the
+   ref's current preimage after a "ref moved" result or a ref that moved after
+   its readback.
 
 The publisher in `release-unit.md` (Publisher) implements steps 1, 3, and 4
 as the `stage`, `publish`, and `promote` steps of the dispatched

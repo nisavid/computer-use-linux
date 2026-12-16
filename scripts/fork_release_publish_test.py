@@ -4613,23 +4613,32 @@ class PublishTest(PublisherCase):
         # GitHub's answer to the publication names no valid release ID, so the write is unacknowledged, and the
         # release's endpoint still reads as a draft. An answer that shows another tag or target gets the identity
         # escalation, never the advice to publish again once the draft is confirmed unchanged; one that shows this
-        # run's release keeps it.
-        cases = (("another target", {"target_commitish": "e" * 40}, "PUBLISH_ANSWER_MOVED"),
-                 ("another tag", {"tag_name": "v9.9.9"}, "PUBLISH_ANSWER_MOVED"),
-                 ("this run's release", {}, None))
-        for label, fields, action in cases:
+        # run's release keeps it. When the assets also differ, the containment step gives the escalation and records
+        # the revert as withheld.
+        def swap(stub):
+            asset = stub.releases[self.release_id]["assets"][0]
+            stub.assets[asset].update({"data": b"swapped", "digest": None})
+        cases = (("another target", {"target_commitish": "e" * 40}, False, "PUBLISH_ANSWER_MOVED"),
+                 ("another tag", {"tag_name": "v9.9.9"}, False, "PUBLISH_ANSWER_MOVED"),
+                 ("another tag, with changed assets", {"tag_name": "v9.9.9"}, True, "PUBLISH_ANSWER_MOVED"),
+                 ("this run's release", {}, False, None))
+        for label, fields, swapped, action in cases:
             with self.subTest(label):
                 self.reset()
                 staged, _ = self.stage()
                 self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
 
-                def answering(instance, released, payload, fields=fields):  # the update is not applied
+                def answering(instance, released, payload, fields=fields, swapped=swapped):  # the update is not applied
+                    if swapped:
+                        swap(self.stub)
                     answer = {key: value for key, value in self.stub.releases[released].items() if key != "id"}
                     return answer | fields | {"draft": False}
                 with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answering):
                     receipt, _ = self.publish(expect=4)
                 self.assertEqual(receipt["status"], "unknown")
-                self.assertEqual(self.effects(receipt), [("publish", "unknown")])
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.effects(receipt), [("publish", "unknown")] + (
+                    [("revert-to-draft", "withheld")] if swapped else []))
                 if action:
                     self.assertEqual(receipt["next_action"], getattr(self.publisher, action))
                 else:

@@ -991,8 +991,8 @@ failed read named beside it. All of these hold unless the readback pass
 confirmed a contradiction: that is reported first, with the failed read named
 beside it (a run whose update GitHub acknowledged then ends `fail`), and when
 the read of the release failed while the assets differ from the draft receipt,
-the run names them with that escalation. The fourth is an update whose answer
-was lost while the
+the run names them with that escalation. The fourth is an update whose outcome
+is unknown (its answer lost, or naming no release ID) while the
 release's own endpoint still shows a draft after every readback: it ends
 `unknown` and sends no revert, since that read cannot tell a stale read from an
 update never applied. It still checks the assets against the draft receipt.
@@ -1006,8 +1006,9 @@ Both hold only while that read shows this run's release: one that no longer
 does, or that reads as absent, ends with the escalation instead, and makes no
 claim that the release still reads as a draft. So does an answer that shows
 another tag or target by a field it carries: it gets the identity escalation
-for an answer, still `unknown`, never the advice to publish again
-(`test_an_unacknowledged_answer_that_shows_another_release_escalates`).
+for an answer, still `unknown`, never the advice to publish again; when the
+assets also differ, the containment step gives it and records the revert as
+withheld (`test_an_unacknowledged_answer_that_shows_another_release_escalates`).
 A verify-only rerun that then finds the assets differing writes nothing and
 refuses with the make-it-a-draft instruction. `promote` refuses a release that
 is a draft or whose assets are incomplete or differ from the manifest; for a
