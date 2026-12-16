@@ -3963,19 +3963,29 @@ class PublishTest(PublisherCase):
     def test_a_draft_flag_that_is_not_a_json_boolean_is_in_no_known_state(self):
         # `draft` 1 or 0 compares equal to true or false in Python, but a record that holds it shows no known state:
         # before publication the run refuses with no write, and after it the readback fails, naming that state.
-        read = self.publisher.GitHub.release
-        for label, value, published in (("1 before publication", 1, False), ("0 before publication", 0, False),
-                                        ("1 after publication", 1, True), ("0 after publication", 0, True)):
+        # With the listing showing the same value, the two records agree, and the release check names the state.
+        read, listing = self.publisher.GitHub.release, self.publisher.GitHub.releases_for_tag
+        for label, value, published, listed in (
+                ("1 before publication", 1, False, False), ("0 before publication", 0, False, False),
+                ("1 after publication", 1, True, False), ("0 after publication", 0, True, False),
+                ("1 in both records before publication", 1, False, True)):
             with self.subTest(label):
                 self.reset()
                 staged, _ = self.stage()
                 self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, "draft.json")
 
-                def reading(instance, released, value=value, published=published):
-                    record = read(instance, released)
+                def changed(record, value=value, published=published):
                     after = isinstance(record, dict) and record.get("draft") is False
                     return dict(record, draft=value) if isinstance(record, dict) and after == published else record
-                with unittest.mock.patch.object(self.publisher.GitHub, "release", reading):
+
+                def reading(instance, released):
+                    return changed(read(instance, released))
+
+                def listing_changed(instance, tag, listed=listed):
+                    releases = listing(instance, tag)
+                    return [changed(release) for release in releases] if listed else releases
+                with unittest.mock.patch.object(self.publisher.GitHub, "release", reading), \
+                        unittest.mock.patch.object(self.publisher.GitHub, "releases_for_tag", listing_changed):
                     receipt, _ = self.publish(expect=3 if published else 2)
                 self.assertEqual(self.effects(receipt), [("publish", "applied")] if published else [])
                 self.assertIn(f"release {self.release_id}", receipt["observations"]["result"])
