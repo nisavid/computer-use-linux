@@ -5933,6 +5933,10 @@ class PublishTest(PublisherCase):
                 null = os.open(os.devnull, os.O_WRONLY)
                 os.dup2(null, 1)
                 os.dup2(null, 2)
+                # Python's own dispositions, whatever this process inherited (a background job ignores SIGINT), so
+                # that a signal the publisher leaves unhandled interrupts the child rather than being ignored.
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
                 inject()
                 code = self.publisher.main([str(arg) for arg in args])
             finally:
