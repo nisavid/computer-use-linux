@@ -3466,6 +3466,40 @@ class PublishTest(PublisherCase):
                 self.assertEqual(self.stub.count("unpublish"), 0)
                 self.assertEqual(self.stub.count("publish"), 1)
 
+    def test_only_a_field_the_publication_answer_carries_decides_between_escalation_and_compare(self):
+        # GitHub's answer to the update shows an asset list that differs from the draft receipt while the run's own
+        # reads of the assets agree with it. An answer with no release ID that carries another tag or target gets the
+        # identity escalation, `unknown`, as an acknowledged one does; an acknowledged answer that omits its tag, or
+        # shows it as null, shows no other release, so it keeps compare-and-retry. No revert is sent, and nothing is
+        # resent.
+        update, gone = self.publisher.GitHub.update_release, object()
+        moved, compare = self.publisher.PUBLISH_ANSWER_MOVED, self.publisher.CONFIRM_BEFORE_REVERT
+        cases = (("no release ID, another tag", {"id": None, "tag_name": "v0.0.0-other"}, moved, " names another tag"),
+                 ("no release ID, another target", {"id": None, "target_commitish": "e" * 40}, moved,
+                  " targets another commit than the candidate"),
+                 ("this release ID, no tag", {"tag_name": gone}, compare,
+                  "shows assets that differ from the draft receipt"),
+                 ("this release ID, a null tag", {"tag_name": None}, compare,
+                  "shows assets that differ from the draft receipt"))
+        for index, (label, fields, action, message) in enumerate(cases):
+            with self.subTest(label):
+                self.reset()
+                staged, _ = self.stage()
+                self.release_id, self.draft = staged["identities"]["release_id"], self.save(staged, f"d-{index}.json")
+
+                def answer(instance, released, payload, fields=fields):
+                    stored = update(instance, released, payload)
+                    if payload.get("draft") is not False:
+                        return stored
+                    edited = dict(stored, assets=list(stored.get("assets") or []) + [dict(self.EXTRA)]) | fields
+                    return {key: value for key, value in edited.items() if value is not gone}
+                with unittest.mock.patch.object(self.publisher.GitHub, "update_release", answer):
+                    receipt, stderr = self.publish(expect=4)
+                self.assertEqual((receipt["status"], receipt["next_action"]), ("unknown", action))
+                self.assertIn(message, stderr)
+                self.assertEqual(self.stub.count("unpublish"), 0)
+                self.assertEqual(self.stub.count("publish"), 1)
+
     def test_a_changed_release_whose_pass_read_shows_another_tag_gets_no_revert(self):
         # The pass's read of the release's own endpoint shows another tag, and both reads of the assets confirm a
         # change; the read just before the revert shows this run's release again (the edit was undone, or that read

@@ -848,9 +848,9 @@ receipt but the answer does not (its assets differ, or it shows no complete
 list), one of the two was stale or faulty, so the run sends no revert, records
 a `revert-to-draft` effect `withheld`, and ends `unknown`, with the next action
 given below for a second read that agrees with the draft receipt. An answer
-that acknowledges the write but names another release is not compared this
-way: whatever assets it shows, it gets the identity escalation, ends `fail`,
-and no revert is sent
+that carries another release ID, tag, or target, acknowledged or not, is not
+compared this way: whatever assets it shows, it gets the identity escalation,
+ends `fail` (`unknown` when it names no release ID), and no revert is sent
 (`test_a_publication_answer_naming_another_release_escalates_whatever_assets_it_shows`).
 The same change on two reads of the asset listing is returned to draft, as
 below, and ends `fail` (the containment exception above).

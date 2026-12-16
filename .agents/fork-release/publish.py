@@ -1868,12 +1868,16 @@ def contain_publication(gh, record, manifest, release_id, partial, problems, out
                      f", and its assets differ from the draft receipt: {assets}", assets.detail)
         conclude(manifest, release_id, endpoint, "unconfirmed", "unknown", lead, failed_reads(problems))
     answered = asset_keys(answer.get("assets")) if isinstance(answer, dict) else None
-    if isinstance(answer, dict) and assets is None and answered != asset_keys(receipted) and (
-            outcome != "applied" or still_ours(answer, manifest, release_id)):
+    shown = {"tag_name": tag_name(manifest), "target_commitish": manifest["candidate_commit"]} | {
+        field: value for field, value in answer.items() if value is not None} if isinstance(answer, dict) else None
+    # Only a field the answer carries can show another release: one it omits shows nothing.
+    if isinstance(answer, dict) and assets is None and answered != asset_keys(receipted) and still_ours(
+            shown, manifest, release_id):
         # The run's own asset read agrees with the draft receipt, but the answer does not, or shows no complete asset
-        # list (GitHub documents one as required): one of the two was stale or faulty, so no revert is sent. An
-        # acknowledged answer that names another release gets the identity escalation instead
-        # (`classify_publication`); one that names none is judged as a read of this release.
+        # list (GitHub documents one as required): one of the two was stale or faulty, so no revert is sent. An answer
+        # that carries another release ID, tag, or target, acknowledged or not, gets the identity escalation instead
+        # (`classify_publication`); an answer that omits them is judged on its assets as a read of this release would
+        # be.
         listed = answered is not None
         withhold_revert(record, manifest, release_id, "after publication, GitHub's answer to the update " + (
             "shows assets that differ from the draft receipt" if listed else "shows no complete asset list"), None,
