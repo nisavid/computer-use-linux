@@ -2435,6 +2435,9 @@ def mcp_session(command, env, timeout=60):
         return responses, errors.read().decode("utf-8", "replace")
 
 
+BWRAP_REQUIRED = "FORK_RELEASE_REAL_BUILD=1 records contained starts, which need bubblewrap (bwrap)"
+
+
 def contained_command(command, home, readonly, env):
     """Wrap a command in bubblewrap: private /tmp, no user home or desktop sockets, only `env` set.
 
@@ -2442,7 +2445,7 @@ def contained_command(command, home, readonly, env):
     """
     bwrap = shutil.which("bwrap")
     if not bwrap:
-        raise AssertionError("FORK_RELEASE_REAL_BUILD=1 records contained starts, which need bubblewrap (bwrap)")
+        raise AssertionError(BWRAP_REQUIRED)
     wrapped = [bwrap, "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
                "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev",
                "--tmpfs", "/tmp", "--tmpfs", "/run", "--bind", str(home), str(home)]
@@ -2459,12 +2462,49 @@ def contained_command(command, home, readonly, env):
     return wrapped + ["--", *command], "bubblewrap: private /tmp and /run, read-only system, no user home"
 
 
+class RealBuildPreflightTest(unittest.TestCase):
+    """The real-build opt-in fails on a missing bubblewrap before it creates or builds anything."""
+
+    def test_missing_bubblewrap_fails_before_any_directory_repository_or_construction(self):
+        module = sys.modules[__name__]
+        later_step = unittest.mock.Mock(side_effect=AssertionError("reached a step after the bubblewrap check"))
+        with tempfile.TemporaryDirectory(prefix="cul-fork-preflight-") as scratch:
+            evidence = Path(scratch) / "evidence"
+            for kept in (str(evidence), None):
+                with self.subTest(evidence_dir=kept), contextlib.ExitStack() as stack:
+                    stack.enter_context(unittest.mock.patch.dict(os.environ))
+                    os.environ.pop("FORK_RELEASE_EVIDENCE_DIR", None)
+                    if kept:
+                        os.environ["FORK_RELEASE_EVIDENCE_DIR"] = kept
+                    which = stack.enter_context(unittest.mock.patch.object(shutil, "which", return_value=None))
+                    # The temporary directory, the fixture repository, and both constructions (run through sh).
+                    stack.enter_context(unittest.mock.patch.object(tempfile, "TemporaryDirectory", later_step))
+                    stack.enter_context(unittest.mock.patch.object(module, "make_source_repo", later_step))
+                    stack.enter_context(unittest.mock.patch.object(module, "sh", later_step))
+                    with self.assertRaises(AssertionError) as raised:
+                        RealBuildTest.setUpClass()
+                    self.assertEqual(str(raised.exception), BWRAP_REQUIRED)
+                    which.assert_called_once_with("bwrap")
+                    later_step.assert_not_called()
+                    self.assertFalse(evidence.exists())
+            # contained_command keeps its own check, with no uncontained fallback.
+            with unittest.mock.patch.object(shutil, "which", return_value=None):
+                with self.assertRaises(AssertionError) as raised:
+                    contained_command(["true"], Path(scratch), [], {})
+            self.assertEqual(str(raised.exception), BWRAP_REQUIRED)
+
+
 @unittest.skipUnless(os.environ.get("FORK_RELEASE_REAL_BUILD") == "1", "set FORK_RELEASE_REAL_BUILD=1")
 class RealBuildTest(unittest.TestCase):
     """Build the real runtime twice from a synthetic candidate and start it contained."""
 
     @classmethod
     def setUpClass(cls):
+        # Fail before the two builds (about 3.5 minutes), not after them: every contained start needs bubblewrap.
+        # contained_command keeps its own check. A run that gets past this check clones into <directory>/repo,
+        # so a retry after it needs a new FORK_RELEASE_EVIDENCE_DIR.
+        if not shutil.which("bwrap"):
+            raise AssertionError(BWRAP_REQUIRED)
         kept = os.environ.get("FORK_RELEASE_EVIDENCE_DIR")
         cls.temporary = None if kept else tempfile.TemporaryDirectory(prefix="cul-fork-real-")
         cls.directory = Path(kept or cls.temporary.name)
