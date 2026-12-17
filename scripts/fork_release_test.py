@@ -1268,6 +1268,89 @@ class BuilderTest(unittest.TestCase):
                      "--publication-state", str(state), pattern="full_version does not match")
         self.assertEqual(self.built, [])
 
+    def test_catalog_only_real_construction_omits_account_zip(self):
+        candidate = self.unit.candidates[REAL]
+        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "catalog-only-baseline.json")
+        catalog_route = {"rule": "catalog plugin name and version", "identity": f"computer-use-linux@{REAL}",
+                         "result": "free"}
+        receipt = allocation_receipt(self.tmp / "catalog-only-allocation.json", candidate, baseline,
+                                     routes={"catalog": catalog_route})
+        state = publication_state_record(self.tmp / "catalog-only-state.json")
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: REAL)
+        out = self.tmp / "catalog-only-out"
+        status, stdout, stderr = run_cli(
+            module, "construct", "--source-repo", self.unit.repo, "--candidate", candidate, "--full-version", REAL,
+            "--baseline", baseline, "--allocation-receipt", receipt, "--publication-state", state, "--output", out)
+        self.assertEqual(status, 0, stdout + stderr)
+        expected_files = sorted([
+            RUNTIME_ASSET,
+            f"computer-use-linux-{REAL}-catalog.zip",
+            f"computer-use-linux-{REAL}-catalog.bundle",
+            "release-manifest.json",
+            "release-manifest.json.sha256",
+        ])
+        self.assertEqual(sorted(p.name for p in out.iterdir()), expected_files)
+        self.assertFalse((out / f"computer-use-linux-{REAL}-account.zip").exists())
+        manifest = json.loads((out / "release-manifest.json").read_text())
+        self.assertEqual(list(manifest["allocation"]["routes"]), ["catalog"])
+        self.assertEqual(manifest["allocation"]["routes"]["catalog"], catalog_route)
+        self.assertEqual([a["role"] for a in manifest["assets"]], ["catalog", "runtime"])
+        self.assertEqual(list(manifest["packages"]), ["catalog"])
+        status, stdout, stderr = run_cli(module, "validate", out / "release-manifest.json", "--outputs", out)
+        self.assertEqual(status, 0, stdout + stderr)
+        self.assertTrue(json.loads(stdout)["outputs_verified"])
+        # Two-route real construction stays unchanged: 3 assets, both packages, account ZIP present.
+        two_route, two_out = self.unit.real()
+        self.assertEqual(sorted(two_route["allocation"]["routes"]), ["account_zip", "catalog"])
+        self.assertEqual([a["role"] for a in two_route["assets"]], ["account_zip", "catalog", "runtime"])
+        self.assertEqual(sorted(two_route["packages"]), ["account_zip", "catalog"])
+        self.assertTrue((two_out / f"computer-use-linux-{REAL}-account.zip").is_file())
+
+    def test_real_receipt_declared_route_refusals_before_building(self):
+        candidate = self.unit.candidates[REAL]
+        baseline = baseline_record(self.tmp, self.unit.repo, candidate, "route-refusal-baseline.json")
+        state = publication_state_record(self.tmp / "route-refusal-state.json")
+        good = {"rule": "fixture", "identity": f"computer-use-linux@{REAL}", "result": "free"}
+        secret_route = "secret_undeclared_route"
+        cases = {
+            "missing": ABSENT,
+            "null": None,
+            "empty": {},
+            "list": ["catalog"],
+            "string": "catalog",
+            "unknown only": {secret_route: good},
+            "catalog plus unknown": {"catalog": good, secret_route: good},
+            "both plus unknown": {"account_zip": good, "catalog": good, secret_route: good},
+            "without catalog": {"account_zip": good},
+        }
+        self.module = self.recording_builder(REAL)
+        for index, (name, routes) in enumerate(cases.items()):
+            with self.subTest(case=name):
+                path = allocation_receipt(self.tmp / f"route-refusal-{index}.json", candidate, baseline, routes=routes)
+                out = self.tmp / f"route-out-{index}"
+                status, stdout, stderr = run_cli(
+                    self.module, "construct", "--source-repo", self.unit.repo, "--candidate", candidate,
+                    "--full-version", REAL, "--baseline", baseline, "--allocation-receipt", path,
+                    "--publication-state", state, "--output", out)
+                self.assertEqual(status, 2, stdout + stderr)
+                self.assertRegex(stderr, r"allocation receipt routes must be exactly \['catalog'\] or "
+                                         r"\['account_zip', 'catalog'\]")
+                self.assertNotIn(secret_route, stderr)
+                self.assertFalse(out.exists(), "construct wrote outputs")
+        # Duplicate JSON key inside identities.routes refuses before building.
+        with self.subTest(case="duplicate JSON key"):
+            path = allocation_receipt(self.tmp / "route-dup.json", candidate, baseline, routes={"catalog": good})
+            raw = path.read_text()
+            dup = raw.replace('"catalog": {', '"catalog": ' + json.dumps(good) + ', "catalog": {', 1)
+            self.assertNotEqual(dup, raw)
+            path.write_text(dup)
+            out = self.tmp / "route-out-dup"
+            self.refused(candidate, REAL, baseline, out, "--allocation-receipt", str(path),
+                         "--publication-state", str(state), pattern="duplicate JSON key")
+            self.assertFalse(out.exists(), "construct wrote outputs")
+        self.assertEqual(self.built, [], "the runtime was built before declared routes were checked")
+
     def test_real_receipt_destinations_must_match_before_building(self):
         candidate = self.unit.candidates[REAL]
         baseline = baseline_record(self.tmp, self.unit.repo, candidate, "real-baseline.json")
@@ -1574,9 +1657,71 @@ class ManifestValidationTest(unittest.TestCase):
             for key, value in (("full_version", REAL), ("synthetic", False)):
                 m["allocation"][key] = value
         self.assertInvalid(real_without_receipt, "allocation receipt and inventory")
-        self.assertInvalid(lambda m: m["allocation"]["routes"].pop("catalog"), "both routes")
+        self.assertInvalid(lambda m: m["allocation"]["routes"].pop("catalog"), "routes must be exactly")
         self.assertInvalid(lambda m: m["allocation"]["routes"]["catalog"].update(identity="computer-use-linux@0.7.10"),
                            "identity")
+
+    def test_declared_routes_refusals_and_catalog_only_manifest(self):
+        # Build a valid catalog-only manifest from the fixture manifest and confirm it validates.
+        catalog_only = copy.deepcopy(self.unit.manifest)
+        del catalog_only["allocation"]["routes"]["account_zip"]
+        catalog_only["assets"] = [asset for asset in catalog_only["assets"] if asset["role"] != "account_zip"]
+        del catalog_only["packages"]["account_zip"]
+        self.module.validate_manifest(catalog_only)
+
+        good = dict(self.unit.manifest["allocation"]["routes"]["catalog"])
+        secret_route = "secret_undeclared_route"
+        # Invalid route declarations fail closed without echoing unknown route names.
+        for label, mutate, pattern in (
+                ("missing routes", lambda m: m["allocation"].pop("routes"), "allocation is missing"),
+                ("null routes", lambda m: m["allocation"].update(routes=None), "routes must be exactly"),
+                ("empty routes", lambda m: m["allocation"].update(routes={}), "routes must be exactly"),
+                ("list routes", lambda m: m["allocation"].update(routes=["catalog"]), "routes must be exactly"),
+                ("unknown route only", lambda m: m["allocation"].update(routes={secret_route: good}),
+                 "routes must be exactly"),
+                ("catalog plus unknown", lambda m: m["allocation"]["routes"].update({secret_route: good}),
+                 "routes must be exactly"),
+                ("without catalog", lambda m: m["allocation"]["routes"].pop("catalog"), "routes must be exactly")):
+            with self.subTest(case=label):
+                manifest = copy.deepcopy(self.unit.manifest)
+                mutate(manifest)
+                with self.assertRaisesRegex(self.module.Refusal, pattern) as raised:
+                    self.module.validate_manifest(manifest)
+                self.assertNotIn(secret_route, str(raised.exception))
+
+        # Repeated JSON key inside allocation.routes refuses on JSON load.
+        raw = self.module.canonical_json(catalog_only).decode()
+        dup = raw.replace('"catalog": {', '"catalog": ' + json.dumps(good) + ', "catalog": {', 1)
+        self.assertNotEqual(dup, raw)
+        with self.assertRaisesRegex(self.module.Refusal, "duplicate JSON key"):
+            self.module.load_json_bytes(dup.encode(), "manifest")
+
+        # Contradictions between declared routes and assets/packages refuse.
+        account_asset = next(a for a in self.unit.manifest["assets"] if a["role"] == "account_zip")
+        account_package = copy.deepcopy(self.unit.manifest["packages"]["account_zip"])
+        contradictions = (
+            ("catalog-only with account_zip asset", catalog_only,
+             lambda m: m["assets"].insert(0, copy.deepcopy(account_asset)), "unexpected or repeated asset role"),
+            ("catalog-only missing catalog asset", catalog_only,
+             lambda m: m["assets"].remove(next(a for a in m["assets"] if a["role"] == "catalog")),
+             "assets must list the runtime and catalog package"),
+            ("catalog-only with account_zip package", catalog_only,
+             lambda m: m["packages"].update(account_zip=copy.deepcopy(account_package)),
+             "packages has unexpected"),
+            ("two-route missing account_zip asset", self.unit.manifest,
+             lambda m: m["assets"].remove(next(a for a in m["assets"] if a["role"] == "account_zip")),
+             "assets must list the runtime, account ZIP, and catalog package"),
+            ("two-route missing account_zip package", self.unit.manifest,
+             lambda m: m["packages"].pop("account_zip"), "packages is missing"),
+            ("routes dropped account_zip while assets/packages kept it", self.unit.manifest,
+             lambda m: m["allocation"]["routes"].pop("account_zip"), "unexpected or repeated asset role"),
+        )
+        for label, base, mutate, pattern in contradictions:
+            with self.subTest(contradiction=label):
+                manifest = copy.deepcopy(base)
+                mutate(manifest)
+                with self.assertRaisesRegex(self.module.Refusal, pattern):
+                    self.module.validate_manifest(manifest)
 
     def test_binding_refusals(self):
         self.module.validate_manifest(copy.deepcopy(self.unit.manifest))
@@ -1797,6 +1942,33 @@ class OutputVerificationTest(unittest.TestCase):
     def test_missing_bundle_is_rejected(self):
         (self.copy / f"computer-use-linux-{SYNTHETIC}-catalog.bundle").unlink()
         self.assertRejected("catalog bundle")
+
+    def test_stray_unit_files_and_account_zip_are_rejected(self):
+        # Any unexpected file in a unit directory is refused, including a stray account ZIP in a catalog-only unit.
+        (self.copy / "stray.txt").write_bytes(b"extra\n")
+        self.assertRejected("unexpected entries")
+        (self.copy / "stray.txt").unlink()
+        # Construct a catalog-only real unit and drop a stray account ZIP into its directory.
+        candidate = self.unit.candidates[REAL]
+        baseline = baseline_record(self.copy.parent, self.unit.repo, candidate, "stray-baseline.json")
+        catalog_route = {"rule": "catalog", "identity": f"computer-use-linux@{REAL}", "result": "free"}
+        receipt = allocation_receipt(self.copy.parent / "stray-allocation.json", candidate, baseline,
+                                     routes={"catalog": catalog_route})
+        state = publication_state_record(self.copy.parent / "stray-state.json")
+        module = load_builder(self.unit.repo / ".agents/fork-release")
+        stub_builder(module, reported=lambda command: REAL)
+        out = self.copy.parent / "catalog-only"
+        self.assertEqual(construct(module, self.unit.repo, candidate, REAL, baseline, out,
+                                   "--allocation-receipt", str(receipt), "--publication-state", str(state)), 0)
+        stray_account = out / f"computer-use-linux-{REAL}-account.zip"
+        stray_account.write_bytes(b"stray account zip\n")
+        self.assertCliRefused(out / "release-manifest.json", out, "unexpected entries")
+        stray_account.unlink()
+        # A symlink in place of release-manifest.json.sha256 is also refused.
+        sidecar = out / "release-manifest.json.sha256"
+        sidecar.unlink()
+        sidecar.symlink_to(out / "release-manifest.json")
+        self.assertCliRefused(out / "release-manifest.json", out, "not a regular file")
 
     def replace_archive(self, role, tampered):
         """Write tampered archive bytes and a manifest whose digests describe them."""

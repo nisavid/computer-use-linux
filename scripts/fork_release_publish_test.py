@@ -392,10 +392,24 @@ class Fixture:
         self.manifest_bytes = (self.unit / "release-manifest.json").read_bytes()
         self.digest = sha256(self.manifest_bytes)
         self.manifest = json.loads(self.manifest_bytes)
+        catalog_route = {"rule": "fixture", "identity": f"computer-use-linux@{REAL}", "result": "free"}
+        catalog_receipt = builder_tests.allocation_receipt(
+            directory / "catalog-allocation.json", self.candidate, baseline, routes={"catalog": catalog_route})
+        self.catalog_unit = directory / "catalog-unit"
+        status = builder_tests.construct(builder, self.repo, self.candidate, REAL, baseline, self.catalog_unit,
+                                         "--allocation-receipt", str(catalog_receipt), "--publication-state", str(state))
+        assert status == 0, "catalog-only fixture construction failed"
+        self.catalog_manifest_bytes = (self.catalog_unit / "release-manifest.json").read_bytes()
+        self.catalog_digest = sha256(self.catalog_manifest_bytes)
+        self.catalog_manifest = json.loads(self.catalog_manifest_bytes)
         self.publisher_path = self.repo / ".agents/fork-release/publish.py"
 
     def assets(self):
         return {asset["name"]: (self.unit / asset["name"]).read_bytes() for asset in self.manifest["assets"]}
+
+    def catalog_assets(self):
+        return {asset["name"]: (self.catalog_unit / asset["name"]).read_bytes()
+                for asset in self.catalog_manifest["assets"]}
 
 
 def tearDownModule():
@@ -7932,6 +7946,395 @@ class PromoteTest(PublisherCase):
         self.assertEqual(status, 2)
         self.assertRegex(stderr, "must be the repository")
         self.assertEqual(self.pushes, [])
+
+
+# --------------------------------------------------------------------------
+# Declared catalog-only route
+
+
+class CatalogOnlyTest(PublisherCase):
+    ACCOUNT_ZIP = f"computer-use-linux-{REAL}-account.zip"
+
+    def setUp(self):
+        super().setUp()
+        self.remote = self.tmp / "remote.git"
+        self.git_env = builder_tests.git_env()
+        subprocess.run(["git", "init", "--quiet", "--bare", "--template=", "--object-format=sha1", str(self.remote)],
+                       check=True, env=self.git_env)
+        subprocess.run(["git", "-C", str(self.remote), "config", "receive.denyNonFastForwards", "true"], check=True,
+                       env=self.git_env)
+
+    def cat_common(self, unit=None, digest=None, archive=None):
+        source = ["--unit-archive", archive] if archive is not None else ["--unit", unit or self.fixture.catalog_unit]
+        return ["--api-url", self.stub.base, "--uploads-url", f"{self.stub.base}/uploads",
+                "--download-base", self.stub.base, *source,
+                "--manifest-sha256", self.fixture.catalog_digest if digest is None else digest]
+
+    def cat_receipt(self, kind, status="pass", route=None, observations=None, **identities):
+        if observations is None:
+            observations = {"fixture": True}
+            if kind == "native":
+                observations["runtime_sha256"] = self.fixture.catalog_manifest["runtime"]["sha256"]
+        return self.receipt(kind, status=status, digest=self.fixture.catalog_digest, route=route,
+                            observations=observations, **identities)
+
+    def cat_op(self, name, *extra, receipts=(), expect=0, unit=None, digest=None, archive=None, env=None):
+        out = self.tmp / f"cat-{name}-receipt-{len(list(self.tmp.iterdir()))}.json"
+        args = [name, *self.cat_common(unit=unit, digest=digest, archive=archive), *extra, "--receipt-out", out]
+        for path in receipts:
+            args += ["--receipt", path]
+        with (unittest.mock.patch.dict(os.environ, env) if env else contextlib.nullcontext()):
+            status, stdout, stderr = self.run_cli(*args)
+        self.assertEqual(status, expect, stderr + stdout)
+        receipt = json.loads(out.read_text())
+        self.assertEqual(receipt["schema"], "computer-use-linux/release-receipt/v1")
+        self.assertEqual(set(receipt), set(self.publisher.RECEIPT_KEYS))
+        self.assertEqual(list(self.publisher.public_findings(receipt)), [], "an emitted receipt is not public-safe")
+        return receipt, stdout, stderr, out.read_text()
+
+    def cat_check(self, operation, receipts, *, unit=None, digest=None, archive=None):
+        before = list(self.stub.requests)
+        args = ["check", "--operation", operation, *self.cat_common(unit=unit, digest=digest, archive=archive)[6:],
+                *sum((["--receipt", path] for path in receipts), [])]
+        status, stdout, stderr = self.run_cli(*args)
+        self.assertEqual(self.stub.requests, before)
+        return status, stdout, stderr
+
+    def stable(self):
+        result = subprocess.run(["git", "-C", str(self.remote), "rev-parse", "--verify", "--quiet",
+                                 "refs/heads/latest-stable"], stdout=subprocess.PIPE, env=self.git_env)
+        return result.stdout.decode().strip() or None
+
+    def test_catalog_only_check_stage_publish_promote_uses_two_assets_and_three_receipts(self):
+        expected = sorted(self.fixture.catalog_assets())
+        self.assertEqual(len(expected), 2)
+        self.assertNotIn(self.ACCOUNT_ZIP, expected)
+
+        construction = self.cat_receipt("construction")
+        status, stdout, stderr = self.cat_check("stage", [construction])
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(json.loads(stdout)["status"], "valid")
+
+        draft_receipt, _, _, _ = self.cat_op("stage", receipts=[construction])
+        self.assertEqual(draft_receipt["status"], "pass")
+        self.assertNotIn("both routes", draft_receipt["next_action"])
+        release_id = draft_receipt["identities"]["release_id"]
+        self.assertEqual(self.asset_names(release_id), expected)
+        self.assertEqual([asset["name"] for asset in draft_receipt["identities"]["assets"]], expected)
+        draft_path = self.save(draft_receipt, "cat-draft.json")
+
+        publish_receipts = [draft_path, self.cat_receipt("native"), self.cat_receipt("route", route="catalog")]
+        status, stdout, stderr = self.cat_check("publish", publish_receipts)
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(len(json.loads(stdout)["receipts"]), 3)
+
+        pub_receipt, _, _, _ = self.cat_op("publish", receipts=publish_receipts)
+        self.assertEqual(pub_receipt["status"], "pass")
+        self.assertNotIn("both routes", pub_receipt["next_action"])
+        self.assertFalse(self.stub.releases[release_id]["draft"])
+        self.assertEqual(self.asset_names(release_id), expected)
+        self.assertEqual([asset["name"] for asset in pub_receipt["identities"]["assets"]], expected)
+        pub_path = self.save(pub_receipt, "cat-publication.json")
+
+        promote_receipts = [pub_path, self.cat_receipt("public-download"), self.cat_receipt("route", route="catalog")]
+        status, stdout, stderr = self.cat_check("promote", promote_receipts)
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(len(json.loads(stdout)["receipts"]), 3)
+
+        promo_receipt, _, _, _ = self.cat_op("promote", "--stable-preimage", "absent", "--git-remote", self.remote,
+                                             receipts=promote_receipts)
+        self.assertEqual(promo_receipt["status"], "pass")
+        self.assertEqual(sorted(promo_receipt["observations"]["anonymous_downloads"]), expected)
+        self.assertEqual(self.stable(), self.fixture.catalog_manifest["catalog"]["commit"])
+
+    def stage_catalog_only(self):
+        draft_receipt, _, _, _ = self.cat_op("stage", receipts=[self.cat_receipt("construction")])
+        return draft_receipt["identities"]["release_id"], self.save(draft_receipt, "cat-draft.json"), draft_receipt
+
+    def publish_catalog_only(self):
+        release_id, draft_path, _ = self.stage_catalog_only()
+        pub_receipt, _, _, _ = self.cat_op(
+            "publish", receipts=[draft_path, self.cat_receipt("native"), self.cat_receipt("route", route="catalog")])
+        return release_id, self.save(pub_receipt, "cat-publication.json"), pub_receipt
+
+    def test_undeclared_account_zip_and_unknown_route_receipts_are_refused_without_echoing(self):
+        actions = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF}
+        _, draft_path, _ = self.stage_catalog_only()
+        pub_receipt, _, _, _ = self.cat_op(
+            "publish", receipts=[draft_path, self.cat_receipt("native"), self.cat_receipt("route", route="catalog")])
+        pub_path = self.save(pub_receipt, "cat-pub.json")
+
+        # Supplying an account_zip route receipt (alone or with catalog) or an unknown/secret route name refuses
+        # for both publish and promote (check and effect) and never echoes the undeclared route name.
+        for operation, base in (("publish", [draft_path, self.cat_receipt("native")]),
+                                ("promote", [pub_path, self.cat_receipt("public-download")])):
+            extra_args = ("--stable-preimage", "absent", "--git-remote", self.remote) if operation == "promote" else ()
+            for label, route_name, with_catalog, secret_parts in (
+                    ("undeclared account_zip alone", "account_zip", False, ("account_zip",)),
+                    ("undeclared account_zip alongside catalog", "account_zip", True, ("account_zip",)),
+                    ("unknown route with secret", "token=abc123", True, ("token=abc123", "abc123")),
+                    ("unhashable route value", ["catalog"], True, ())):
+                with self.subTest(operation=operation, case=label):
+                    bad = self.cat_receipt("route", route="placeholder")
+                    record = json.loads(bad.read_text())
+                    record["identities"]["route"] = route_name
+                    bad.write_text(json.dumps(record))
+                    receipts = [*base, bad] + ([self.cat_receipt("route", route="catalog")] if with_catalog else [])
+
+                    status, stdout, stderr = self.cat_check(operation, receipts)
+                    self.assertEqual(status, 2, stdout + stderr)
+                    self.assertRegex(stderr, f"is not a receipt {operation} takes")
+                    for part in secret_parts:
+                        self.assertNotIn(part, stderr)
+                        self.assertNotIn(part, stdout)
+
+                    before = list(self.stub.requests)
+                    receipt, stdout, stderr, text = self.cat_op(
+                        operation, *extra_args, receipts=receipts, expect=2, env=actions)
+                    self.assertEqual(self.stub.requests, before)
+                    self.assertEqual(receipt["status"], "refused")
+                    self.assertIn(f"is not a receipt {operation} takes", receipt["observations"]["result"])
+                    for part in secret_parts:
+                        for where, content in (("receipt", text), ("stdout", stdout), ("stderr", stderr)):
+                            self.assertNotIn(part, content, f"{part!r} echoed in {where}")
+
+    def test_catalog_route_receipt_defects_refuse_publish_and_promote(self):
+        _, draft_path, _ = self.stage_catalog_only()
+        pub_receipt, _, _, _ = self.cat_op(
+            "publish", receipts=[draft_path, self.cat_receipt("native"), self.cat_receipt("route", route="catalog")])
+        pub_path = self.save(pub_receipt, "cat-pub.json")
+
+        for operation, base in (("publish", [draft_path, self.cat_receipt("native")]),
+                                ("promote", [pub_path, self.cat_receipt("public-download")])):
+            extra_args = ("--stable-preimage", "absent", "--git-remote", self.remote) if operation == "promote" else ()
+            one_catalog = self.cat_receipt("route", route="catalog")
+            cases = (
+                ("missing catalog route", list(base), f"{operation} requires a passing route receipt for route catalog"),
+                ("failed catalog route", [*base, self.cat_receipt("route", status="fail", route="catalog")],
+                 "route catalog status is 'fail', not 'pass'"),
+                ("unknown catalog route", [*base, self.cat_receipt("route", status="unknown", route="catalog")],
+                 "route catalog status is 'unknown', not 'pass'"),
+                ("refused catalog route", [*base, self.cat_receipt("route", status="refused", route="catalog")],
+                 "route catalog status is 'refused', not 'pass'"),
+                ("empty observations", [*base, self.cat_receipt("route", route="catalog", observations={})],
+                 "the route receipt for route catalog has no observations"),
+                ("duplicate catalog route (distinct)", [*base, self.cat_receipt("route", route="catalog"),
+                                                        self.cat_receipt("route", route="catalog")],
+                 "more than one route receipt for catalog"),
+                ("duplicate catalog route (identical)", [*base, one_catalog, one_catalog],
+                 "a receipt is supplied twice"),
+            )
+            for label, receipts, pattern in cases:
+                with self.subTest(operation=operation, case=label):
+                    status, _, stderr = self.cat_check(operation, receipts)
+                    self.assertEqual(status, 2, stderr)
+                    self.assertRegex(stderr, pattern)
+                    before = list(self.stub.requests)
+                    receipt, _, stderr, _ = self.cat_op(operation, *extra_args, receipts=receipts, expect=2)
+                    self.assertEqual(self.stub.requests, before)
+                    self.assertEqual(receipt["status"], "refused")
+                    self.assertRegex(stderr, pattern)
+        self.assertIsNone(self.stable())
+
+    def test_draft_receipt_binding_account_zip_refuses_catalog_only_publish(self):
+        _, _, draft_receipt = self.stage_catalog_only()
+        forged = copy.deepcopy(draft_receipt)
+        forged["identities"]["assets"].append({
+            "id": 999999, "name": self.ACCOUNT_ZIP, "size": 12, "state": "uploaded", "digest": None})
+        forged_path = self.save(forged, "draft-with-account.json")
+        receipts = [forged_path, self.cat_receipt("native"), self.cat_receipt("route", route="catalog")]
+        status, _, stderr = self.cat_check("publish", receipts)
+        self.assertEqual(status, 2, stderr)
+        self.assertIn("the draft receipt does not bind each approved asset once", stderr)
+        before = list(self.stub.requests)
+        receipt, _, stderr, _ = self.cat_op("publish", receipts=receipts, expect=2)
+        self.assertEqual(self.stub.requests, before)
+        self.assertEqual(receipt["next_action"], self.publisher.STAGE_AGAIN)
+        self.assertIn("the draft receipt does not bind each approved asset once", stderr)
+
+    def test_publisher_independently_refuses_invalid_or_contradictory_manifest_routes(self):
+        actions = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF}
+        good = copy.deepcopy(self.fixture.catalog_manifest["allocation"]["routes"]["catalog"])
+        account_asset = next(a for a in self.fixture.manifest["assets"] if a["role"] == "account_zip")
+        account_pkg = copy.deepcopy(self.fixture.manifest["packages"]["account_zip"])
+        secret_route = "token=abc123"
+
+        cases = (
+            ("missing routes", lambda m: m["allocation"].pop("routes"),
+             "must declare exactly the catalog route or both account_zip and catalog routes"),
+            ("null routes", lambda m: m["allocation"].update(routes=None),
+             "must declare exactly the catalog route or both account_zip and catalog routes"),
+            ("empty routes", lambda m: m["allocation"].update(routes={}),
+             "must declare exactly the catalog route or both account_zip and catalog routes"),
+            ("unknown route", lambda m: m["allocation"]["routes"].update({secret_route: good}),
+             "must declare exactly the catalog route or both account_zip and catalog routes"),
+            ("without catalog", lambda m: m["allocation"].update(routes={"account_zip": good}),
+             "must declare exactly the catalog route or both account_zip and catalog routes"),
+            ("asset contradicts routes", lambda m: m["assets"].insert(0, copy.deepcopy(account_asset)),
+             "assets do not match its declared routes"),
+            ("unhashable asset role", lambda m: m["assets"][0].update(role=["catalog"]),
+             "assets do not match its declared routes"),
+            ("package contradicts routes", lambda m: m["packages"].update(account_zip=copy.deepcopy(account_pkg)),
+             "packages do not match its declared routes"),
+        )
+        for index, (label, mutate, pattern) in enumerate(cases):
+            with self.subTest(case=label):
+                unit = self.tmp / f"bad-unit-{index}"
+                shutil.copytree(self.fixture.catalog_unit, unit)
+                manifest = copy.deepcopy(self.fixture.catalog_manifest)
+                mutate(manifest)
+                data = json.dumps(manifest).encode()
+                (unit / "release-manifest.json").write_bytes(data)
+                digest = sha256(data)
+                construction = self.receipt("construction", digest=digest)
+
+                # Normal path (builder + publisher) refuses before any request without leaking unknown route names.
+                before = list(self.stub.requests)
+                receipt, stdout, stderr, text = self.cat_op(
+                    "stage", receipts=[construction], expect=2, unit=unit, digest=digest, env=actions)
+                self.assertEqual(self.stub.requests, before)
+                self.assertEqual(receipt["status"], "refused")
+                for part in (secret_route, "abc123"):
+                    for where, content in (("receipt", text), ("stdout", stdout), ("stderr", stderr)):
+                        self.assertNotIn(part, content, f"{part!r} echoed in {where}")
+
+                # Independent publisher check: even with BUILDER validation bypassed, publish.py still fails closed.
+                with unittest.mock.patch.object(self.publisher.BUILDER, "validate_manifest", lambda m: None), \
+                        unittest.mock.patch.object(self.publisher.BUILDER, "verify_outputs", lambda m, d: None):
+                    receipt, stdout, stderr, text = self.cat_op(
+                        "stage", receipts=[construction], expect=2, unit=unit, digest=digest, env=actions)
+                self.assertEqual(self.stub.requests, before)
+                self.assertEqual(receipt["status"], "refused")
+                self.assertIn(pattern, receipt["observations"]["result"])
+                for part in (secret_route, "abc123"):
+                    for where, content in (("receipt", text), ("stdout", stdout), ("stderr", stderr)):
+                        self.assertNotIn(part, content, f"{part!r} echoed in {where}")
+
+        # Repeated JSON key inside allocation.routes refuses before any request.
+        with self.subTest(case="repeated route JSON key"):
+            unit = self.tmp / "dup-route-unit"
+            shutil.copytree(self.fixture.catalog_unit, unit)
+            raw = self.fixture.catalog_manifest_bytes.decode()
+            dup = raw.replace('"catalog": {', '"catalog": ' + json.dumps(good) + ', "catalog": {', 1)
+            self.assertNotEqual(dup, raw)
+            data = dup.encode()
+            (unit / "release-manifest.json").write_bytes(data)
+            digest = sha256(data)
+            before = list(self.stub.requests)
+            receipt, _, _, _ = self.cat_op(
+                "stage", receipts=[self.receipt("construction", digest=digest)], expect=2, unit=unit, digest=digest)
+            self.assertEqual(self.stub.requests, before)
+            self.assertEqual(receipt["status"], "refused")
+
+    def test_stray_account_zip_in_unit_tar_or_directory_is_refused_and_never_uploaded(self):
+        actions = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF}
+        account_bytes = self.fixture.assets()[self.ACCOUNT_ZIP]
+        # Pack a catalog-only unit tar that also contains the account ZIP.
+        tar_path = self.tmp / "catalog-with-stray-account.tar"
+        with tarfile.open(tar_path, "w") as tar:
+            for path in sorted(self.fixture.catalog_unit.iterdir()):
+                tar.add(path, arcname=path.name)
+            info = tarfile.TarInfo(self.ACCOUNT_ZIP)
+            info.size = len(account_bytes)
+            info.mode = 0o644
+            tar.addfile(info, io.BytesIO(account_bytes))
+
+        construction = self.cat_receipt("construction")
+        status, _, stderr = self.cat_check("stage", [construction], archive=tar_path)
+        self.assertEqual(status, 2, stderr)
+        self.assertIn("builder refuses the unit", stderr)
+
+        receipt, stdout, stderr, text = self.cat_op(
+            "stage", receipts=[construction], expect=2, archive=tar_path, env=actions)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(self.stub.requests, [])
+        self.assertEqual(self.stub.releases, {})
+        self.assertEqual(self.stub.assets, {})
+        for where, content in (("receipt", text), ("stdout", stdout), ("stderr", stderr)):
+            self.assertNotIn(self.ACCOUNT_ZIP, content, f"stray name leaked into {where}")
+
+        # Independent publisher guard: even with BUILDER.verify_outputs bypassed, publish.py still refuses the stray tar
+        # entry without uploading or leaking its filename.
+        with unittest.mock.patch.object(self.publisher.BUILDER, "verify_outputs", lambda m, d: None):
+            receipt, stdout, stderr, text = self.cat_op(
+                "stage", receipts=[construction], expect=2, archive=tar_path, env=actions)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(self.stub.requests, [])
+        self.assertIn("unexpected or non-regular entry", receipt["observations"]["result"])
+        for where, content in (("receipt", text), ("stdout", stdout), ("stderr", stderr)):
+            self.assertNotIn(self.ACCOUNT_ZIP, content, f"stray name leaked into {where}")
+
+        # Same refusal when a stray account ZIP sits inside a --unit directory.
+        stray_dir = self.tmp / "catalog-dir-with-stray-account"
+        shutil.copytree(self.fixture.catalog_unit, stray_dir)
+        (stray_dir / self.ACCOUNT_ZIP).write_bytes(account_bytes)
+        receipt, stdout, stderr, text = self.cat_op(
+            "stage", receipts=[construction], expect=2, unit=stray_dir, env=actions)
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(self.stub.requests, [])
+        for where, content in (("receipt", text), ("stdout", stdout), ("stderr", stderr)):
+            self.assertNotIn(self.ACCOUNT_ZIP, content, f"stray name leaked into {where}")
+
+    def test_stray_account_asset_on_github_refuses_stage_publish_promote_and_reverts(self):
+        actions = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_REF": self.publisher.WORKFLOW_REF}
+        account_bytes = self.fixture.assets()[self.ACCOUNT_ZIP]
+
+        # 1. Stray account ZIP on an existing GitHub draft refuses stage without uploading anything.
+        with self.subTest("stage refuses stray account asset on draft"):
+            draft_id = self.stub.add_release(draft=True, target=self.fixture.candidate)
+            stray_id = self.stub.add_asset(draft_id, self.ACCOUNT_ZIP, account_bytes)
+            receipt, stdout, stderr, text = self.cat_op(
+                "stage", receipts=[self.cat_receipt("construction")], expect=2, env=actions)
+            self.assertEqual(receipt["status"], "refused")
+            self.assertIn(f"unapproved asset (ID {stray_id})", receipt["observations"]["result"])
+            self.assertEqual(self.effects(receipt), [])
+            for where, content in (("receipt", text), ("stdout", stdout), ("stderr", stderr)):
+                self.assertNotIn(self.ACCOUNT_ZIP, content)
+
+        # 2. Stray account ZIP added to draft before publish refuses with no write.
+        with self.subTest("publish refuses stray account asset before write"):
+            self.reset()
+            release_id, draft_path, _ = self.stage_catalog_only()
+            stray_id = self.stub.add_asset(release_id, self.ACCOUNT_ZIP, account_bytes)
+            receipt, _, stderr, _ = self.cat_op(
+                "publish", receipts=[draft_path, self.cat_receipt("native"), self.cat_receipt("route", route="catalog")],
+                expect=2)
+            self.assertEqual(receipt["status"], "refused")
+            self.assertIn(f"unapproved asset (ID {stray_id})", stderr)
+            self.assertEqual(self.stub.count("publish"), 0)
+            self.assertTrue(self.stub.releases[release_id]["draft"])
+
+        # 3. Stray account ZIP appearing on GitHub in the publish window triggers revert-to-draft and fails closed.
+        with self.subTest("stray account asset in publish window reverts to draft"):
+            self.reset()
+            release_id, draft_path, _ = self.stage_catalog_only()
+            stray_holder = []
+
+            def inject_account_zip(stub):
+                stray_holder.append(stub.add_asset(release_id, self.ACCOUNT_ZIP, account_bytes))
+            self.stub.before["publish"] = inject_account_zip
+            receipt, stdout, stderr, text = self.cat_op(
+                "publish", receipts=[draft_path, self.cat_receipt("native"), self.cat_receipt("route", route="catalog")],
+                expect=3, env=actions)
+            self.assertEqual(receipt["status"], "fail")
+            self.assertEqual(self.effects(receipt), [("publish", "applied"), ("revert-to-draft", "applied")])
+            self.assertTrue(self.stub.releases[release_id]["draft"], "release must be reverted to draft")
+            self.assertIn(f"unapproved asset (ID {stray_holder[0]})", receipt["observations"]["result"])
+            for where, content in (("receipt", text), ("stdout", stdout), ("stderr", stderr)):
+                self.assertNotIn(self.ACCOUNT_ZIP, content)
+
+        # 4. Stray account ZIP added to published release refuses promote with no push.
+        with self.subTest("promote refuses stray account asset on published release"):
+            self.reset()
+            release_id, pub_path, _ = self.publish_catalog_only()
+            stray_id = self.stub.add_asset(release_id, self.ACCOUNT_ZIP, account_bytes)
+            receipt, _, stderr, _ = self.cat_op(
+                "promote", "--stable-preimage", "absent", "--git-remote", self.remote,
+                receipts=[pub_path, self.cat_receipt("public-download"), self.cat_receipt("route", route="catalog")],
+                expect=2)
+            self.assertEqual(receipt["status"], "refused")
+            self.assertIn(f"unapproved asset (ID {stray_id})", stderr)
+            self.assertIsNone(self.stable())
 
 
 # --------------------------------------------------------------------------

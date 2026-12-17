@@ -2,8 +2,9 @@
 """Construct and validate a computer-use-linux fork release unit.
 
 `construct` builds the KDE Wayland x86_64 runtime from a frozen candidate
-commit, packages the account-importable ZIP and the immutable catalog, creates
-the catalog commit, and writes a computer-use-linux/release-manifest/v1 record.
+commit, packages the declared installation packages (the immutable catalog, and
+the account-importable ZIP when declared in `allocation.routes`), creates the
+catalog commit, and writes a computer-use-linux/release-manifest/v1 record.
 `validate` checks a manifest, and optionally the constructed outputs, before a
 consumer acts on them. docs/agents/release-unit.md defines the interface.
 Neither command allocates, tags, uploads, imports, or publishes anything.
@@ -117,6 +118,10 @@ ARCHIVE_POLICY = {
 }
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 SYNTHETIC_ROUTE_RESULT = "synthetic-unallocated"
+# Allowed declared route sets in allocation.routes; catalog is always required.
+DECLARED_ROUTE_SETS = (frozenset({"catalog"}), frozenset({"account_zip", "catalog"}))
+ALL_ROUTES = ("account_zip", "catalog")
+MANIFEST_FILES = frozenset({"release-manifest.json", "release-manifest.json.sha256"})
 TARGET = "x86_64-unknown-linux-gnu"
 # Exact key sets of the build sub-records. validate_manifest owns them; the producers in
 # construct do not use them and rely on construct's self-validation to catch drift.
@@ -223,12 +228,13 @@ def runtime_url(full_version):
     return f"https://github.com/{REPOSITORY}/releases/download/{tag}/{RUNTIME_ASSET}"
 
 
-def asset_names(full_version):
-    return {
-        "runtime": RUNTIME_ASSET,
-        "account_zip": f"computer-use-linux-{full_version}-account.zip",
-        "catalog": f"computer-use-linux-{full_version}-catalog.zip",
-    }
+def asset_names(full_version, routes=ALL_ROUTES):
+    require(frozenset(routes) in DECLARED_ROUTE_SETS,
+            "routes must be exactly ['catalog'] or ['account_zip', 'catalog']")
+    names = {"runtime": RUNTIME_ASSET, "catalog": f"computer-use-linux-{full_version}-catalog.zip"}
+    if "account_zip" in routes:
+        names["account_zip"] = f"computer-use-linux-{full_version}-account.zip"
+    return names
 
 
 def safe_path(path):
@@ -570,9 +576,11 @@ def route_identity(full_version):
 
 
 def check_routes(routes, full_version, synthetic, where):
-    """Require exactly both routes, each {rule, identity, result}, bound to the full version."""
-    require(isinstance(routes, dict) and set(routes) == {"account_zip", "catalog"}, f"{where} must bind both routes")
-    for name, route in routes.items():
+    """Require declared routes in DECLARED_ROUTE_SETS, each {rule, identity, result}, bound to the full version."""
+    require(isinstance(routes, dict) and frozenset(routes) in DECLARED_ROUTE_SETS,
+            f"{where} routes must be exactly ['catalog'] or ['account_zip', 'catalog']")
+    for name in sorted(routes):
+        route = routes[name]
         check_keys(route, ("rule", "identity", "result"), f"route {name}")
         require(all(isinstance(route[k], str) and route[k] for k in route), f"route {name} has empty fields")
         require(route["identity"] == route_identity(full_version), f"route {name} identity differs from full version")
@@ -582,28 +590,32 @@ def check_routes(routes, full_version, synthetic, where):
         else:
             require(route["result"] != SYNTHETIC_ROUTE_RESULT,
                     f"route {name} result {SYNTHETIC_ROUTE_RESULT} is not a real allocation result")
+    return tuple(sorted(routes))
 
 
-def synthetic_allocation(version):
+def synthetic_allocation(version, routes=ALL_ROUTES):
+    require(frozenset(routes) in DECLARED_ROUTE_SETS,
+            "synthetic routes must be exactly ['catalog'] or ['account_zip', 'catalog']")
     identity = route_identity(version.group(0))
+    templates = {
+        "account_zip": {
+            "rule": "account plugin name and stored full version",
+            "identity": identity,
+            "result": SYNTHETIC_ROUTE_RESULT,
+        },
+        "catalog": {
+            "rule": "catalog plugin name and version at the immutable catalog commit",
+            "identity": identity,
+            "result": SYNTHETIC_ROUTE_RESULT,
+        },
+    }
     return {
         "synthetic": True,
         "numeric_version": version.group("numeric"),
         "full_version": version.group(0),
         "inventory_sha256": None,
         "allocation_receipt_sha256": None,
-        "routes": {
-            "account_zip": {
-                "rule": "account plugin name and stored full version",
-                "identity": identity,
-                "result": SYNTHETIC_ROUTE_RESULT,
-            },
-            "catalog": {
-                "rule": "catalog plugin name and version at the immutable catalog commit",
-                "identity": identity,
-                "result": SYNTHETIC_ROUTE_RESULT,
-            },
-        },
+        "routes": {name: templates[name] for name in sorted(routes)},
     }
 
 
@@ -1178,7 +1190,8 @@ def construct(args):
         source = scratch / "source"
         export_candidate(repo, candidate, source, scratch)
         runtime_built, build_record = BUILD_RUNTIME(source, scratch, inputs, source_record["commit_time"])
-        names = asset_names(full_version)
+        routes = tuple(sorted(allocation["routes"]))
+        names = asset_names(full_version, routes)
         runtime_out = output / names["runtime"]
         shutil.copyfile(runtime_built, runtime_out)
         os.chmod(runtime_out, 0o755)
@@ -1193,8 +1206,20 @@ def construct(args):
         # Package the raw-blob bytes check_candidate checked, not the build tree that build-time code could alter.
         package_source, notices, marketplace = source_record["sources"]
         package = plugin_package(package_source, notices, launcher, pin)
-        account_inventory = tree_entries(package, {LAUNCHER_PATH})
-        write_zip(output / names["account_zip"], account_inventory, package)
+        assets = [
+            {"name": names["runtime"], "role": "runtime",
+             "size": runtime_out.stat().st_size, "sha256": runtime_sha256},
+        ]
+        packages = {}
+        if "account_zip" in routes:
+            account_inventory = tree_entries(package, {LAUNCHER_PATH})
+            write_zip(output / names["account_zip"], account_inventory, package)
+            account_bytes = (output / names["account_zip"]).read_bytes()
+            assets.append({"name": names["account_zip"], "role": "account_zip",
+                           "size": len(account_bytes), "sha256": sha256_bytes(account_bytes)})
+            packages["account_zip"] = package_record(
+                names["account_zip"], account_bytes, full_version, launcher, pin, runtime_sha256,
+                account_inventory, LAUNCHER_PATH, PIN_PATH)
         catalog = catalog_files(marketplace, package)
         catalog_launcher = f"{CATALOG_PLUGIN_ROOT}/{LAUNCHER_PATH}"
         catalog_inventory = tree_entries(catalog, {catalog_launcher})
@@ -1206,8 +1231,12 @@ def construct(args):
         run(["git", "-C", str(catalog_repo), "bundle", "create", "--quiet", str(bundle), "refs/heads/catalog"],
             env=isolated_git_env(scratch))
 
-        account_bytes = (output / names["account_zip"]).read_bytes()
         catalog_bytes = (output / names["catalog"]).read_bytes()
+        assets.append({"name": names["catalog"], "role": "catalog",
+                       "size": len(catalog_bytes), "sha256": sha256_bytes(catalog_bytes)})
+        packages["catalog"] = package_record(
+            names["catalog"], catalog_bytes, full_version, launcher, pin, runtime_sha256,
+            catalog_inventory, catalog_launcher, f"{CATALOG_PLUGIN_ROOT}/{PIN_PATH}")
         manifest = {
             "schema": MANIFEST_SCHEMA,
             "repository": REPOSITORY,
@@ -1242,22 +1271,8 @@ def construct(args):
                     "download_url": runtime_url(full_version),
                 },
             },
-            "assets": sorted([
-                {"name": names["runtime"], "role": "runtime",
-                 "size": runtime_out.stat().st_size, "sha256": runtime_sha256},
-                {"name": names["account_zip"], "role": "account_zip",
-                 "size": len(account_bytes), "sha256": sha256_bytes(account_bytes)},
-                {"name": names["catalog"], "role": "catalog",
-                 "size": len(catalog_bytes), "sha256": sha256_bytes(catalog_bytes)},
-            ], key=lambda asset: asset["name"]),
-            "packages": {
-                "account_zip": package_record(
-                    names["account_zip"], account_bytes, full_version, launcher, pin, runtime_sha256,
-                    account_inventory, LAUNCHER_PATH, PIN_PATH),
-                "catalog": package_record(
-                    names["catalog"], catalog_bytes, full_version, launcher, pin, runtime_sha256,
-                    catalog_inventory, catalog_launcher, f"{CATALOG_PLUGIN_ROOT}/{PIN_PATH}"),
-            },
+            "assets": sorted(assets, key=lambda asset: asset["name"]),
+            "packages": packages,
             "catalog": {
                 "repository": REPOSITORY,
                 "commit": commit,
@@ -1379,7 +1394,7 @@ def validate_manifest(manifest):
         require(is_hex(allocation["allocation_receipt_sha256"], HEX64)
                 and is_hex(allocation["inventory_sha256"], HEX64),
                 "a real manifest binds its allocation receipt and inventory digests")
-    check_routes(allocation["routes"], full_version, synthetic, "allocation")
+    routes = check_routes(allocation["routes"], full_version, synthetic, "allocation")
 
     build = manifest["build"]
     check_keys(build, ("builder_revision", "toolchain", "locked_inputs", "runtime_inputs", "reproduction"), "build")
@@ -1448,7 +1463,7 @@ def validate_manifest(manifest):
                                  "download_url": runtime_url(full_version)},
             "runtime asset identity differs from the fork release asset for this version")
 
-    names = asset_names(full_version)
+    names = asset_names(full_version, routes)
     assets = manifest["assets"]
     require(isinstance(assets, list), "assets must be a list")
     by_role = {}
@@ -1460,15 +1475,19 @@ def validate_manifest(manifest):
         require(type(asset["size"]) is int and asset["size"] > 0 and is_hex(asset["sha256"], HEX64),
                 f"asset {asset['name']!r} lacks a size or digest")
         by_role[asset["role"]] = asset
-    require(set(by_role) == set(names), "assets must list the runtime, account ZIP, and catalog package")
+    expected_roles = ("runtime, account ZIP, and catalog package" if "account_zip" in routes
+                      else "runtime and catalog package")
+    require(set(by_role) == set(names), f"assets must list the {expected_roles}")
     require([a["name"] for a in assets] == sorted(a["name"] for a in assets), "assets are not sorted by name")
     require((by_role["runtime"]["sha256"], by_role["runtime"]["size"]) == (runtime["sha256"], runtime["size"]),
             "runtime asset differs from the runtime record")
 
     packages = manifest["packages"]
-    check_keys(packages, ("account_zip", "catalog"), "packages")
+    check_keys(packages, routes, "packages")
+    prefixes = {"account_zip": "", "catalog": f"{CATALOG_PLUGIN_ROOT}/"}
     launchers, pins = set(), set()
-    for role, prefix in (("account_zip", ""), ("catalog", f"{CATALOG_PLUGIN_ROOT}/")):
+    for role in routes:
+        prefix = prefixes[role]
         package = packages[role]
         check_keys(package, ("asset", "sha256", "full_version", "launcher_path", "launcher_sha256", "runtime_sha256",
                              "pin_path", "pin_sha256", "archive", "executables", "inventory"), f"package {role}")
@@ -1491,11 +1510,12 @@ def validate_manifest(manifest):
     require(len(launchers) == 1 and len(pins) == 1, "both packages must bundle the same launcher and pin")
     require(pins == {sha256_bytes(pin_record(full_version, runtime["sha256"]))},
             "bundled pin does not bind the runtime digest")
-    account = {e["path"]: e for e in packages["account_zip"]["inventory"]}
-    plugin = {e["path"][len(CATALOG_PLUGIN_ROOT) + 1:]: e for e in packages["catalog"]["inventory"]
-              if e["path"].startswith(CATALOG_PLUGIN_ROOT + "/")}
-    require({p: {**e, "path": p} for p, e in account.items()} == {p: {**e, "path": p} for p, e in plugin.items()},
-            "catalog plugin content differs from the account ZIP content")
+    if "account_zip" in routes:
+        account = {e["path"]: e for e in packages["account_zip"]["inventory"]}
+        plugin = {e["path"][len(CATALOG_PLUGIN_ROOT) + 1:]: e for e in packages["catalog"]["inventory"]
+                  if e["path"].startswith(CATALOG_PLUGIN_ROOT + "/")}
+        require({p: {**e, "path": p} for p, e in account.items()} == {p: {**e, "path": p} for p, e in plugin.items()},
+                "catalog plugin content differs from the account ZIP content")
 
     catalog = manifest["catalog"]
     check_keys(catalog, ("repository", "commit", "tree", "path", "stable_ref"), "catalog")
@@ -1557,6 +1577,7 @@ def verify_outputs(manifest, output):
     """Check constructed files against a validated manifest; raise Refusal."""
     # Resolve first: the bundle path is used from another working directory below.
     output = Path(output).resolve()
+    require(output.is_dir(), f"outputs directory does not exist: {output}")
     full_version = manifest["allocation"]["full_version"]
     for asset in manifest["assets"]:
         path = output / asset["name"]
@@ -1587,7 +1608,14 @@ def verify_outputs(manifest, output):
         check_package_content(data, directories, full_version, f"package {role}",
                               package["launcher_path"][:-len(LAUNCHER_PATH)])
     bundle = output / catalog_bundle_name(full_version)
-    require(bundle.is_file(), "missing catalog bundle")
+    require(bundle.is_file() and not bundle.is_symlink(), "missing catalog bundle")
+    allowed = {asset["name"] for asset in manifest["assets"]} | {bundle.name} | MANIFEST_FILES
+    unexpected = sorted(entry.name for entry in output.iterdir() if entry.name not in allowed)
+    require(not unexpected, f"unit directory holds unexpected entries: {unexpected}")
+    for name in sorted(MANIFEST_FILES):
+        path = output / name
+        if path.exists() or path.is_symlink():
+            require(path.is_file() and not path.is_symlink(), f"unit entry {name} is not a regular file")
     with tempfile.TemporaryDirectory(prefix="cul-catalog-verify-") as scratch:
         scratch = Path(scratch)
         env = isolated_git_env(scratch)

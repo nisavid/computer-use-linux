@@ -41,7 +41,8 @@ The release manifest contains these required fields:
   explicit null and has comparison-only meaning.
 - `allocation`: `numeric_version`, `full_version`,
   `inventory_sha256`, `allocation_receipt_sha256`, and per-route effective
-  identity rules/results. A synthetic manifest uses an explicit
+  identity rules/results in `routes` (declaring either `{"catalog"}` or
+  `{"account_zip", "catalog"}`). A synthetic manifest uses an explicit
   `synthetic: true` and null allocation receipt, and is ineligible for publishing.
   A real manifest uses `synthetic: false` and a verified allocation receipt.
 - `build`: `builder_revision`, `toolchain`, `locked_inputs` with immutable
@@ -51,10 +52,12 @@ The release manifest contains these required fields:
 - `runtime`: binary name, actual reported full version, size, SHA-256, and
   immutable fork release-asset repository/tag/name/download identity.
 - `assets`: complete expected published asset list with unique names, roles,
-  sizes, and SHA-256 digests. Roles cover the runtime, account ZIP, catalog
-  package, and any selected checksum artifact. The manifest itself is bound
-  by its external digest and is excluded from its own hashed asset list.
-- `packages`: `account_zip` and `catalog`, each with package SHA-256,
+  sizes, and SHA-256 digests. Roles cover `runtime` and each route declared in
+  `allocation.routes` (`catalog`, and `account_zip` when declared). The manifest
+  itself is bound by its external digest and is excluded from its own hashed
+  asset list.
+- `packages`: one entry per route declared in `allocation.routes` (`catalog`,
+  and `account_zip` when declared), each with package SHA-256,
   full version, launcher SHA-256, shared runtime SHA-256, bundled pin SHA-256,
   and complete inventory entries (`path`, `type`, `mode`, `size`,
   `sha256`). For directories, size and digest are explicit null. Declare archive
@@ -96,12 +99,12 @@ other than workflow inputs, logs, and artifacts.
 | Kind | Required observations |
 | --- | --- |
 | allocation | Complete inventory and preimage, chosen identity/reason, serialization, recheck, reservation or allocation result, unchanged-retry binding. |
-| construction | Source/build identities, equivalent frozen-input reproduction, runtime reported version and digest, both package inventories/permissions, independently bundled pins, review and validation evidence. |
+| construction | Source/build identities, equivalent frozen-input reproduction, runtime reported version and digest, declared package inventories/permissions, independently bundled pins, review and validation evidence. |
 | native | Runtime digest (`observations.runtime_sha256`, equal to the manifest's `runtime.sha256`), claimed behavior matrix, actual compositor/portal/toolkit/layout/targets/backend, isolated target/decoy and independent effect observations, retained failures and cleanup. |
 | draft | Release ID and draft state, exact tag/source and complete asset provider identities/digests, authenticated retrieval, construction prerequisite. |
 | route | Route/client and stored full version, package/materialized inventory, launcher/downloaded runtime digest, discovery, actual execution, changed-version update and prior version, draft overrides/limits, immutable remote transport where applicable. |
 | publication | Existing release ID, public state, unchanged tag/assets/manifest, GitHub latest disabled, draft/native/route prerequisites and observed result. |
-| public-download | Ordinary launcher path with fresh caches and no override, anonymous public asset retrieval/digest, executed runtime, both routes' relevant results. |
+| public-download | Ordinary launcher path with fresh caches and no override, anonymous public asset retrieval/digest, executed runtime, each declared route's relevant results. |
 | promotion | Required passing receipts, authorized and observed stable-ref preimage, the promotion commit (the catalog tree on that preimage), fast-forward result and final ref, tree, and parent readback. |
 | recovery | Original operation and uncertain/partial result, observed provider/ref/account identities, intended-versus-observed classification, remaining missing steps, current authority. |
 
@@ -259,7 +262,9 @@ character and placeholder rules.
 unexpected error is reported as a refusal that names its exception. With
 `--outputs` it checks each output against the manifest: asset digests,
 canonical archives with no encrypted entries, the pin, the package-content
-policy for each package, both notices included, and the launcher. With
+policy for each declared package, both notices included, the launcher, and that
+the unit directory holds no unexpected or non-regular entries (such as a stray
+account ZIP in a catalog-only unit). With
 `--publication-state <record.json>` it also refuses a manifest whose
 `tag_object`, `tag_object_type`, or `release_id` differs from what a passing
 publication-state record (below) reports. That comparison is for the
@@ -282,12 +287,15 @@ The builder encodes choices this interface leaves open:
 
 - **Identities.** A synthetic full version carries a `-synthetic.<label>`
   prerelease ahead of any `+from.` suffix, and only `--synthetic` accepts one.
-  A synthetic manifest also has a null `inventory_sha256`; both route results
-  are `synthetic-unallocated`. A real construction consumes a passing
+  A synthetic manifest also has a null `inventory_sha256`; every declared route
+  result is `synthetic-unallocated` (`construct --synthetic` declares both
+  routes). A real construction consumes a passing
   `allocation` receipt with a null `manifest_sha256`. Its `identities` must
   bind `candidate_commit`, `incorporated_baseline_sha256`, `numeric_version`,
-  `full_version`, `inventory_sha256`, `routes` for exactly `account_zip` and
-  `catalog`, and `destinations`. Each route is an object with exactly `rule`,
+  `full_version`, `inventory_sha256`, `routes` for either exactly `catalog` or
+  exactly `account_zip` and `catalog`, and `destinations`. Missing, null,
+  empty, repeated, unknown, or `catalog`-less `routes` are refused before any
+  build. Each declared route is an object with exactly `rule`,
   `identity`, and `result`, all non-empty strings; `identity` is
   `computer-use-linux@<full-version>`, and `result` is not
   `synthetic-unallocated`. `construct` checks the routes before it builds and
@@ -332,15 +340,18 @@ The builder encodes choices this interface leaves open:
   the builder's commit.
 - **Assets.** The runtime keeps upstream's name,
   `computer-use-linux-x86_64-unknown-linux-gnu`; tag `v<full-version>`
-  distinguishes it, with `+` percent-encoded in the download URL. The packages
-  are `computer-use-linux-<full-version>-account.zip` and
-  `computer-use-linux-<full-version>-catalog.zip`.
+  distinguishes it, with `+` percent-encoded in the download URL. The catalog
+  package is `computer-use-linux-<full-version>-catalog.zip`; when
+  `account_zip` is declared in `allocation.routes`, the account package is
+  `computer-use-linux-<full-version>-account.zip`. When `allocation.routes`
+  declares only `catalog`, the builder writes no account ZIP and omits
+  `account_zip` from `manifest.assets` and `manifest.packages`.
 - **Archives.** Entries are stored uncompressed in bytewise path order, with
   explicit directory entries, 1980-01-01 timestamps, and Unix modes: 0755 for
-  directories and the launcher, 0644 otherwise. Links are rejected. The account
-  ZIP's root is the plugin root. The catalog ZIP's root holds
-  `.claude-plugin/marketplace.json` and `plugins/computer-use-linux/`. Both
-  packages add the repository `LICENSE` and
+  directories and the launcher, 0644 otherwise. Links are rejected. When
+  declared, the account ZIP's root is the plugin root. The catalog ZIP's root
+  holds `.claude-plugin/marketplace.json` and `plugins/computer-use-linux/`.
+  Each constructed package adds the repository `LICENSE` and
   `THIRD_PARTY_LICENSES/atspi-MIT.txt` at those paths under the plugin root.
 - **Notices.** `THIRD_PARTY_LICENSES/atspi-MIT.txt` is the notice of the
   vendored AT-SPI code that the runtime contains. The candidate may hold no
@@ -393,9 +404,9 @@ python3 .agents/fork-release/build.py validate <second>/release-manifest.json \
 `--synthetic` or the same allocation receipt, plus the same
 `--latest-observation` if one is used. A real unit also passes
 `--publication-state` with a passing record observed immediately before each
-construction, as **Publication state** above requires. `diff -r` compares the
-runtime, both ZIPs, the manifest and its `.sha256` file, and the catalog bundle
-byte for byte, and reports any file present in only one directory;
+construction, as **Publication state** above requires. `diff -r` compares the runtime, the declared package ZIPs, the manifest and
+its `.sha256` file, and the catalog bundle byte for byte, and reports any file
+present in only one directory;
 reproduction holds only when it prints nothing and exits 0.
 
 Contained starts are maintained only by the real-build test below, which builds
@@ -624,8 +635,10 @@ A receipt is a file (`--receipt`) or a digest (`--receipt-sha256`) that selects
 the file with that digest from the `--receipt-dir` directories; other files
 there are ignored. One shared prologue runs before any request or write. It
 refuses unless the publisher is committed, the manifest hashes to the reviewed
-digest, the builder's `validate_manifest` and `verify_outputs` pass, the unit
-is not synthetic, and every repository it names is this one. It compares the
+digest, the builder's `validate_manifest` and `verify_outputs` pass, the
+publisher's own check of `allocation.routes` (either `{"catalog"}` or
+`{"account_zip", "catalog"}`, matching `assets`, `packages`, and unit entries)
+passes, the unit is not synthetic, and every repository it names is this one. It compares the
 candidate's `.github/workflows` tree with that of the dispatched revision
 (`GITHUB_SHA`, or the checkout's `HEAD` locally), because the workflow token
 cannot create or update a release or tag whose commit changes a workflow file.
@@ -654,9 +667,12 @@ release as staging verified it: a valid ID, the manifest's size, and the
 request, so `check` refuses such a receipt too; a draft receipt's refusal says
 to run `stage` again and publish with the draft receipt it writes. The
 operation still compares those identities with what it reads. A route receipt
-names its route in `identities.route` (`account_zip` or `catalog`). A route
-receipt whose status is `fail` or `unknown`, such as one recording an account
-partial write, withholds the operation like a missing one. Every operation
+names its route in `identities.route`, which must match a route
+declared in `allocation.routes` (`catalog`, and `account_zip` only when
+declared); an undeclared route receipt is refused without echoing the route
+name. A route receipt whose status is `fail`, `refused`, or `unknown`, such as
+one recording an account partial write on a two-route release, withholds the
+operation like a missing one. Every operation
 then refuses unless any existing tag `v<full-version>` peels to the candidate
 and the tag identity the manifest binds matches what it observes. `stage` also
 checks the candidate commit through the API and checks a release ID that the
@@ -695,8 +711,8 @@ to bind existing identities (#69).
 | Operation | Requires | Emits | Effect |
 | --- | --- | --- | --- |
 | `stage` | construction | draft | Create one draft for `v<full-version>` at the candidate, or reconcile the existing one, and upload only the missing approved assets. |
-| `publish` | draft, native, route (both) | publication | Publish the receipted draft unchanged with `make_latest: "false"`, or verify an earlier run's publication without writing. On a confirmed change to the assets during publication, set the release back to draft. |
-| `promote` | publication, public-download, route (both) | promotion | Fast-forward `refs/heads/latest-stable` from the authorized preimage to the promotion commit with a leased push, or verify an earlier run's promotion without writing. |
+| `publish` | draft, native, route (each declared route) | publication | Publish the receipted draft unchanged with `make_latest: "false"`, or verify an earlier run's publication without writing. On a confirmed change to the assets during publication, set the release back to draft. |
+| `promote` | publication, public-download, route (each declared route) | promotion | Fast-forward `refs/heads/latest-stable` from the authorized preimage to the promotion commit with a leased push, or verify an earlier run's promotion without writing. |
 
 `stage` refuses a published release, a prerelease, a draft for another source,
 two releases for the tag, an unapproved asset, an incomplete (`starter`)
@@ -1373,6 +1389,11 @@ python3 .agents/fork-release/publish.py observe --full-version <full-version> \
   --publication-state
 ```
 
+The `publish` and `promote` examples above show a two-route release; for a
+catalog-only release (`allocation.routes` declaring only `catalog`), omit
+`<account-route-digest>` and `<account-route-receipt.json>`, because supplying
+an undeclared route receipt is refused.
+
 The `stage`, `publish`, and `promote` lines are direct runs against a loopback
 test stub: the publisher runs a write operation outside the dispatched workflow
 only when the API, upload, and download URLs are all loopback addresses, and,
@@ -1497,7 +1518,14 @@ gh workflow run fork-release-publish.yml --repo nisavid/computer-use-linux --ref
   -f step=promote -f unit_run_id=<run-id> -f manifest_sha256=<reviewed-digest> \
   -f receipt_sha256="<publication-digest> <public-download-digest> <account-route-digest> <catalog-route-digest>" \
   -f receipt_runs=<publish-run-id> -f stable_preimage=<commit-or-absent>
+gh workflow run fork-release-publish.yml --repo nisavid/computer-use-linux --ref main \
+  -f step=promote -f unit_run_id=<run-id> -f manifest_sha256=<reviewed-digest> \
+  -f receipt_sha256="<publication-digest> <public-download-digest> <catalog-route-digest>" \
+  -f receipt_runs=<publish-run-id> -f stable_preimage=<commit-or-absent>
 ```
+
+The first `promote` dispatch above is for a two-route release; the second is for
+a catalog-only release, which takes only the declared `catalog` route receipt.
 
 These limits hold until a live run observes otherwise:
 

@@ -69,6 +69,8 @@ RECEIPT_KEYS = ("schema", "kind", "status", "manifest_sha256", "procedure_revisi
 STATUSES = ("pass", "fail", "refused", "unknown")
 # The receipts that qualify a release unit (as opposed to constructing it or recording the publisher's own effects).
 QUALIFICATION_KINDS = ("native", "route", "public-download")
+# Independently enforced allowed route declarations in allocation.routes; catalog is always required.
+DECLARED_ROUTE_SETS = (frozenset({"catalog"}), frozenset({"account_zip", "catalog"}))
 MANIFEST_NAME = "release-manifest.json"
 WORKFLOW_PATH = ".github/workflows/fork-release-publish.yml"
 WORKFLOW_REF = f"{REPOSITORY}/{WORKFLOW_PATH}@refs/heads/main"
@@ -471,12 +473,44 @@ def load_unit(unit_dir, reviewed_sha256, repository):
         refuse("the builder refuses the unit",
                "Run `check` on the unit locally to read the builder's reason, then correct the unit.",
                detail=str(error))
+    declared_routes(manifest)
+    verify_unit_entries(manifest, unit_dir)
     require(manifest["allocation"]["synthetic"] is False, "a synthetic unit is ineligible for publishing")
     for where, value in (("manifest", manifest["repository"]), ("publication", manifest["publication"]["repository"]),
                          ("runtime asset", manifest["runtime"]["asset"]["repository"]),
                          ("catalog", manifest["catalog"]["repository"])):
         require(value == repository, f"{where} repository differs from {repository}")
     return manifest, digest
+
+
+def declared_routes(manifest):
+    """Return the manifest's declared routes in sorted order, independently re-validated against assets and packages."""
+    allocation = manifest.get("allocation") if isinstance(manifest, dict) else None
+    routes = allocation.get("routes") if isinstance(allocation, dict) else None
+    require(isinstance(routes, dict) and frozenset(routes) in DECLARED_ROUTE_SETS,
+            "the manifest must declare exactly the catalog route or both account_zip and catalog routes")
+    declared = tuple(sorted(routes))
+    assets = manifest.get("assets")
+    require(isinstance(assets, list) and all(isinstance(asset, dict) for asset in assets),
+            "the manifest assets list is malformed")
+    roles = [asset.get("role") for asset in assets]
+    require(all(isinstance(role, str) for role in roles) and len(roles) == len(set(roles))
+            and set(roles) == {"runtime", *declared},
+            "the manifest assets do not match its declared routes")
+    packages = manifest.get("packages")
+    require(isinstance(packages, dict) and set(packages) == set(declared),
+            "the manifest packages do not match its declared routes")
+    return declared
+
+
+def verify_unit_entries(manifest, unit_dir):
+    """Independently refuse any unexpected or non-regular entry in the unit directory."""
+    allowed = {*expected_assets(manifest), BUILDER.catalog_bundle_name(manifest["allocation"]["full_version"]),
+               MANIFEST_NAME, f"{MANIFEST_NAME}.sha256"}
+    for entry in Path(unit_dir).iterdir():
+        require(entry.name in allowed and entry.is_file() and not entry.is_symlink(),
+                "the unit contains an unexpected or non-regular entry",
+                "Rebuild or re-pack the unit with only the manifest's declared outputs, then run again.")
 
 
 def expected_assets(manifest):
@@ -567,7 +601,7 @@ def receipt_identities(ctx, kind):
 
 def load_receipts(blobs, operation, digest, manifest):
     """Load receipts, require the operation's set, and return (by requirement, evidence list)."""
-    required = OPERATIONS[operation].receipts
+    required = required_receipts(operation, manifest)
     found, evidence = {}, []
     for data in blobs:
         label = f"receipt {sha256_bytes(data)[:12]}"
@@ -1778,7 +1812,7 @@ def stage(ctx, record, gh, args):
     record.identities["assets"] = [describe_asset(present[name]) for name in sorted(present)]
     record.observations.update({"release_state": "draft",
                                 "authenticated_retrieval": "every asset's bytes match the manifest"})
-    return "pass", "Qualify the draft assets (native and both routes) before publish."
+    return "pass", "Qualify the draft assets (native and each declared route) before publish."
 
 
 # --------------------------------------------------------------------------
@@ -1885,7 +1919,7 @@ def publish(ctx, record, gh, args):
                    "publish again: it verifies the published release without writing and records the publication "
                    "receipt, whatever workflow changes main has taken meanwhile. If no other release exists, "
                    "escalate for a recorded maintainer decision; promotion is withheld until then.")
-    return "pass", "Run the ordinary public downloads with fresh caches for both routes, then promote."
+    return "pass", "Run the ordinary public downloads with fresh caches for each declared route, then promote."
 
 
 def contain_publication(gh, record, manifest, release_id, partial, problems, outcome, receipted, answer, waited):
@@ -2634,16 +2668,23 @@ def check(args, scratch):
 class Operation(typing.NamedTuple):
     kind: str
     receipts: tuple
+    route_receipts: bool
     run: typing.Callable
 
 
-# Each write operation: the receipt it emits, the passing receipts it requires, and its effect.
+def required_receipts(operation, manifest):
+    """Return the passing receipts `operation` requires for `manifest`'s declared routes."""
+    spec = OPERATIONS[operation]
+    routes = declared_routes(manifest) if spec.route_receipts else ()
+    return spec.receipts + tuple(("route", route) for route in routes)
+
+
+# Each write operation: the receipt it emits, its non-route receipts, whether it requires one route receipt per
+# declared route, and its effect.
 OPERATIONS = {
-    "stage": Operation("draft", (("construction", None),), stage),
-    "publish": Operation("publication", (("draft", None), ("native", None), ("route", "account_zip"),
-                                         ("route", "catalog")), publish),
-    "promote": Operation("promotion", (("publication", None), ("public-download", None), ("route", "account_zip"),
-                                       ("route", "catalog")), promote),
+    "stage": Operation("draft", (("construction", None),), False, stage),
+    "publish": Operation("publication", (("draft", None), ("native", None)), True, publish),
+    "promote": Operation("promotion", (("publication", None), ("public-download", None)), True, promote),
 }
 
 
