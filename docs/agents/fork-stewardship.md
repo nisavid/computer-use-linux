@@ -297,8 +297,9 @@ disabled workflow with `gh workflow enable --repo nisavid/computer-use-linux`.
 ## Releases and publication
 
 The selected fork release profile is KDE Wayland on x86_64, delivered through
-an account-importable ZIP and an immutable remote catalog. Both packages use
-one full version and the same checksum-pinned fork runtime. Follow
+an immutable remote catalog and, when declared in `allocation.routes`, an
+account-importable ZIP. Every declared package uses one full version and the
+same checksum-pinned fork runtime. Follow
 `release-preparation.md` for version proposals, construction, draft staging,
 qualification, publication, stable-catalog promotion, and recovery; its
 `release-unit.md` reference defines the builder/publisher interfaces.

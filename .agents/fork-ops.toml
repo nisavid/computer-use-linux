@@ -135,7 +135,7 @@ kind = "script"
 path = ".agents/fork-release/build.py"
 domain = "release-preparation"
 portability_hint = "fork-specific"
-notes = "Constructs and validates the KDE Wayland x86_64 release unit: runtime, account ZIP, catalog package and commit, and release manifest. It allocates, tags, uploads, and publishes nothing."
+notes = "Constructs and validates the KDE Wayland x86_64 release unit: runtime, catalog package and commit, optional account ZIP when declared in allocation.routes, and release manifest. It allocates, tags, uploads, and publishes nothing."
 
 [[local_surfaces]]
 kind = "config"

@@ -100,10 +100,11 @@ Let the incorporated stable version be `M.m.U`. Preserve its major/minor line.
    exposure. A differently bound occupied identity is a collision even if the
    bytes match. Unknown bytes or ownership require refusal.
 3. Preserve the intended full version for an unchanged retry only when all
-   exposed route artifacts match and all remaining routes are verified free
-   or correctly bound. Different route artifacts can have different digests.
-   Preserve matching standalone reservations. Drafts and failed account
-   updates retain any reservation or exposure they created.
+   exposed route artifacts match and all remaining intended routes are verified
+   free or correctly bound. Different route artifacts can have different
+   digests. Preserve matching standalone reservations. Drafts and, when the
+   account ZIP route is included, failed account updates retain any reservation
+   or exposure they created.
 4. For a fresh identity, enumerate numeric patches in increasing order, at
    least `U` and advancing the fork's exposed numeric sequence in this line.
    Include private and withdrawn exposure in that sequence. Choose the first
@@ -125,7 +126,8 @@ Let the incorporated stable version be `M.m.U`. Preserve its major/minor line.
 
 Record why this is an unchanged retry, eligible equality, or a new numeric
 identity; bind the baseline record, candidate, inventory, chosen number,
-skipped collisions, full version, and route identity rules. Both packages use
+skipped collisions, full version, and declared route identity rules (either
+`catalog` alone or `account_zip` and `catalog`). Every declared package uses
 that same full version. Unsupported storage or version normalization requires
 a demonstrated consumer result and a decision before exposure.
 
@@ -147,24 +149,28 @@ the publisher's `observe --publication-state` prints it. See the
 
 1. Consume the reviewed manifest interface. Build one main x86_64 runtime for
    the selected KDE Wayland profile from reviewed fork source. Record locked
-   inputs and reproducibility evidence. Both installation packages download
-   the same immutable fork asset and bundle its independently trusted checksum.
-   Verify bytes before execution and cache reuse; refuse missing pins, wrong
-   versions/bytes, and unavailable downloads without an unverified fallback.
-2. Construct the account-importable ZIP and immutable catalog package. Preserve
-   product names and non-selected registry publishers. Bind inventories,
-   executable permissions, full version, launcher, exact download identity,
-   runtime digest, and catalog commit. Additional architectures and COSMIC
-   helper artifacts are outside this profile.
+   inputs and reproducibility evidence. Every declared installation package
+   downloads the same immutable fork asset and bundles its independently
+   trusted checksum. Verify bytes before execution and cache reuse; refuse
+   missing pins, wrong versions/bytes, and unavailable downloads without an
+   unverified fallback.
+2. Construct the immutable catalog package and, when `account_zip` is declared
+   in the allocation receipt's `identities.routes`, the account-importable ZIP
+   (omit the account ZIP for a catalog-only release). Preserve product names
+   and non-selected registry publishers. Bind inventories, executable
+   permissions, full version, launcher, exact download identity, runtime
+   digest, and catalog commit. Additional architectures and COSMIC helper
+   artifacts are outside this profile.
 3. Validate the manifest, constructed contents, package/version consistency,
    reproducibility, refusal/cache behavior, and contained starts. Bind reviews
    and native evidence to the actual source and runtime digest. Method tests,
    a successful API response, or prior-candidate observations retain their scope.
 
 The builder described in `release-unit.md` covers part of these steps. One
-`construct` run builds the runtime and records its locked inputs, packages both
-installation packages, binds them in a manifest, and validates that manifest
-and every output before writing it. `validate` repeats the manifest checks and,
+`construct` run builds the runtime and records its locked inputs, packages the
+declared installation packages (omitting the account ZIP when only `catalog`
+is declared), binds them in a manifest, and validates that manifest and every
+output before writing it. `validate` repeats the manifest checks and,
 with `--outputs`, the output checks for a consumer. It proves only internal
 consistency and agreement of the outputs with the manifest it is given; a
 consumer compares its printed `manifest_sha256` with a digest held apart from
@@ -190,15 +196,17 @@ consume the interfaces; neither operation allocates or publishes by itself.
 2. Retrieve the draft assets with repository access, verify the manifest and
    digests, and qualify those bytes. Record every draft-only download/runtime
    override and its limits. Keep credentials out of packages and client copies.
-   Use supported attended account import/update until an unattended API has
-   been demonstrated. Verify stored full versions, materialized contents, tool
-   discovery, actual execution, and changed-version update on both account ZIP
-   and immutable remote-catalog routes.
-3. After required draft/native/route evidence passes, publish the existing draft
-   and unchanged assets with GitHub latest selection disabled. Reobserve the
-   release and complete inventory. Run ordinary public downloads using the
-   unchanged launchers, fresh caches, and no draft-only overrides. A draft
-   receipt does not prove anonymous public download behavior.
+   When the release declares `account_zip`, use supported attended account
+   import/update until an unattended API has been demonstrated. Verify stored
+   full versions, materialized contents, tool discovery, actual execution, and
+   changed-version update on each declared route (the immutable remote-catalog
+   route, and the account ZIP route when declared).
+3. After required draft, native, and declared-route receipts pass, publish the
+   existing draft and unchanged assets with GitHub latest selection disabled.
+   Reobserve the release and complete inventory. Run ordinary public downloads
+   for each declared route using the unchanged launchers, fresh caches, and no
+   draft-only overrides. A draft receipt does not prove anonymous public
+   download behavior.
 4. Only after required receipts pass, compare the observed preimage of
    `refs/heads/latest-stable` with the authorized preimage and fast-forward the
    ref to a commit whose parent is that preimage and whose tree is the verified
