@@ -69,6 +69,8 @@ RECEIPT_KEYS = ("schema", "kind", "status", "manifest_sha256", "procedure_revisi
 STATUSES = ("pass", "fail", "refused", "unknown")
 # The receipts that qualify a release unit (as opposed to constructing it or recording the publisher's own effects).
 QUALIFICATION_KINDS = ("native", "route", "public-download")
+# Receipts produced outside the publisher that must carry non-empty observations.
+OBSERVED_KINDS = ("construction", *QUALIFICATION_KINDS)
 # Independently enforced allowed route declarations in allocation.routes; catalog is always required.
 DECLARED_ROUTE_SETS = (frozenset({"catalog"}), frozenset({"account_zip", "catalog"}))
 MANIFEST_NAME = "release-manifest.json"
@@ -644,10 +646,10 @@ def load_receipts(blobs, operation, digest, manifest):
                 f"Resolve the {what} first: a failed or unknown result (an account partial write included) "
                 "withholds this operation until a passing receipt replaces it.")
         require_identities(kind, receipt["identities"], manifest)
-        # A receipt's digest identifies its bytes, not the evidence in them. The kind's field names come with its
-        # producer (#106); until then a qualification receipt must at least hold observations, and a native receipt
-        # must name the runtime it qualified. The messages are fixed: the receipt's own values are never repeated.
-        if kind in QUALIFICATION_KINDS:
+        # A receipt's digest identifies its bytes, not the evidence in them. Construction and qualification receipts
+        # must carry non-empty observations, and a native receipt must name the runtime it qualified. The messages
+        # are fixed: the receipt's own values are never repeated.
+        if kind in OBSERVED_KINDS:
             require(receipt["observations"], f"the {what} has no observations",
                     f"Supply a {what} that records its observations.")
         if kind == "native":

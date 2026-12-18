@@ -159,6 +159,27 @@ portability_hint = "fork-specific"
 notes = "Stages a reviewed release unit as a draft, publishes it unchanged with latest selection off, fast-forwards refs/heads/latest-stable from an authorized preimage to the catalog tree with a push leased on that preimage, and observes the release, tag, and assets; validates before every write and reads every write back. See docs/agents/release-unit.md (Publisher)."
 
 [[local_surfaces]]
+kind = "script"
+path = ".agents/fork-release/construct.py"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Preflights digest-checked public-safe inputs from release-records, runs build.py construct twice for byte parity, and verifies outputs on a clean VM to emit release-unit.tar and a public-safe construction-receipt.json self-checked with publish.py check."
+
+[[local_surfaces]]
+kind = "script"
+path = ".agents/fork-release/construct-in-actions.sh"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Validates fork-release-construct.yml's public-safe environment inputs in the C locale, fetches refs/heads/release-records, and invokes construct.py in preflight, build, or verify mode."
+
+[[local_surfaces]]
+kind = "other"
+path = ".github/workflows/fork-release-construct.yml"
+domain = "release-preparation"
+portability_hint = "fork-specific"
+notes = "Manual workflow_dispatch from main only, with empty default permissions and no write permissions anywhere (preflight, build, verify). Only build runs candidate code (Option A trust boundary, #76). Reads digest-checked public-safe records from release-records (not yet created; awaits owner protection ruling); live observe-state is deferred after #108."
+
+[[local_surfaces]]
 kind = "other"
 path = ".github/workflows/fork-release-publish.yml"
 domain = "release-preparation"
@@ -177,7 +198,7 @@ kind = "script"
 path = "scripts/fork_release_publish_test.py"
 domain = "validation"
 portability_hint = "fork-specific"
-notes = "Publisher regressions against an in-process GitHub stub and local Git remotes, plus static checks of the publisher workflow's permissions, guards, inputs, and pins."
+notes = "Publisher and construction receipt producer regressions against an in-process GitHub stub and local Git remotes, plus static and executed checks of fork-release-publish.yml, fork-release-construct.yml, and their Actions wrappers."
 
 [[local_surfaces]]
 kind = "script"

@@ -140,10 +140,12 @@ changed unexposed content needs renewed construction/review evidence. Until
 the builder can bind an existing tag or draft (#69), it refuses real
 construction unless a passing publication-state record shows that neither the
 version's tag nor any release of it, draft included, exists: otherwise its
-manifest would omit their identities. The builder trusts that record, which its
-supplier must observe just before construction with access that lists drafts;
-the publisher's `observe --publication-state` prints it. See the
-[release-unit interfaces](release-unit.md).
+manifest would omit their identities. The builder trusts that record, which the
+operator observes locally just before construction with
+`python3 .agents/fork-release/publish.py observe --full-version <full-version> --publication-state`
+and a `GITHUB_TOKEN` that lists drafts; an in-workflow `observe-state` job is
+deferred until the live draft-listing check (#108) confirms whether it needs
+`contents: write`. See the [release-unit interfaces](release-unit.md).
 
 ## Construct and qualify one release unit
 
@@ -166,22 +168,40 @@ the publisher's `observe --publication-state` prints it. See the
    and native evidence to the actual source and runtime digest. Method tests,
    a successful API response, or prior-candidate observations retain their scope.
 
-The builder described in `release-unit.md` covers part of these steps. One
-`construct` run builds the runtime and records its locked inputs, packages the
-declared installation packages (omitting the account ZIP when only `catalog`
-is declared), binds them in a manifest, and validates that manifest and every
-output before writing it. `validate` repeats the manifest checks and,
-with `--outputs`, the output checks for a consumer. It proves only internal
-consistency and agreement of the outputs with the manifest it is given; a
-consumer compares its printed `manifest_sha256` with a digest held apart from
-the directory being validated (a copy retained from construction and kept
-outside that directory, or the digest recorded in review) before relying on the
-verdict. The `release-manifest.json.sha256` file inside that directory is not
-an independent anchor. Neither command produces reproducibility, refusal/cache,
-or contained-start evidence for a unit;
-`release-unit.md` gives the two-construction reproduction procedure and states
-which contained-start evidence is maintained. Construction and qualification
-consume the interfaces; neither operation allocates or publishes by itself.
+The builder and construction workflow described in `release-unit.md` implement
+unit construction, two-build reproduction, builder validation, and the
+public-safe construction receipt. One `build.py construct` run builds the
+runtime and records its locked inputs, packages the declared installation
+packages (omitting the account ZIP when only `catalog` is declared), binds them
+in a manifest, and validates that manifest and every output before writing it.
+`build.py validate` repeats the manifest checks and, with `--outputs`, the
+output checks for a consumer. It proves only internal consistency and agreement
+of the outputs with the manifest it is given; a consumer compares its printed
+`manifest_sha256` with a digest held apart from the directory being validated
+(a copy retained from construction and kept outside that directory, or the
+digest recorded in review) before relying on the verdict. The
+`release-manifest.json.sha256` file inside that directory is not an independent
+anchor. `.github/workflows/fork-release-construct.yml` (through
+`.agents/fork-release/construct-in-actions.sh` and
+`.agents/fork-release/construct.py`) runs `preflight`, builds twice on one
+`ubuntu-24.04` job (`build`) with no write permissions under the Option A trust
+boundary (#76) the repository owner decided on, and verifies byte-for-byte
+parity, builder validation, the supplied publication-state record, and
+`publish.py check --operation stage` on a clean `verify` VM before uploading
+`fork-release-unit` (`release-unit.tar` plus `construction-receipt.json`). The
+workflow names `refs/heads/release-records` as the source of digest-checked
+public-safe input records (allocation receipt, incorporated baseline,
+publication-state record, and optional latest observation); `release-records`
+does not exist yet and requires the repository owner's ruling on its protection
+before creation, and an in-workflow `observe-state` job is deferred after the
+live draft-listing check (#108) because it would need `contents: write`.
+Post-build manifest review of `manifest_sha256` and `construction-receipt.json`
+remains required before `stage`. Neither `build.py` nor
+`fork-release-construct.yml` produces refusal/cache, contained-start, native,
+route, or public-download qualification evidence for a supplied unit;
+`release-unit.md` states which contained-start evidence is maintained.
+Construction and qualification consume the interfaces; neither operation
+allocates or publishes by itself.
 
 ## Stage, publish, and promote
 

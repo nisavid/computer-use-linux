@@ -108,12 +108,13 @@ other than workflow inputs, logs, and artifacts.
 | promotion | Required passing receipts, authorized and observed stable-ref preimage, the promotion commit (the catalog tree on that preimage), fast-forward result and final ref, tree, and parent readback. |
 | recovery | Original operation and uncertain/partial result, observed provider/ref/account identities, intended-versus-observed classification, remaining missing steps, current authority. |
 
-Of the receipts that other producers supply, only the native receipt has a field
-name so far: its runtime digest. The field names for the construction, native,
-route, and public-download receipts' other observations are set by #106 along
-with those receipts' producers. The publisher's own draft, publication, and
-promotion receipts use the fields documented under Publisher. Until #106 sets
-the rest, the publisher's shared offline check refuses a native, route, or
+Of the receipts that other producers supply, `.agents/fork-release/construct.py`
+produces the construction receipt (see Construction workflow and receipt below),
+and the native receipt sets its runtime digest (`observations.runtime_sha256`).
+The field names for the native, route, and public-download receipts' other
+observations remain with their producers (#106). The publisher's own draft,
+publication, and promotion receipts use the fields documented under Publisher.
+The publisher's shared offline check refuses a construction, native, route, or
 public-download receipt whose `observations` object is empty, and a native
 receipt whose `observations.runtime_sha256` is missing, is not 64 lowercase hex
 characters, or differs from the manifest's `runtime.sha256`. Its messages are
@@ -139,7 +140,12 @@ distribution backport), Git, rustup with the pinned toolchain, a C toolchain,
 and `readelf`. `construct` builds candidate code and runs the runtime it builds
 with the invoking account's authority, so run it only on reviewed source. It
 refuses a candidate link that resolves outside the exported tree, so the build
-cannot read a host file through one; that check is not confinement (#76).
+cannot read a host file through one; that check is not confinement. For the
+hosted construction trust boundary (#76), the repository owner decided on
+Option A: build only reviewed commits on `main`, dispatched by hand, with no
+write permission and no builder change for runner confinement. The accepted
+risk is that a malicious crate or build script in candidate code could read
+the runner's cache and artifact runtime tokens and reach the network.
 `construct` exports the candidate under its temporary directory (`TMPDIR`, or
 else Python's default temporary directory), so keep that on a filesystem or
 directory that neither folds case nor normalizes names. The builder does not
@@ -440,6 +446,134 @@ synthetic candidate, compares every output byte for byte, validates both
 constructions, and starts both packages in a bubblewrap container, failing
 without `bwrap`; `FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps those outputs and
 `evidence.json`.
+
+### Construction workflow and receipt
+
+`.github/workflows/fork-release-construct.yml` runs the maintained construction
+route and produces the `fork-release-unit` artifact consumed by
+`fork-release-publish.yml`. It runs only on `workflow_dispatch` from `main` in
+`nisavid/computer-use-linux`, declares `permissions: {}` at top level, grants
+no write permission anywhere, uses no secrets beyond runner defaults, pins
+every action by 40-hex commit SHA, and checks out full history with
+`persist-credentials: false`. It runs three jobs in order:
+
+1. `preflight` (`ubuntu-24.04`, `contents: read`): passes every dispatch input
+   through the environment to `.agents/fork-release/construct-in-actions.sh
+   preflight`, which validates each input shape in the C locale, fetches
+   `refs/heads/release-records`, and runs `.agents/fork-release/construct.py
+   preflight`. `preflight` checks committed procedure files, verifies that
+   `candidate_commit` is an ancestor of `main` with matching `.github/workflows`
+   files, loads the digest-selected regular `.json` records (at most 256 KiB
+   each) from `records_commit` under `refs/heads/release-records`, checks every
+   input record against `publish.py`'s `public_findings` filter, and runs the
+   builder's candidate, baseline, allocation, and publication-state checks
+   (refusing post-draft construction while any tag or release exists, until
+   #69).
+2. `build` (`ubuntu-24.04`, `needs: preflight`, `contents: read`): installs the
+   Rust toolchain and target pinned in `.agents/fork-release/inputs.json` via
+   `rustup` (without OS upgrades or cache actions) and runs
+   `construct-in-actions.sh build`. `construct.py build` re-checks preconditions,
+   runs `build.py construct` twice into two fresh empty directories with
+   identical inputs, verifies byte-for-byte parity and file modes (`0755` for
+   the runtime, `0644` for every other declared output), and packs only
+   `first-unit.tar` and `second-unit.tar` (uncompressed tars of plain top-level
+   files) into the short-lived artifact
+   `fork-release-build-<run-id>-<attempt>`. Only `build` runs candidate code;
+   under the Option A trust boundary (#76) the repository owner decided on,
+   `build` has no write permission and no runner confinement, with the accepted
+   risk that hostile candidate code could read runner cache and artifact
+   runtime tokens and reach the network.
+3. `verify` (`ubuntu-24.04`, `needs: build`, `contents: read`, `actions: read`):
+   runs on a clean VM with no candidate code. It downloads
+   `fork-release-build-<run-id>-<attempt>` and runs
+   `construct-in-actions.sh verify`, which re-fetches `release-records` and
+   runs `construct.py verify`. `verify` re-checks all preconditions including
+   the supplied publication-state record, verifies the build artifact holds
+   only `first-unit.tar` and `second-unit.tar`, extracts both with `publish.py`'s
+   uncompressed plain-file extractor, independently verifies file sets, modes,
+   and byte-for-byte parity across every declared output (five for catalog-only,
+   six for two-route), validates both outputs with `build.py validate --outputs
+   --publication-state`, cross-checks the manifest against every dispatch input
+   and `release-manifest.json.sha256`, packs canonical uncompressed
+   `release-unit.tar`, writes public-safe `construction-receipt.json` (at most
+   256 KiB, checked by `publish.py`'s `public_findings` filter), and runs
+   `publish.py check --operation stage` against `release-unit.tar` and
+   `construction-receipt.json`. On `pass`, `verify` uploads `fork-release-unit`
+   holding `release-unit.tar` and `construction-receipt.json`. On `refused`
+   (exit 2) or `fail` (exit 3), no `fork-release-unit` is uploaded and the
+   failure or refusal `construction-receipt.json` is preserved in
+   `fork-release-construction-receipt-<run-id>-<attempt>`.
+
+`refs/heads/release-records` does not exist yet and this workflow does not
+create it; the workflow only names it as the source of digest-checked,
+public-safe input records, and creating it requires the repository owner's
+ruling on its protection first. Today, the operator obtains the
+publication-state record locally by running
+`publish.py observe --full-version <full-version> --publication-state` (under
+Publisher below) with a `GITHUB_TOKEN` that lists draft releases, immediately
+before construction. An in-workflow `observe-state` job is deferred to a
+follow-up change after the live draft-listing check (#108), because that job
+would need `contents: write` to list draft releases, which is not yet confirmed
+live.
+
+Every construction workflow input is public-safe:
+
+| Input | Value |
+| --- | --- |
+| `candidate_commit` | Full 40-hex commit ID on `main` to build. |
+| `full_version` | Allocated non-synthetic full version. |
+| `records_commit` | Full 40-hex commit ID on `release-records` holding the public-safe JSON input records. |
+| `allocation_receipt_sha256` | SHA-256 digest of the passing allocation receipt in `records_commit`. |
+| `baseline_sha256` | SHA-256 digest of the incorporated-baseline record in `records_commit`. |
+| `publication_state_sha256` | SHA-256 digest of the passing publication-state record in `records_commit`. |
+| `latest_observation_sha256` | Optional SHA-256 digest of a retained latest-observation record in `records_commit`. |
+| `source_review_ref` | Public-safe pre-build source review reference in this repository (for example `pull/105`, `commit/<sha>`, `sha256:<digest>`, or a repository pull/issue/commit URL without query, fragment, or `@`). |
+
+`.agents/fork-release/construct.py` produces `construction-receipt.json` with
+the exact 13 top-level receipt keys, `kind: "construction"`, and status `pass`,
+`refused`, or `fail`. It omits raw manifest values that `public_findings`
+refuses (`elf_interpreter`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_HOME` remap text,
+`CATALOG_EMAIL`, and host output paths). Its `observations` record
+`source_and_build` (builder revision, Rust/Cargo/LLVM versions, `cc`/`ld`
+version lines and digests, `needed_libraries`, and `minimum_glibc`),
+`reproduction` (`runs: 2`, equal file sets, and byte-for-byte mode/digest
+parity for every declared output), `runtime` (reported version and digest),
+`packages` (counts, modes, executables, ZIP/launcher/pin digests for each
+declared route), `pins`, `validation` (`build.py validate` and
+`publish.py check --operation stage`), and `review` (`source_review_ref` and
+pending post-build manifest review).
+
+```sh
+python3 .agents/fork-release/construct.py preflight \
+  --candidate <candidate-commit> --full-version <full-version> \
+  --records-commit <records-commit> \
+  --allocation-receipt-sha256 <allocation-digest> \
+  --baseline-sha256 <baseline-digest> \
+  --publication-state-sha256 <publication-state-digest> \
+  --source-review-ref pull/105
+python3 .agents/fork-release/construct.py build \
+  --candidate <candidate-commit> --full-version <full-version> \
+  --records-commit <records-commit> \
+  --allocation-receipt-sha256 <allocation-digest> \
+  --baseline-sha256 <baseline-digest> \
+  --publication-state-sha256 <publication-state-digest> \
+  --source-review-ref pull/105 --output-dir <build-output-dir>
+python3 .agents/fork-release/construct.py verify \
+  --candidate <candidate-commit> --full-version <full-version> \
+  --records-commit <records-commit> \
+  --allocation-receipt-sha256 <allocation-digest> \
+  --baseline-sha256 <baseline-digest> \
+  --publication-state-sha256 <publication-state-digest> \
+  --source-review-ref pull/105 --build-dir <build-output-dir> \
+  --artifact-dir <unit-artifact-dir> --receipt-out <construction-receipt.json>
+gh workflow run fork-release-construct.yml --repo nisavid/computer-use-linux --ref main \
+  -f candidate_commit=<candidate-commit> -f full_version=<full-version> \
+  -f records_commit=<records-commit> \
+  -f allocation_receipt_sha256=<allocation-digest> \
+  -f baseline_sha256=<baseline-digest> \
+  -f publication_state_sha256=<publication-state-digest> \
+  -f source_review_ref=pull/105
+```
 
 ## Publisher
 
@@ -1419,11 +1553,16 @@ as `endpoint`, the same release read at its own endpoint (`null` when it reads
 as absent there), the tag, and GitHub's latest release, and writes nothing.
 With `--publication-state` it prints the builder's publication-state record,
 and refuses when more than one release names the tag. That record is what a
-real `construct` consumes: the release-run holder runs `observe
---publication-state` locally, under the repository's own account, immediately
-before construction; no workflow runs it. After `stage` creates a draft, the
-record shows its release ID, so a renewed construction refuses until the
-builder can bind existing identities (#69).
+real `construct` (and `fork-release-construct.yml`) consumes: today the
+operator runs `observe --publication-state` locally with a `GITHUB_TOKEN` that
+lists draft releases immediately before construction, and supplies the
+resulting public-safe record by commit SHA and SHA-256 digest from
+`release-records` (once `release-records` exists under the repository owner's
+protection ruling). No workflow runs `observe --publication-state` yet; an
+in-workflow `observe-state` job is deferred until the live draft-listing check
+(#108) confirms the required permission (`contents: write`). After `stage`
+creates a draft, the record shows its release ID, so a renewed construction
+refuses until the builder can bind existing identities (#69).
 
 ### Workflow
 
@@ -1467,12 +1606,14 @@ artifact and, for each run in `receipt_runs` that is a completed
 that holds a line break or a tab. The publisher then
 reads exactly the receipts whose digests the dispatch names and verifies each
 on read. Nothing else carries receipt content: a receipt that no artifact
-holds cannot be named. No maintained workflow produces the unit artifact or
-the construction, native, route, and public-download receipts yet, so the
-workflow cannot run end to end until that producer, a follow-up outside #56,
-lands. `scripts/fork_release_publish_test.py` pins the publisher's side of the
-artifact interface, and that the script writes receipts where the workflow
-uploads them.
+holds cannot be named. `.github/workflows/fork-release-construct.yml` produces
+the `fork-release-unit` artifact (`release-unit.tar` plus
+`construction-receipt.json`) once `refs/heads/release-records` exists under
+the repository owner's protection ruling, unblocking `stage`; producers for
+the native, route, and public-download receipts and the restricted receipt
+channel remain outside this change (#106). `scripts/fork_release_publish_test.py`
+pins both workflows, their wrapper scripts, the construction receipt producer,
+and the publisher's artifact and receipt interfaces.
 
 An artifact expires after 90 days, and construction cannot replace an expired
 unit once the version's tag or draft exists: it refuses to construct a version
