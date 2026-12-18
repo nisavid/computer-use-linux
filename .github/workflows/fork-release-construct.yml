@@ -1,20 +1,15 @@
 name: fork release construct
 
 # Fork-local. Constructs and verifies one KDE Wayland x86_64 release unit on
-# reviewed commits on main and uploads artifact `fork-release-unit` containing
-# uncompressed `release-unit.tar` plus `construction-receipt.json` for
+# reviewed commits on main with no write GITHUB_TOKEN scope anywhere, and
+# uploads artifact `fork-release-unit` containing uncompressed
+# `release-unit.tar` plus `construction-receipt.json` for
 # fork-release-publish.yml.
 #
-# Trust boundary (#76 Option A): only `build` runs candidate code, with no
-# write permission, no cache action, and no secrets beyond runner defaults.
-# Input records are read by commit SHA and SHA-256 digest from the
-# `release-records` ref (which does not exist yet and awaits the repository
-# owner's ruling on its protection). Live publication-state observation
-# (`observe-state`) is deferred until live draft-listing visibility is
-# confirmed (#108); this workflow has no write permissions anywhere.
+# See docs/agents/release-unit.md (Construction workflow and receipt).
 #
 # The repository is public, so inputs, logs, and artifacts carry only
-# public-safe values: versions, commit IDs, digests, and repository references.
+# public-safe values: versions, commit IDs, digests, and review references.
 
 on:
   workflow_dispatch:
@@ -42,7 +37,7 @@ on:
         required: false
         default: ''
       source_review_ref:
-        description: Pre-build source review reference in this repository (for example pull/105 or commit/<sha>)
+        description: Public-safe review reference (this repository's pull, issue, or commit, or a sha256 digest)
         required: true
 
 permissions: {}

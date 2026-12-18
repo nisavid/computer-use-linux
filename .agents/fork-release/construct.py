@@ -100,9 +100,10 @@ FAILED_NEXT_ACTION = (
 )
 
 CONSTRUCTION_LIMITATIONS = [
-    "Trust boundary (#76 Option A): build runs only on reviewed commits on main with no write permissions "
-    "and without runner confinement; candidate code can read runner cache and artifact runtime tokens and "
-    "reach the network.",
+    "Trust boundary (#76 Option A, as the repository owner decided): build runs only on reviewed commits on "
+    "main with no write GITHUB_TOKEN scope and without runner confinement; candidate code in the build job "
+    "can read the runner's runtime tokens and use them to write caches scoped to main and upload artifacts "
+    "into its own run, and can reach the network.",
     "Publication state was verified against the supplied digest-checked record from release-records; live "
     "observe-state in Actions is deferred until draft-listing visibility is confirmed.",
     "No contained runtime start was run; contained starts are not maintained for supplied units.",
@@ -330,9 +331,6 @@ def load_records_from_ref(source_repo, records_ref, records_commit, needed):
                 f"no regular JSON record in records commit {records_commit} has the digest {digest} for {role}",
                 stage="records")
         body = pool[digest]
-        require(len(body) <= MAX_RECEIPT_BYTES,
-                f"input record {role} exceeds {MAX_RECEIPT_BYTES} bytes",
-                stage="records")
         try:
             parsed = BUILDER.load_json_bytes(body, role)
         except BUILDER.Refusal as error:
@@ -588,7 +586,6 @@ def run_publisher_check(unit_archive, manifest_sha256, receipt_path):
 
 # Indirections for unit tests.
 RUN_BUILD_CONSTRUCT = run_build_construct
-RUN_BUILDER_VALIDATE = run_builder_validate
 RUN_PUBLISHER_CHECK = run_publisher_check
 
 
@@ -671,15 +668,18 @@ def build_input_evidence(pre):
     if pre.digests["latest_observation"] is not None:
         entries.append({"role": "latest_observation", "source_commit": pre.records_commit,
                         "sha256": pre.digests["latest_observation"]})
-    entries.append({"role": "publication_state_pre_build", "source_commit": pre.records_commit,
-                    "sha256": pre.digests["publication_state"]})
-    entries.append({"role": "publication_state_verify", "source_commit": pre.records_commit,
+    entries.append({"role": "publication_state", "source_commit": pre.records_commit,
                     "sha256": pre.digests["publication_state"]})
     return entries
 
 
 def check_manifest_matches_preconditions(manifest, pre, first_dir, second_dir, outputs):
-    """Cross-check that the validated manifest binds every verified dispatch input."""
+    """Cross-check that the validated manifest matches every dispatch input it binds.
+
+    Checks candidate, full version, allocation receipt, incorporated baseline, and
+    optional latest observation; records_commit, publication_state_sha256, and
+    source_review_ref have no manifest field.
+    """
     require_build(manifest["repository"] == REPOSITORY, "manifest names another repository", stage="manifest_binding")
     require_build(manifest["procedure_revision"] == pre.revision
                   and manifest["build"]["builder_revision"] == pre.revision,
@@ -912,13 +912,8 @@ def cmd_verify(args):
                           "build outputs lack release-manifest.json or release-manifest.json.sha256",
                           stage="manifest")
 
-            first_manifest_bytes = (first_dir / "release-manifest.json").read_bytes()
-            second_manifest_bytes = (second_dir / "release-manifest.json").read_bytes()
-            first_manifest_sha256 = sha256_bytes(first_manifest_bytes)
-            second_manifest_sha256 = sha256_bytes(second_manifest_bytes)
-            require_build(first_manifest_sha256 == second_manifest_sha256,
-                          "first and second build manifests differ", stage="manifest")
-            manifest_sha256 = first_manifest_sha256
+            manifest_bytes = (first_dir / "release-manifest.json").read_bytes()
+            manifest_sha256 = outputs["release-manifest.json"][2]
 
             sha_file_text = (first_dir / "release-manifest.json.sha256").read_bytes()
             expected_sha_line = f"{manifest_sha256}  release-manifest.json\n".encode("utf-8")
@@ -927,13 +922,13 @@ def cmd_verify(args):
                           stage="manifest")
 
             try:
-                manifest = BUILDER.load_json_bytes(first_manifest_bytes, "release manifest")
+                manifest = BUILDER.load_json_bytes(manifest_bytes, "release manifest")
             except BUILDER.Refusal as error:
                 fail("release manifest is not valid UTF-8 JSON", stage="manifest", detail=str(error))
 
             pub_state_file = pre.record_paths["publication_state"]
             for target_dir in (first_dir, second_dir):
-                report = RUN_BUILDER_VALIDATE(target_dir / "release-manifest.json", target_dir, pub_state_file)
+                report = run_builder_validate(target_dir / "release-manifest.json", target_dir, pub_state_file)
                 require_build(report.get("manifest_sha256") == manifest_sha256,
                               "build.py validate reported another manifest_sha256", stage="builder_validate")
 
@@ -942,8 +937,8 @@ def cmd_verify(args):
             bundle_name = BUILDER.catalog_bundle_name(pre.full_version)
             require_build(bundle_name in outputs, "missing catalog bundle output", stage="manifest_binding")
             evidence.extend([
-                {"role": "build_manifest_first", "name": "release-manifest.json", "sha256": first_manifest_sha256},
-                {"role": "build_manifest_second", "name": "release-manifest.json", "sha256": second_manifest_sha256},
+                {"role": "build_manifest_first", "name": "release-manifest.json", "sha256": manifest_sha256},
+                {"role": "build_manifest_second", "name": "release-manifest.json", "sha256": manifest_sha256},
                 {"role": "catalog_bundle", "name": bundle_name, "sha256": outputs[bundle_name][2]},
             ])
             identities = {

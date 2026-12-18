@@ -9063,13 +9063,19 @@ class ConstructReceiptTest(unittest.TestCase):
                 self.assertEqual(receipt["invocation"]["dispatch"]["records_commit"], self.records_commit)
                 self.assertEqual(receipt["invocation"]["dispatch"]["source_review_ref"], "pull/105")
 
-                roles = {entry["role"] for entry in receipt["evidence"]}
-                expected_roles = {"allocation_receipt", "incorporated_baseline", "publication_state_pre_build",
-                                  "publication_state_verify", "build_manifest_first", "build_manifest_second",
-                                  "catalog_bundle"}
+                role_list = [entry["role"] for entry in receipt["evidence"]]
+                expected_roles = {"allocation_receipt", "incorporated_baseline", "publication_state",
+                                  "build_manifest_first", "build_manifest_second", "catalog_bundle"}
                 if latest_name is not None:
                     expected_roles.add("latest_observation")
-                self.assertEqual(roles, expected_roles)
+                self.assertEqual(set(role_list), expected_roles)
+                self.assertEqual(len(role_list), len(expected_roles))
+                pub_entries = [entry for entry in receipt["evidence"] if entry["role"] == "publication_state"]
+                self.assertEqual(pub_entries, [{
+                    "role": "publication_state",
+                    "source_commit": self.records_commit,
+                    "sha256": self.digests["publication-state.json"],
+                }])
 
                 self.assertEqual(len(receipt["prerequisite_receipts"]), 1)
                 self.assertEqual(receipt["prerequisite_receipts"][0]["kind"], "allocation")
@@ -9111,6 +9117,11 @@ class ConstructReceiptTest(unittest.TestCase):
 
                 limitations_text = " ".join(receipt["limitations"]).lower()
                 self.assertIn("option a", limitations_text)
+                self.assertIn("the repository owner decided", limitations_text)
+                self.assertIn("no write github_token scope", limitations_text)
+                self.assertNotIn("no write permission", limitations_text)
+                self.assertIn("caches scoped to main", limitations_text)
+                self.assertIn("upload artifacts into its own run", limitations_text)
                 self.assertIn("contained", limitations_text)
                 self.assertIn("manifest review", limitations_text)
                 self.assertIn("fork-release-publish.yml", receipt["next_action"])
@@ -9402,7 +9413,7 @@ class ConstructWorkflowTest(unittest.TestCase):
         self.assertRegex(text, r"(?m)^permissions: \{\}$")
         self.assertNotIn("secrets.", text)
         self.assertNotIn("pull_request", text)
-        self.assertNotRegex(text, r"(?m):\s*write\b", "construct workflow must grant no write permission")
+        self.assertNotRegex(text, r"(?m):\s*write\b", "construct workflow must grant no write GITHUB_TOKEN scope")
 
         blocks = jobs(text)
         self.assertEqual(set(blocks), {"preflight", "build", "verify"})

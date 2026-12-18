@@ -140,14 +140,10 @@ distribution backport), Git, rustup with the pinned toolchain, a C toolchain,
 and `readelf`. `construct` builds candidate code and runs the runtime it builds
 with the invoking account's authority, so run it only on reviewed source. It
 refuses a candidate link that resolves outside the exported tree, so the build
-cannot read a host file through one; that check is not confinement. For the
-hosted construction trust boundary (#76), the repository owner decided on
-Option A: build only reviewed commits on `main`, dispatched by hand, with no
-write permission and no builder change for runner confinement. The accepted
-risk is that a malicious crate or build script in candidate code could read
-the runner's cache and artifact runtime tokens and reach the network.
-`construct` exports the candidate under its temporary directory (`TMPDIR`, or
-else Python's default temporary directory), so keep that on a filesystem or
+cannot read a host file through one; that check is not confinement. See
+Construction workflow and receipt below for the hosted construction trust
+boundary (#76). `construct` exports the candidate under its temporary
+directory (`TMPDIR`, or else Python's default temporary directory), so keep that on a filesystem or
 directory that neither folds case nor normalizes names. The builder does not
 detect one that does. On it, distinct candidate directories can merge into one,
 and a hostile candidate can make the export create files, directories, and links
@@ -453,8 +449,8 @@ without `bwrap`; `FORK_RELEASE_EVIDENCE_DIR=<directory>` keeps those outputs and
 route and produces the `fork-release-unit` artifact consumed by
 `fork-release-publish.yml`. It runs only on `workflow_dispatch` from `main` in
 `nisavid/computer-use-linux`, declares `permissions: {}` at top level, grants
-no write permission anywhere, uses no secrets beyond runner defaults, pins
-every action by 40-hex commit SHA, and checks out full history with
+no write `GITHUB_TOKEN` scope anywhere, uses no secrets beyond runner defaults,
+pins every action by 40-hex commit SHA, and checks out full history with
 `persist-credentials: false`. It runs three jobs in order:
 
 1. `preflight` (`ubuntu-24.04`, `contents: read`): passes every dispatch input
@@ -478,11 +474,7 @@ every action by 40-hex commit SHA, and checks out full history with
    the runtime, `0644` for every other declared output), and packs only
    `first-unit.tar` and `second-unit.tar` (uncompressed tars of plain top-level
    files) into the short-lived artifact
-   `fork-release-build-<run-id>-<attempt>`. Only `build` runs candidate code;
-   under the Option A trust boundary (#76) the repository owner decided on,
-   `build` has no write permission and no runner confinement, with the accepted
-   risk that hostile candidate code could read runner cache and artifact
-   runtime tokens and reach the network.
+   `fork-release-build-<run-id>-<attempt>`. Only `build` runs candidate code.
 3. `verify` (`ubuntu-24.04`, `needs: build`, `contents: read`, `actions: read`):
    runs on a clean VM with no candidate code. It downloads
    `fork-release-build-<run-id>-<attempt>` and runs
@@ -493,10 +485,14 @@ every action by 40-hex commit SHA, and checks out full history with
    uncompressed plain-file extractor, independently verifies file sets, modes,
    and byte-for-byte parity across every declared output (five for catalog-only,
    six for two-route), validates both outputs with `build.py validate --outputs
-   --publication-state`, cross-checks the manifest against every dispatch input
-   and `release-manifest.json.sha256`, packs canonical uncompressed
-   `release-unit.tar`, writes public-safe `construction-receipt.json` (at most
-   256 KiB, checked by `publish.py`'s `public_findings` filter), and runs
+   --publication-state`, cross-checks the manifest against
+   `release-manifest.json.sha256` and every dispatch input it binds
+   (`candidate_commit`, `full_version`, `allocation_receipt_sha256`,
+   `baseline_sha256`, and optional `latest_observation_sha256`;
+   `records_commit`, `publication_state_sha256`, and `source_review_ref` have
+   no manifest field), packs canonical uncompressed `release-unit.tar`, writes
+   public-safe `construction-receipt.json` (at most 256 KiB, checked by
+   `publish.py`'s `public_findings` filter), and runs
    `publish.py check --operation stage` against `release-unit.tar` and
    `construction-receipt.json`. On `pass`, `verify` uploads `fork-release-unit`
    holding `release-unit.tar` and `construction-receipt.json`. On `refused`
@@ -504,17 +500,33 @@ every action by 40-hex commit SHA, and checks out full history with
    failure or refusal `construction-receipt.json` is preserved in
    `fork-release-construction-receipt-<run-id>-<attempt>`.
 
-`refs/heads/release-records` does not exist yet and this workflow does not
-create it; the workflow only names it as the source of digest-checked,
-public-safe input records, and creating it requires the repository owner's
-ruling on its protection first. Today, the operator obtains the
-publication-state record locally by running
-`publish.py observe --full-version <full-version> --publication-state` (under
-Publisher below) with a `GITHUB_TOKEN` that lists draft releases, immediately
-before construction. An in-workflow `observe-state` job is deferred to a
-follow-up change after the live draft-listing check (#108), because that job
-would need `contents: write` to list draft releases, which is not yet confirmed
-live.
+A failed `verify` job must be retried by "Re-run all jobs" or a new dispatch;
+"Re-run failed jobs" cannot find the build artifact because
+`fork-release-build-<run-id>-<attempt>` carries the run attempt, so it fails
+closed.
+
+Current prerequisites, trust boundary, and unverified assumptions:
+
+- `refs/heads/release-records` does not exist yet and this workflow does not
+  create it; creating it needs the repository owner's ruling on its protection
+  and its shape (it should be created as an orphan branch, not cut from `main`,
+  because the ancestry check only binds records if so).
+- An in-workflow `observe-state` job is deferred until the live draft-listing
+  check (#108) confirms whether listing draft releases needs `contents: write`;
+  today the operator obtains the publication-state record locally by running
+  `publish.py observe --full-version <full-version> --publication-state` (under
+  Publisher below) with a `GITHUB_TOKEN` that lists draft releases, immediately
+  before construction, and supplies it from `release-records`.
+- For the hosted construction trust boundary (#76), the repository owner
+  decided on Option A: build only reviewed commits on `main`, dispatched by
+  hand, with no write `GITHUB_TOKEN` scope and no builder change for runner
+  confinement. The accepted risk is that candidate code in the `build` job can
+  read the runner's runtime tokens and use them to write caches scoped to
+  `main` and upload artifacts into its own run, and can reach the network.
+- The workflow has not been dispatched yet, and its runner assumptions (`rustup`
+  on `ubuntu-24.04`, `cc` and `ld` unchanged between the two builds within one
+  job, the 45-minute build limit, and anonymous fetch of `release-records`) are
+  unverified until the first run.
 
 Every construction workflow input is public-safe:
 
@@ -527,19 +539,21 @@ Every construction workflow input is public-safe:
 | `baseline_sha256` | SHA-256 digest of the incorporated-baseline record in `records_commit`. |
 | `publication_state_sha256` | SHA-256 digest of the passing publication-state record in `records_commit`. |
 | `latest_observation_sha256` | Optional SHA-256 digest of a retained latest-observation record in `records_commit`. |
-| `source_review_ref` | Public-safe pre-build source review reference in this repository (for example `pull/105`, `commit/<sha>`, `sha256:<digest>`, or a repository pull/issue/commit URL without query, fragment, or `@`). |
+| `source_review_ref` | Public-safe review reference: this repository's pull, issue, or commit, or a `sha256` digest (for example `pull/105`, `commit/<sha>`, `sha256:<digest>`, or a repository pull/issue/commit URL without query, fragment, or `@`). |
 
 `.agents/fork-release/construct.py` produces `construction-receipt.json` with
 the exact 13 top-level receipt keys, `kind: "construction"`, and status `pass`,
 `refused`, or `fail`. It omits raw manifest values that `public_findings`
 refuses (`elf_interpreter`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_HOME` remap text,
-`CATALOG_EMAIL`, and host output paths). Its `observations` record
-`source_and_build` (builder revision, Rust/Cargo/LLVM versions, `cc`/`ld`
-version lines and digests, `needed_libraries`, and `minimum_glibc`),
-`reproduction` (`runs: 2`, equal file sets, and byte-for-byte mode/digest
-parity for every declared output), `runtime` (reported version and digest),
-`packages` (counts, modes, executables, ZIP/launcher/pin digests for each
-declared route), `pins`, `validation` (`build.py validate` and
+`CATALOG_EMAIL`, and host output paths). Its `evidence` records the supplied
+input-record digests (including one `publication_state` entry for the supplied
+record, not re-observed), both build manifests, and the catalog bundle. Its
+`observations` record `source_and_build` (builder revision, Rust/Cargo/LLVM
+versions, `cc`/`ld` version lines and digests, `needed_libraries`, and
+`minimum_glibc`), `reproduction` (`runs: 2`, equal file sets, and byte-for-byte
+mode/digest parity for every declared output), `runtime` (reported version and
+digest), `packages` (counts, modes, executables, ZIP/launcher/pin digests for
+each declared route), `pins`, `validation` (`build.py validate` and
 `publish.py check --operation stage`), and `review` (`source_review_ref` and
 pending post-build manifest review).
 
@@ -1553,16 +1567,10 @@ as `endpoint`, the same release read at its own endpoint (`null` when it reads
 as absent there), the tag, and GitHub's latest release, and writes nothing.
 With `--publication-state` it prints the builder's publication-state record,
 and refuses when more than one release names the tag. That record is what a
-real `construct` (and `fork-release-construct.yml`) consumes: today the
-operator runs `observe --publication-state` locally with a `GITHUB_TOKEN` that
-lists draft releases immediately before construction, and supplies the
-resulting public-safe record by commit SHA and SHA-256 digest from
-`release-records` (once `release-records` exists under the repository owner's
-protection ruling). No workflow runs `observe --publication-state` yet; an
-in-workflow `observe-state` job is deferred until the live draft-listing check
-(#108) confirms the required permission (`contents: write`). After `stage`
-creates a draft, the record shows its release ID, so a renewed construction
-refuses until the builder can bind existing identities (#69).
+real `construct` and `fork-release-construct.yml` consume (see Construction
+workflow and receipt above). After `stage` creates a draft, the record shows
+its release ID, so a renewed construction refuses until the builder can bind
+existing identities (#69).
 
 ### Workflow
 
@@ -1608,12 +1616,12 @@ reads exactly the receipts whose digests the dispatch names and verifies each
 on read. Nothing else carries receipt content: a receipt that no artifact
 holds cannot be named. `.github/workflows/fork-release-construct.yml` produces
 the `fork-release-unit` artifact (`release-unit.tar` plus
-`construction-receipt.json`) once `refs/heads/release-records` exists under
-the repository owner's protection ruling, unblocking `stage`; producers for
-the native, route, and public-download receipts and the restricted receipt
-channel remain outside this change (#106). `scripts/fork_release_publish_test.py`
-pins both workflows, their wrapper scripts, the construction receipt producer,
-and the publisher's artifact and receipt interfaces.
+`construction-receipt.json`) for `stage` (see Construction workflow and receipt
+above); producers for the native, route, and public-download receipts and the
+restricted receipt channel remain outside this change (#106).
+`scripts/fork_release_publish_test.py` pins both workflows, their wrapper
+scripts, the construction receipt producer, and the publisher's artifact and
+receipt interfaces.
 
 An artifact expires after 90 days, and construction cannot replace an expired
 unit once the version's tag or draft exists: it refuses to construct a version

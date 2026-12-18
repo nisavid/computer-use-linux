@@ -177,7 +177,7 @@ kind = "other"
 path = ".github/workflows/fork-release-construct.yml"
 domain = "release-preparation"
 portability_hint = "fork-specific"
-notes = "Manual workflow_dispatch from main only, with empty default permissions and no write permissions anywhere (preflight, build, verify). Only build runs candidate code (Option A trust boundary, #76). Reads digest-checked public-safe records from release-records (not yet created; awaits owner protection ruling); live observe-state is deferred after #108."
+notes = "Manual workflow_dispatch from main only, with empty default permissions and no write GITHUB_TOKEN scope anywhere (preflight, build, verify); only build runs candidate code. See docs/agents/release-unit.md (Construction workflow and receipt)."
 
 [[local_surfaces]]
 kind = "other"
