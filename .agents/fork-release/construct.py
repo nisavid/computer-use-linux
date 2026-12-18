@@ -674,12 +674,7 @@ def build_input_evidence(pre):
 
 
 def check_manifest_matches_preconditions(manifest, pre, first_dir, second_dir, outputs):
-    """Cross-check that the validated manifest matches every dispatch input it binds.
-
-    Checks candidate, full version, allocation receipt, incorporated baseline, and
-    optional latest observation; records_commit, publication_state_sha256, and
-    source_review_ref have no manifest field.
-    """
+    """Cross-check the validated manifest against dispatch inputs and committed builder and source identities; see docs/agents/release-unit.md (Construction workflow and receipt)."""
     require_build(manifest["repository"] == REPOSITORY, "manifest names another repository", stage="manifest_binding")
     require_build(manifest["procedure_revision"] == pre.revision
                   and manifest["build"]["builder_revision"] == pre.revision,
@@ -937,8 +932,7 @@ def cmd_verify(args):
             bundle_name = BUILDER.catalog_bundle_name(pre.full_version)
             require_build(bundle_name in outputs, "missing catalog bundle output", stage="manifest_binding")
             evidence.extend([
-                {"role": "build_manifest_first", "name": "release-manifest.json", "sha256": manifest_sha256},
-                {"role": "build_manifest_second", "name": "release-manifest.json", "sha256": manifest_sha256},
+                {"role": "build_manifest", "name": "release-manifest.json", "sha256": manifest_sha256},
                 {"role": "catalog_bundle", "name": bundle_name, "sha256": outputs[bundle_name][2]},
             ])
             identities = {

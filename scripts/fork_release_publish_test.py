@@ -9065,7 +9065,7 @@ class ConstructReceiptTest(unittest.TestCase):
 
                 role_list = [entry["role"] for entry in receipt["evidence"]]
                 expected_roles = {"allocation_receipt", "incorporated_baseline", "publication_state",
-                                  "build_manifest_first", "build_manifest_second", "catalog_bundle"}
+                                  "build_manifest", "catalog_bundle"}
                 if latest_name is not None:
                     expected_roles.add("latest_observation")
                 self.assertEqual(set(role_list), expected_roles)
@@ -9075,6 +9075,12 @@ class ConstructReceiptTest(unittest.TestCase):
                     "role": "publication_state",
                     "source_commit": self.records_commit,
                     "sha256": self.digests["publication-state.json"],
+                }])
+                manifest_entries = [entry for entry in receipt["evidence"] if entry["role"] == "build_manifest"]
+                self.assertEqual(manifest_entries, [{
+                    "role": "build_manifest",
+                    "name": "release-manifest.json",
+                    "sha256": digest,
                 }])
 
                 self.assertEqual(len(receipt["prerequisite_receipts"]), 1)

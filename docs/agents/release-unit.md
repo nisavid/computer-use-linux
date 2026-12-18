@@ -142,13 +142,13 @@ with the invoking account's authority, so run it only on reviewed source. It
 refuses a candidate link that resolves outside the exported tree, so the build
 cannot read a host file through one; that check is not confinement. See
 Construction workflow and receipt below for the hosted construction trust
-boundary (#76). `construct` exports the candidate under its temporary
-directory (`TMPDIR`, or else Python's default temporary directory), so keep that on a filesystem or
-directory that neither folds case nor normalizes names. The builder does not
-detect one that does. On it, distinct candidate directories can merge into one,
-and a hostile candidate can make the export create files, directories, and links
-through one of the candidate's own links, possibly outside the export, before
-`construct` refuses.
+boundary (#76). `construct` exports the candidate under its temporary directory
+(`TMPDIR`, or else Python's default temporary directory), so keep that on a
+filesystem or directory that neither folds case nor normalizes names. The
+builder does not detect one that does. On it, distinct candidate directories can
+merge into one, and a hostile candidate can make the export create files,
+directories, and links through one of the candidate's own links, possibly
+outside the export, before `construct` refuses.
 
 ```sh
 python3 .agents/fork-release/build.py construct --candidate <commit> \
@@ -509,14 +509,16 @@ Current prerequisites, trust boundary, and unverified assumptions:
 
 - `refs/heads/release-records` does not exist yet and this workflow does not
   create it; creating it needs the repository owner's ruling on its protection
-  and its shape (it should be created as an orphan branch, not cut from `main`,
-  because the ancestry check only binds records if so).
+  and its shape (the recommended shape for that ruling is an orphan branch, not
+  one cut from `main`: otherwise every `main` commit passes the `records_commit`
+  ancestry check).
 - An in-workflow `observe-state` job is deferred until the live draft-listing
-  check (#108) confirms whether listing draft releases needs `contents: write`;
-  today the operator obtains the publication-state record locally by running
+  check (#108) confirms whether listing draft releases needs `contents: write`.
+  Today the operator obtains the publication-state record locally by running
   `publish.py observe --full-version <full-version> --publication-state` (under
   Publisher below) with a `GITHUB_TOKEN` that lists draft releases, immediately
-  before construction, and supplies it from `release-records`.
+  before construction; once `release-records` exists, the operator supplies the
+  record from there.
 - For the hosted construction trust boundary (#76), the repository owner
   decided on Option A: build only reviewed commits on `main`, dispatched by
   hand, with no write `GITHUB_TOKEN` scope and no builder change for runner
@@ -547,7 +549,7 @@ the exact 13 top-level receipt keys, `kind: "construction"`, and status `pass`,
 refuses (`elf_interpreter`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_HOME` remap text,
 `CATALOG_EMAIL`, and host output paths). Its `evidence` records the supplied
 input-record digests (including one `publication_state` entry for the supplied
-record, not re-observed), both build manifests, and the catalog bundle. Its
+record, not re-observed), the build manifest, and the catalog bundle. Its
 `observations` record `source_and_build` (builder revision, Rust/Cargo/LLVM
 versions, `cc`/`ld` version lines and digests, `needed_libraries`, and
 `minimum_glibc`), `reproduction` (`runs: 2`, equal file sets, and byte-for-byte
