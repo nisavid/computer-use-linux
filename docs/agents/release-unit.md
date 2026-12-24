@@ -576,6 +576,14 @@ each declared route), `pins`, `validation` (`build.py validate` and
 `publish.py check --operation stage`), and `review` (`source_review_ref` and
 pending post-build manifest review).
 
+Give each local run of the commands below fresh destinations. `build` refuses
+(exit 2) an `--output-dir` that exists and is not an empty directory, and
+`verify` refuses an `--artifact-dir` like that or an existing `--unit-out`. Both
+refuse before any other work and leave the earlier files as they are, because a
+run that stops writes no outputs and would otherwise leave an earlier run's
+passing files looking like its own. `--receipt-out` is the exception: every
+completed `verify` run replaces it, including with a `refused` receipt.
+
 ```sh
 python3 .agents/fork-release/construct.py preflight \
   --candidate <candidate-commit> --full-version <full-version> \

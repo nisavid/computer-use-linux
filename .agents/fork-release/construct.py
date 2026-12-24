@@ -605,6 +605,17 @@ RUN_PUBLISHER_CHECK = run_publisher_check
 # Subcommands: preflight, build, verify
 
 
+def require_new_directory(path, option):
+    """Refuse an output directory that holds anything: a stopped run would leave an earlier run's files there."""
+    path = Path(path)
+    require(not os.path.lexists(path) or (path.is_dir() and not any(path.iterdir())),
+            f"{option} must name a new or empty directory", stage="output", detail=str(path))
+
+
+def require_new_file(path, option):
+    require(not os.path.lexists(path), f"{option} must name a new file", stage="output", detail=str(path))
+
+
 def cmd_preflight(args):
     with tempfile.TemporaryDirectory(prefix="cul-construct-preflight-") as scratch:
         pre = check_preconditions(args, scratch)
@@ -624,6 +635,7 @@ def cmd_preflight(args):
 
 
 def cmd_build(args):
+    require_new_directory(args.output_dir, "--output-dir")
     out_dir = Path(args.output_dir).resolve()
     with tempfile.TemporaryDirectory(prefix="cul-construct-build-") as scratch:
         scratch_path = Path(scratch)
@@ -875,6 +887,10 @@ def cmd_verify(args):
     with tempfile.TemporaryDirectory(prefix="cul-construct-verify-") as scratch:
         scratch_path = Path(scratch)
         try:
+            if args.artifact_dir:
+                require_new_directory(args.artifact_dir, "--artifact-dir")
+            if args.unit_out:
+                require_new_file(args.unit_out, "--unit-out")
             pre = check_preconditions(args, scratch_path)
             procedure_revision = pre.revision
             evidence = build_input_evidence(pre)
@@ -1094,14 +1110,14 @@ def build_parser():
 
     bld = commands.add_parser("build", help="construct twice, check byte parity, and pack build archives")
     add_dispatch_arguments(bld)
-    bld.add_argument("--output-dir", required=True, help="directory to receive first-unit.tar and second-unit.tar")
+    bld.add_argument("--output-dir", required=True, help="new or empty directory to receive first-unit.tar and second-unit.tar")
 
     ver = commands.add_parser("verify", help="verify build archives on a clean VM and emit receipt and release-unit.tar")
     add_dispatch_arguments(ver)
     ver.add_argument("--build-dir", required=True, help="directory holding first-unit.tar and second-unit.tar")
-    ver.add_argument("--unit-out", help="path to write verified uncompressed release-unit.tar (pass only)")
-    ver.add_argument("--receipt-out", help="path to write construction-receipt.json (pass, fail, or refused)")
-    ver.add_argument("--artifact-dir", help="directory to receive release-unit.tar and construction-receipt.json (pass only)")
+    ver.add_argument("--unit-out", help="new path to write verified uncompressed release-unit.tar (pass only)")
+    ver.add_argument("--receipt-out", help="path to write construction-receipt.json (pass, fail, or refused); replaces an earlier one")
+    ver.add_argument("--artifact-dir", help="new or empty directory to receive release-unit.tar and construction-receipt.json (pass only)")
     return parser
 
 

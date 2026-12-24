@@ -9390,6 +9390,7 @@ class ConstructReceiptTest(unittest.TestCase):
                 raise self.construct_module.BuildFailure("stub build failed")
 
         out_dir = self.tmp / "build-out"
+        out_dir.mkdir()  # as the workflow wrapper does: an empty directory is not occupied
         with unittest.mock.patch.object(self.construct_module, "RUN_BUILD_CONSTRUCT", fake_build_construct):
             status, stdout, stderr = self.run_construct("build", *self.base_args(), "--output-dir", out_dir)
         self.assertEqual(status, 0, stderr + stdout)
@@ -9401,6 +9402,19 @@ class ConstructReceiptTest(unittest.TestCase):
         self.assertEqual(summary["runs"], 2)
         self.assertTrue(summary["byte_equal"])
         self.assertEqual(list(self.publisher.public_findings(summary)), [])
+
+        # A rerun into the earlier output directory is refused before it builds, and keeps the first pair.
+        first_pair = {path.name: path.read_bytes() for path in out_dir.iterdir()}
+        for actions in ({}, {"GITHUB_ACTIONS": "true"}):
+            with self.subTest(actions=actions), unittest.mock.patch.object(
+                    self.construct_module, "RUN_BUILD_CONSTRUCT", fake_build_construct):
+                status, stdout, stderr = self.run_construct(
+                    "build", *self.base_args(), "--output-dir", out_dir, env=actions)
+                self.assertEqual(status, 2, stderr + stdout)
+                self.assertIn("--output-dir", stderr)
+                self.assertEqual(str(out_dir) in stderr, not actions)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual({path.name: path.read_bytes() for path in out_dir.iterdir()}, first_pair)
 
         # Non-reproducible second build fails before packing.
         def nondeterministic(source_repo, candidate, full_version, baseline_path, allocation_path,
@@ -9415,6 +9429,51 @@ class ConstructReceiptTest(unittest.TestCase):
             status, _, stderr = self.run_construct("build", *self.base_args(), "--output-dir", bad_out)
         self.assertEqual(status, 3, stderr)
         self.assertFalse((bad_out / "first-unit.tar").exists())
+
+    def test_verify_refuses_an_occupied_destination_and_keeps_the_earlier_pair(self):
+        good = self.build_dir_for(self.two_route_unit, "good-build")
+        broken = self.tmp / "broken-build"
+        broken.mkdir()
+        artifact_dir, unit_out = self.tmp / "artifact", self.tmp / "release-unit.tar"
+        artifact_dir.mkdir()  # an empty directory is not occupied
+        status, stdout, stderr = self.run_construct(
+            "verify", *self.base_args(), "--build-dir", good, "--artifact-dir", artifact_dir, "--unit-out", unit_out)
+        self.assertEqual(status, 0, stderr + stdout)
+
+        def snapshot():
+            return {path.name: path.read_bytes() for path in [*artifact_dir.iterdir(), unit_out]}
+
+        first = snapshot()
+        self.assertEqual(sorted(first), ["construction-receipt.json", "release-unit.tar"])
+        a_file, dangling = self.tmp / "a-file", self.tmp / "dangling"
+        a_file.write_text("kept")
+        dangling.symlink_to(self.tmp / "absent")
+        cases = [
+            ("the earlier artifact directory", "--artifact-dir", artifact_dir),
+            ("a file as the artifact directory", "--artifact-dir", a_file),
+            ("a dangling link as the artifact directory", "--artifact-dir", dangling),
+            ("the earlier unit file", "--unit-out", unit_out),
+            ("a dangling link as the unit file", "--unit-out", dangling),
+        ]
+        for (label, option, destination), (build_label, build_dir), actions in itertools.product(
+                cases, [("valid build", good), ("broken build", broken)], ({}, {"GITHUB_ACTIONS": "true"})):
+            with self.subTest(label, build=build_label, actions=actions):
+                receipt_out = self.tmp / "rerun-receipt.json"
+                receipt_out.write_text("an earlier receipt")
+                status, stdout, stderr = self.run_construct(
+                    "verify", *self.base_args(), "--build-dir", build_dir, option, destination,
+                    "--receipt-out", receipt_out, env=actions)
+                self.assertEqual(status, 2, stderr + stdout)
+                self.assertIn(option, stderr)
+                self.assertEqual(str(destination) in stderr, not actions)
+                self.assertNotIn(str(destination), stdout + receipt_out.read_text())
+                receipt = json.loads(receipt_out.read_text())
+                self.assertEqual(receipt["status"], "refused")
+                self.assertIn(option, receipt["observations"]["result"])
+                self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+                self.assertEqual(snapshot(), first)
+                self.assertEqual(a_file.read_text(), "kept")
+                self.assertFalse((self.tmp / "absent").exists())
 
     def test_preflight_dirty_checkout_publisher_failure_and_unsafe_manifest_field(self):
         # 1. preflight passes on valid inputs and prints public-safe JSON.
