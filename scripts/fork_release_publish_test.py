@@ -9648,8 +9648,9 @@ class ConstructWorkflowTest(unittest.TestCase):
             shutil.rmtree(target, ignore_errors=True)
             shutil.copytree(ROOT / ".agents/fork-release", target, ignore=shutil.ignore_patterns("__pycache__"))
             builder_tests.apply_version(seed, REAL)
+            # `-B` also works from a detached HEAD, which a clone of a pull request checkout has.
+            builder_tests.sh("git", "-C", seed, "checkout", "--quiet", "-B", "main", env=env_git)
             candidate = builder_tests.commit_all(seed, f"fixture: {REAL} on main")
-            builder_tests.sh("git", "-C", seed, "branch", "-M", "main", env=env_git)
 
             baseline = builder_tests.baseline_record(tmp, seed, candidate)
             allocation = builder_tests.allocation_receipt(tmp / "allocation.json", candidate, baseline)
