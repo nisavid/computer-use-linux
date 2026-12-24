@@ -185,7 +185,8 @@ construction workflow and uploads `fork-release-unit` (`release-unit.tar` plus
 [Construction workflow and receipt](release-unit.md#construction-workflow-and-receipt)
 for its jobs, trust boundary, input-record ref, and current limitations.
 Post-build manifest review of `manifest_sha256` and `construction-receipt.json`
-remains required before `stage`. Neither `build.py` nor
+remains required before `stage`, with both digests taken from the `verify` job's
+log, as that section describes. Neither `build.py` nor
 `fork-release-construct.yml` produces refusal/cache, contained-start, native,
 route, or public-download qualification evidence for a supplied unit;
 `release-unit.md` states which contained-start evidence is maintained.

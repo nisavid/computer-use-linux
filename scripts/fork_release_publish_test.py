@@ -9864,10 +9864,17 @@ class ConstructWorkflowTest(unittest.TestCase):
             ver = subprocess.run(["bash", str(wrapper), "verify"], cwd=checkout, env=run_env,
                                  capture_output=True, text=True)
             self.assertEqual(ver.returncode, 0, ver.stderr + ver.stdout)
-            self.assertEqual(json.loads(ver.stdout)["status"], "pass")
+            summary = json.loads(ver.stdout)
+            self.assertEqual(summary["status"], "pass")
             unit_out_dir = runner_temp / "fork-release-construct/unit"
             self.assertEqual(sorted(p.name for p in unit_out_dir.iterdir()),
                              ["construction-receipt.json", "release-unit.tar"])
+            # The docs send the operator to these printed digests, not to the downloaded artifact.
+            with tarfile.open(unit_out_dir / "release-unit.tar", "r:") as tar:
+                manifest_bytes = tar.extractfile("release-manifest.json").read()
+            self.assertEqual(summary["manifest_sha256"], sha256(manifest_bytes))
+            self.assertEqual(summary["receipt_sha256"],
+                             sha256((unit_out_dir / "construction-receipt.json").read_bytes()))
             receipt = json.loads((unit_out_dir / "construction-receipt.json").read_text())
             self.assertEqual(receipt["status"], "pass")
 

@@ -499,7 +499,7 @@ pins every action by 40-hex commit SHA, and checks out full history with
    `publish.py check --operation stage` against `release-unit.tar` and
    `construction-receipt.json`. On `pass`, `verify` uploads `fork-release-unit`
    holding `release-unit.tar` and `construction-receipt.json`. On `refused`
-   (exit 2) or `fail` (exit 3), no `fork-release-unit` is uploaded and the
+   (exit 2) or `fail` (exit 3), `verify` uploads no `fork-release-unit`, and its
    failure or refusal `construction-receipt.json` is preserved in
    `fork-release-construction-receipt-<run-id>-<attempt>`.
 
@@ -532,7 +532,13 @@ Current prerequisites, trust boundary, and unverified assumptions:
   hand, with no write `GITHUB_TOKEN` scope and no builder change for runner
   confinement. The accepted risk is that candidate code in the `build` job can
   read the runner's runtime tokens and use them to write caches scoped to
-  `main` and upload artifacts into its own run, and can reach the network.
+  `main` and upload artifacts into its own run, and can reach the network. Such
+  an artifact can also be named `fork-release-unit`, so the name does not show
+  that `verify` made it. Before dispatching `stage`, confirm that the
+  construction run succeeded, and take `manifest_sha256` and `receipt_sha256`
+  from the JSON summary in its `verify` job's log, never from a downloaded
+  artifact. The publisher refuses files that do not match those digests; it does
+  not check the run itself (#117).
 - Candidate code in the `build` job could also falsify what that job records.
   `verify` does not confirm that two builds ran (it sees only whether the two
   archives it receives hold equal files), the runtime's origin, reported version,
