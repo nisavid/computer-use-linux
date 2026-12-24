@@ -178,11 +178,11 @@ x86_64 release unit; `scripts/fork_release_test.py` tests it, and
 `.github/workflows/fork-release.yml` runs those tests. The construction helper
 and receipt producer beside it, `construct.py` and `construct-in-actions.sh`,
 run through the manually dispatched `.github/workflows/fork-release-construct.yml`
-(with no write `GITHUB_TOKEN` scope) to verify two-build reproducibility on a
-clean VM and upload `fork-release-unit` (`release-unit.tar` and
-`construction-receipt.json`); see `docs/agents/release-unit.md` (Construction
-workflow and receipt) for its trust boundary, input-record ref, and current
-limitations. The publisher beside it,
+(with no write `GITHUB_TOKEN` scope) to build the unit twice, compare and
+validate the two outputs on a clean VM, and upload `fork-release-unit`
+(`release-unit.tar` and `construction-receipt.json`); see
+`docs/agents/release-unit.md` (Construction workflow and receipt) for its trust
+boundary, input-record ref, and current limitations. The publisher beside it,
 `publish.py`, stages, publishes, and promotes a reviewed unit through the
 manually dispatched `.github/workflows/fork-release-publish.yml`;
 `scripts/fork_release_publish_test.py` tests the publisher, construction

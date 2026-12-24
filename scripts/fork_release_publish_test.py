@@ -9153,6 +9153,11 @@ class ConstructReceiptTest(unittest.TestCase):
                 self.assertIn("upload artifacts into its own run", limitations_text)
                 self.assertIn("contained", limitations_text)
                 self.assertIn("manifest review", limitations_text)
+                # The receipt attributes the build job's claims instead of presenting them as verified.
+                self.assertIn("does not confirm facts that the build job records", limitations_text)
+                self.assertIn("that two builds ran", limitations_text)
+                self.assertIn("only whether the two archives it receives hold equal files", limitations_text)
+                self.assertIn("does not compare the packaged files with candidate_commit", limitations_text)
                 self.assertIn("fork-release-publish.yml", receipt["next_action"])
                 self.assertIn("step=stage", receipt["next_action"])
 
@@ -9374,6 +9379,21 @@ class ConstructReceiptTest(unittest.TestCase):
                 self.assertEqual(receipt["status"], "fail")
                 self.assertTrue(receipt["observations"])
                 self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+
+    def test_verify_normalizes_archive_modes_and_packs_the_canonical_unit(self):
+        build_dir = self.build_dir_for(self.two_route_unit)
+        canonical = (build_dir / "first-unit.tar").read_bytes()
+        with tarfile.open(build_dir / "first-unit.tar", "r:") as source, \
+                tarfile.open(build_dir / "second-unit.tar", "w:") as target:
+            for member in source.getmembers():
+                member.mode = 0o700 if member.name == self.builder.RUNTIME_ASSET else 0o600
+                target.addfile(member, source.extractfile(member))
+        self.assertNotEqual((build_dir / "second-unit.tar").read_bytes(), canonical)
+        unit_out = self.tmp / "release-unit.tar"
+        status, stdout, stderr = self.run_construct(
+            "verify", *self.base_args(), "--build-dir", build_dir, "--unit-out", unit_out)
+        self.assertEqual(status, 0, stderr + stdout)
+        self.assertEqual(unit_out.read_bytes(), canonical)
 
     def test_build_subcommand_constructs_twice_checks_parity_and_packs_tars(self):
         calls = []

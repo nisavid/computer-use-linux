@@ -482,15 +482,18 @@ pins every action by 40-hex commit SHA, and checks out full history with
    runs `construct.py verify`. `verify` re-checks all preconditions including
    the supplied publication-state record, verifies the build artifact holds
    only `first-unit.tar` and `second-unit.tar`, extracts both with `publish.py`'s
-   uncompressed plain-file extractor, independently verifies file sets, modes,
-   and byte-for-byte parity across every declared output (five for catalog-only,
-   six for two-route), validates both outputs with `build.py validate --outputs
-   --publication-state`, cross-checks the manifest against
+   uncompressed plain-file extractor, independently verifies file sets and
+   byte-for-byte parity across every declared output (five for catalog-only,
+   six for two-route), checks that only the runtime is owner-executable (the
+   extractor normalizes every mode to `0755` or `0644` by that bit alone, so
+   other mode differences between the archives are not detected), validates both
+   outputs with `build.py validate --outputs --publication-state`, cross-checks the manifest against
    `release-manifest.json.sha256` and every dispatch input it binds
    (`candidate_commit`, `full_version`, `allocation_receipt_sha256`,
    `baseline_sha256`, and optional `latest_observation_sha256`;
    `records_commit`, `publication_state_sha256`, and `source_review_ref` have
-   no manifest field), packs canonical uncompressed `release-unit.tar`, writes
+   no manifest field), packs the extracted files again as canonical uncompressed
+   `release-unit.tar` (`0755` for the runtime, `0644` for the rest), writes
    public-safe `construction-receipt.json` (at most 256 KiB, checked by
    `publish.py`'s `public_findings` filter), and runs
    `publish.py check --operation stage` against `release-unit.tar` and
@@ -530,6 +533,11 @@ Current prerequisites, trust boundary, and unverified assumptions:
   confinement. The accepted risk is that candidate code in the `build` job can
   read the runner's runtime tokens and use them to write caches scoped to
   `main` and upload artifacts into its own run, and can reach the network.
+- Candidate code in the `build` job could also falsify what that job records.
+  `verify` does not confirm that two builds ran (it sees only whether the two
+  archives it receives hold equal files), the runtime's origin, reported version,
+  and library needs, or the toolchain and host tools, and it does not compare the
+  packaged files with `candidate_commit`. The receipt's limitations say so.
 - The workflow has not been dispatched yet, and its runner assumptions (`rustup`
   on `ubuntu-24.04`, `cc` and `ld` unchanged between the two builds within one
   job, the 45-minute build limit, and anonymous fetch of `release-records`) are

@@ -105,6 +105,10 @@ CONSTRUCTION_LIMITATIONS = [
     "main with no write GITHUB_TOKEN scope and without runner confinement; candidate code in the build job "
     "can read the runner's runtime tokens and use them to write caches scoped to main and upload artifacts "
     "into its own run, and can reach the network.",
+    "verify runs no candidate code and does not confirm facts that the build job records, where candidate code "
+    "could falsify them: that two builds ran (verify sees only whether the two archives it receives hold equal "
+    "files), the runtime's origin, reported version, and library needs, and the toolchain and host tools. verify "
+    "also does not compare the packaged files with candidate_commit.",
     "Publication state was verified against the supplied digest-checked record from release-records; live "
     "observe-state in Actions is deferred until draft-listing visibility is confirmed.",
     "No contained runtime start was run; contained starts are not maintained for supplied units.",
