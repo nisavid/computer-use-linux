@@ -9,6 +9,7 @@ or writes a real release, tag, asset, or ref.
 """
 
 import ast
+import base64
 import contextlib
 import copy
 import email.message
@@ -1413,6 +1414,18 @@ class StageTest(PublisherCase):
         status, _, stderr = self.run_cli("stage", *self.common(), "--receipt", path)
         self.assertEqual(status, 2)
         self.assertRegex(stderr, "must hold exactly")
+
+    def test_a_construction_receipt_with_no_observations_refuses_offline(self):
+        empty = self.receipt("construction", observations={})
+        status, _, stderr = self.run_cli("check", "--operation", "stage", *self.common()[6:], "--receipt", empty)
+        self.assertEqual(status, 2, stderr)
+        self.assertRegex(stderr, "the construction receipt has no observations")
+        _, stderr = self.operation("stage", receipts=[empty], expect=2)
+        self.assertRegex(stderr, "the construction receipt has no observations")
+        self.assertEqual(self.stub.requests, [])
+        status, _, stderr = self.run_cli("check", "--operation", "stage", *self.common()[6:],
+                                         "--receipt", self.receipt("construction"))
+        self.assertEqual(status, 0, stderr)
 
     def test_a_receipt_that_is_not_public_safe_refuses(self):
         cases = [
@@ -8717,6 +8730,129 @@ class WorkflowTest(unittest.TestCase):
                         self.assertIn("run 7 is not a completed fork-release-publish run on main", result.stderr)
                         self.assertEqual(downloads, [])
 
+    def test_remaining_publisher_wrapper_inputs_are_refused_before_any_download(self):
+        script = ROOT / ".agents/fork-release/run-in-actions.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            base, calls = self.fake_runner(Path(tmp))
+            refused = [
+                ("missing mode", "", {}, "usage: run-in-actions.sh check|run"),
+                ("bad mode", "stage", {}, "usage: run-in-actions.sh check|run"),
+                ("empty STEP", "run", {"STEP": ""}, "step must be stage, publish, or promote"),
+                ("invalid STEP", "run", {"STEP": "check"}, "step must be stage, publish, or promote"),
+                ("uppercase STEP", "run", {"STEP": "STAGE"}, "step must be stage, publish, or promote"),
+                ("empty UNIT_RUN_ID", "run", {"UNIT_RUN_ID": ""}, "unit_run_id must be a workflow run ID"),
+                ("non-numeric UNIT_RUN_ID", "run", {"UNIT_RUN_ID": "abc"}, "unit_run_id must be a workflow run ID"),
+                ("long UNIT_RUN_ID", "run", {"UNIT_RUN_ID": "1" * 21}, "unit_run_id must be a workflow run ID"),
+                ("empty UNIT_ARTIFACT", "run", {"UNIT_ARTIFACT": ""}, "unit_artifact must be an artifact name"),
+                ("leading dash UNIT_ARTIFACT", "run", {"UNIT_ARTIFACT": "-unit"},
+                 "unit_artifact must be an artifact name"),
+                ("slash UNIT_ARTIFACT", "run", {"UNIT_ARTIFACT": "a/b"}, "unit_artifact must be an artifact name"),
+                ("long UNIT_ARTIFACT", "run", {"UNIT_ARTIFACT": "a" * 101}, "unit_artifact must be an artifact name"),
+                ("empty MANIFEST_SHA256", "run", {"MANIFEST_SHA256": ""}, "manifest_sha256 must be a SHA-256 digest"),
+                ("short MANIFEST_SHA256", "run", {"MANIFEST_SHA256": "a" * 63},
+                 "manifest_sha256 must be a SHA-256 digest"),
+                ("uppercase MANIFEST_SHA256", "run", {"MANIFEST_SHA256": "A" * 64},
+                 "manifest_sha256 must be a SHA-256 digest"),
+                ("empty RECEIPT_SHA256", "run", {"RECEIPT_SHA256": ""},
+                 "receipt_sha256 must name one to eight digests"),
+                ("blank RECEIPT_SHA256", "run", {"RECEIPT_SHA256": "   "},
+                 "receipt_sha256 must name one to eight digests"),
+                ("nine RECEIPT_SHA256", "run", {"RECEIPT_SHA256": " ".join(f"{i:064x}" for i in range(1, 10))},
+                 "receipt_sha256 must name one to eight digests"),
+                ("short entry in RECEIPT_SHA256", "run", {"RECEIPT_SHA256": "b" * 63},
+                 "each receipt_sha256 entry must be a SHA-256 digest"),
+                ("five RECEIPT_RUNS", "run", {"RECEIPT_RUNS": "1 2 3 4 5"}, "receipt_runs names at most four runs"),
+                ("long entry in RECEIPT_RUNS", "run", {"RECEIPT_RUNS": "1" * 21},
+                 "each receipt_runs entry must be a workflow run ID"),
+            ]
+            for label, mode, override, message in refused:
+                with self.subTest(label):
+                    calls.unlink(missing_ok=True)
+                    argv = ["bash", str(script)] + ([mode] if mode else [])
+                    result = subprocess.run(argv, env=base | override, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(calls.exists(), "the check must come before any download")
+            accepted = [
+                ("eight receipts", {"RECEIPT_SHA256": " ".join(f"{i:064x}" for i in range(1, 9))}),
+                ("four receipt runs", {"RECEIPT_RUNS": "1 2 3 4"}),
+            ]
+            for label, override in accepted:
+                with self.subTest(label):
+                    calls.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", str(script), "check"], env=base | override,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(calls.exists())
+
+    def test_the_publisher_wrapper_runs_real_publisher_check_against_a_fixture_artifact(self):
+        # Exercises run-in-actions.sh with a fake gh and the REAL python3 + publish.py check.
+        fixture = Fixture.get()
+        script = fixture.repo / ".agents/fork-release/run-in-actions.sh"
+        with tempfile.TemporaryDirectory(prefix="cul-real-wrapper-check-") as scratch:
+            tmp = Path(scratch)
+            artifact = tmp / "artifact"
+            artifact.mkdir()
+            pack_unit_tar(fixture.unit, artifact / "release-unit.tar")
+            base_receipt = {
+                "schema": "computer-use-linux/release-receipt/v1",
+                "kind": "construction",
+                "status": "pass",
+                "manifest_sha256": fixture.digest,
+                "procedure_revision": "fixture",
+                "invocation": {"operation": "construct"},
+                "observed_at": "2026-12-17T00:00:00Z",
+                "evidence": [],
+                "prerequisite_receipts": [],
+                "identities": {"full_version": REAL},
+                "observations": {"reproduction": {"runs": 2, "byte_equal": True}},
+                "limitations": ["fixture"],
+                "next_action": "stage",
+            }
+            valid_bytes = json.dumps(base_receipt).encode()
+            (artifact / "construction-receipt.json").write_bytes(valid_bytes)
+            empty_bytes = json.dumps({**base_receipt, "observations": {}}).encode()
+            (artifact / "empty-construction-receipt.json").write_bytes(empty_bytes)
+
+            (tmp / "bin").mkdir()
+            gh = tmp / "bin" / "gh"
+            gh.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1 $2" = "run download" ]; then\n'
+                '  while [ "$#" -gt 0 ]; do [ "$1" = --dir ] && dir=$2; shift; done\n'
+                '  mkdir -p "$dir"\n'
+                f'  cp "{artifact}/release-unit.tar" "{artifact}/construction-receipt.json" '
+                f'"{artifact}/empty-construction-receipt.json" "$dir/"\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            gh.chmod(0o755)
+            env = case_environment(os.environ) | {
+                "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}",
+                "RUNNER_TEMP": str(tmp),
+                "GITHUB_REPOSITORY": OWNER_REPO,
+                "STEP": "stage",
+                "UNIT_RUN_ID": "42",
+                "UNIT_ARTIFACT": "fork-release-unit",
+                "MANIFEST_SHA256": fixture.digest,
+                "RECEIPT_SHA256": sha256(valid_bytes),
+                "RECEIPT_RUNS": "",
+            }
+            result = subprocess.run(["bash", str(script), "check"], env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["status"], "valid")
+            self.assertEqual(report["operation"], "stage")
+            self.assertEqual(report["manifest_sha256"], fixture.digest)
+            self.assertEqual(report["receipts"][0]["sha256"], sha256(valid_bytes))
+
+            bad = subprocess.run(["bash", str(script), "check"],
+                                 env=env | {"RECEIPT_SHA256": sha256(empty_bytes)},
+                                 capture_output=True, text=True)
+            self.assertEqual(bad.returncode, 2, bad.stderr)
+            self.assertIn("the construction receipt has no observations", bad.stderr)
+
     def test_upstream_crate_and_npm_publishers_stay_guarded(self):
         blocks = jobs((WORKFLOWS / "ci.yml").read_text())
         upstream = "github.repository == 'agent-sh/computer-use-linux'"
@@ -8727,7 +8863,1052 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("python3 scripts/fork_release_publish_test.py",
                       (WORKFLOWS / "fork-release.yml").read_text())
         self.assertEqual(sorted(path.name for path in WORKFLOWS.glob("fork-release*.yml")),
-                         ["fork-release-publish.yml", "fork-release.yml"])
+                         ["fork-release-construct.yml", "fork-release-publish.yml", "fork-release.yml"])
+
+
+def pack_unit_tar(unit_dir, archive_path):
+    """Pack a construction directory's plain top-level files into an uncompressed tar."""
+    with tarfile.open(archive_path, "w:") as tar:
+        for path in sorted(Path(unit_dir).iterdir(), key=lambda entry: entry.name):
+            info = tarfile.TarInfo(path.name)
+            data = path.read_bytes()
+            info.size = len(data)
+            info.mode = 0o755 if os.access(path, os.X_OK) else 0o644
+            info.mtime = 0
+            info.uid = info.gid = 0
+            info.uname = info.gname = ""
+            tar.addfile(info, io.BytesIO(data))
+
+
+def commit_records_branch(repo, ref, files):
+    """Create a parentless commit holding `files` ({path: bytes}) and update `ref` to it."""
+    env = builder_tests.git_env()
+    with tempfile.TemporaryDirectory(prefix="cul-records-index-") as scratch:
+        index_env = {**env, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+        builder_tests.sh("git", "-C", repo, "read-tree", "--empty", env=index_env)
+        for path, data in sorted(files.items()):
+            mode, body = data if isinstance(data, tuple) else ("100644", data)
+            blob = builder_tests.sh("git", "-C", repo, "hash-object", "-w", "--stdin",
+                                    env=index_env, input=body).stdout.decode().strip()
+            builder_tests.sh("git", "-C", repo, "update-index", "--add", "--cacheinfo",
+                             f"{mode},{blob},{path}", env=index_env)
+        tree = builder_tests.sh("git", "-C", repo, "write-tree", env=index_env).stdout.decode().strip()
+        commit = builder_tests.sh("git", "-C", repo, "commit-tree", tree, env=env,
+                                  input=b"fixture: release records\n").stdout.decode().strip()
+        builder_tests.sh("git", "-C", repo, "update-ref", ref, commit, env=env)
+        return commit
+
+
+# Ordinary upstream release notes: line breaks, an upstream URL, non-ASCII text, and more than 1,000 characters.
+UPSTREAM_NOTES = (
+    "## Fixture upstream notes\r\n\r\n"
+    "- Fixed input \u2013 see https://github.com/agent-sh/computer-use-linux/pull/1?x=1#top\n"
+    + "- Another fixture change line\n" * 50
+)
+
+
+def resolver_observation(destination, notes):
+    """Write the latest-observation record that `upstream-release-input.py` resolves and retains; only its GitHub and
+    Git reads are stubbed."""
+    resolver = load_module(ROOT / ".agents/upstream-release-input.py", "construct_test_resolver")
+    tag_object, commit = "a" * 40, "b" * 40
+    release = {"id": 72, "tag_name": "v0.7.72", "draft": False, "prerelease": False,
+               "published_at": "2026-12-17T00:00:00Z", "body": notes}
+    api = {"releases/latest": release,
+           "git/ref/tags/v0.7.72": {"ref": "refs/tags/v0.7.72", "object": {"sha": tag_object, "type": "tag"}}}
+    git = {"FETCH_HEAD^{object}": tag_object.encode(), tag_object: b"tag", f"{tag_object}^{{commit}}": commit.encode(),
+           f"{commit}:Cargo.toml": b'[package]\nversion = "0.7.72"\n'}
+    resolver.api = lambda repo, endpoint: api[endpoint]
+    resolver.git = lambda *args: git[args[-1]]
+    selected = base64.b64encode(json.dumps(release).encode())
+    resolver.retain(resolver.resolve("agent-sh/computer-use-linux", "v0.7.72", commit, selected), Path(destination))
+
+
+class ConstructReceiptTest(unittest.TestCase):
+    """Construction helper and receipt producer: preflight, build, verify, public safety, and statuses."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory(prefix="cul-fork-construct-test-")
+        directory = Path(cls.temporary.name)
+        repo = directory / "repo"
+        env = builder_tests.git_env()
+        builder_tests.sh("git", "clone", "--quiet", "--template=", "--no-hardlinks", str(ROOT), str(repo), env=env)
+        target = repo / ".agents/fork-release"
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(ROOT / ".agents/fork-release", target, ignore=shutil.ignore_patterns("__pycache__"))
+        builder_tests.apply_version(repo, REAL)
+        cls.candidate = builder_tests.commit_all(repo, f"fixture: {REAL} candidate on main")
+        cls.repo = repo
+        cls.builder = builder_tests.load_builder(repo / ".agents/fork-release")
+        builder_tests.stub_builder(cls.builder, reported=lambda command: REAL)
+        cls.publisher = load_module(repo / ".agents/fork-release/publish.py", f"construct_test_pub_{id(cls)}")
+
+        cls.baseline_path = builder_tests.baseline_record(directory, repo, cls.candidate)
+        cls.allocation_path = builder_tests.allocation_receipt(directory / "allocation.json", cls.candidate,
+                                                               cls.baseline_path)
+        catalog_route = {"rule": "fixture", "identity": f"computer-use-linux@{REAL}", "result": "free"}
+        cls.catalog_allocation_path = builder_tests.allocation_receipt(
+            directory / "catalog-allocation.json", cls.candidate, cls.baseline_path, routes={"catalog": catalog_route})
+        cls.pub_state_path = builder_tests.publication_state_record(directory / "publication-state.json")
+        cls.latest_path = directory / "latest-observation.json"
+        resolver_observation(cls.latest_path, UPSTREAM_NOTES)
+
+        cls.records_ref = "refs/heads/release-records"
+        cls.records_files = {
+            "baseline.json": cls.baseline_path.read_bytes(),
+            "allocation.json": cls.allocation_path.read_bytes(),
+            "catalog-allocation.json": cls.catalog_allocation_path.read_bytes(),
+            "publication-state.json": cls.pub_state_path.read_bytes(),
+            "latest-observation.json": cls.latest_path.read_bytes(),
+        }
+        cls.records_commit = commit_records_branch(repo, cls.records_ref, cls.records_files)
+        cls.digests = {name: sha256(body) for name, body in cls.records_files.items()}
+
+        cls.two_route_unit = directory / "two-route-unit"
+        status = builder_tests.construct(
+            cls.builder, repo, cls.candidate, REAL, cls.baseline_path, cls.two_route_unit,
+            "--allocation-receipt", str(cls.allocation_path), "--publication-state", str(cls.pub_state_path),
+            "--latest-observation", str(cls.latest_path))
+        assert status == 0, "two-route fixture construction failed"
+        cls.two_route_manifest_bytes = (cls.two_route_unit / "release-manifest.json").read_bytes()
+        cls.two_route_manifest_sha256 = sha256(cls.two_route_manifest_bytes)
+        cls.two_route_manifest = json.loads(cls.two_route_manifest_bytes)
+
+        cls.catalog_unit = directory / "catalog-unit"
+        status = builder_tests.construct(
+            cls.builder, repo, cls.candidate, REAL, cls.baseline_path, cls.catalog_unit,
+            "--allocation-receipt", str(cls.catalog_allocation_path), "--publication-state", str(cls.pub_state_path))
+        assert status == 0, "catalog-only fixture construction failed"
+        cls.catalog_manifest_bytes = (cls.catalog_unit / "release-manifest.json").read_bytes()
+        cls.catalog_manifest_sha256 = sha256(cls.catalog_manifest_bytes)
+        cls.catalog_manifest = json.loads(cls.catalog_manifest_bytes)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="cul-fork-construct-case-")
+        self.addCleanup(scratch.cleanup)
+        self.tmp = Path(scratch.name)
+        self.construct_path = self.repo / ".agents/fork-release/construct.py"
+        self.construct_module = load_module(self.construct_path, f"construct_{id(self)}")
+
+    def run_construct(self, *args, env=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        base = case_environment(os.environ)
+        patch = unittest.mock.patch.dict(os.environ, base | (env or {}), clear=True)
+        with patch, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status = self.construct_module.main([str(arg) for arg in args])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def base_args(self, *, allocation="allocation.json", pub_state="publication-state.json",
+                  latest="latest-observation.json", records_commit=None, candidate=None,
+                  full_version=REAL, review_ref="pull/105"):
+        args = [
+            "--source-repo", str(self.repo),
+            "--candidate", candidate or self.candidate,
+            "--full-version", full_version,
+            "--records-ref", self.records_ref,
+            "--records-commit", records_commit or self.records_commit,
+            "--allocation-receipt-sha256", self.digests[allocation],
+            "--baseline-sha256", self.digests["baseline.json"],
+            "--publication-state-sha256", self.digests[pub_state],
+            "--source-review-ref", review_ref,
+        ]
+        if latest is not None:
+            args += ["--latest-observation-sha256", self.digests[latest]]
+        return args
+
+    def build_dir_for(self, unit_dir, name="build"):
+        directory = self.tmp / name
+        directory.mkdir(parents=True, exist_ok=True)
+        pack_unit_tar(unit_dir, directory / "first-unit.tar")
+        pack_unit_tar(unit_dir, directory / "second-unit.tar")
+        return directory
+
+    def test_passing_construction_receipt_fields_public_safety_and_publisher_check(self):
+        actions_env = {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_WORKFLOW_REF": f"{OWNER_REPO}/.github/workflows/fork-release-construct.yml@refs/heads/main",
+            "GITHUB_RUN_ID": "987654321",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_SHA": self.candidate,
+            "GITHUB_REF": "refs/heads/main",
+        }
+        cases = [
+            ("two-route", self.two_route_unit, self.two_route_manifest, self.two_route_manifest_sha256,
+             "allocation.json", "latest-observation.json", 6, ["account_zip", "catalog"]),
+            ("catalog-only", self.catalog_unit, self.catalog_manifest, self.catalog_manifest_sha256,
+             "catalog-allocation.json", None, 5, ["catalog"]),
+        ]
+        for label, unit_dir, manifest, digest, alloc_name, latest_name, output_count, routes in cases:
+            with self.subTest(label):
+                build_dir = self.build_dir_for(unit_dir, f"build-{label}")
+                unit_out = self.tmp / f"out-{label}" / "release-unit.tar"
+                receipt_out = self.tmp / f"out-{label}" / "construction-receipt.json"
+                artifact_dir = self.tmp / f"artifact-{label}"
+                status, stdout, stderr = self.run_construct(
+                    "verify", *self.base_args(allocation=alloc_name, latest=latest_name),
+                    "--build-dir", build_dir, "--unit-out", unit_out, "--receipt-out", receipt_out,
+                    "--artifact-dir", artifact_dir, env=actions_env)
+                self.assertEqual(status, 0, stderr + stdout)
+                self.assertTrue(unit_out.is_file())
+                self.assertTrue(receipt_out.is_file())
+                self.assertEqual(sorted(p.name for p in artifact_dir.iterdir()),
+                                 ["construction-receipt.json", "release-unit.tar"])
+
+                raw_receipt = receipt_out.read_bytes()
+                self.assertLessEqual(len(raw_receipt), self.publisher.MAX_RECEIPT_BYTES)
+                self.assertEqual((artifact_dir / "construction-receipt.json").read_bytes(), raw_receipt)
+                self.assertEqual((artifact_dir / "release-unit.tar").read_bytes(), unit_out.read_bytes())
+
+                receipt = json.loads(raw_receipt)
+                self.assertEqual(set(receipt), set(self.publisher.RECEIPT_KEYS))
+                self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+                self.assertEqual(receipt["schema"], self.publisher.RECEIPT_SCHEMA)
+                self.assertEqual(receipt["kind"], "construction")
+                self.assertEqual(receipt["status"], "pass")
+                self.assertEqual(receipt["manifest_sha256"], digest)
+                self.assertEqual(receipt["procedure_revision"], self.candidate)
+                self.assertRegex(receipt["observed_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+                workflow_inv = receipt["invocation"]["workflow"]
+                self.assertEqual(workflow_inv["github_workflow_ref"], actions_env["GITHUB_WORKFLOW_REF"])
+                self.assertEqual(workflow_inv["github_run_id"], "987654321")
+                self.assertEqual(workflow_inv["github_run_attempt"], "2")
+                self.assertEqual(workflow_inv["github_sha"], self.candidate)
+                self.assertEqual(workflow_inv["github_ref"], "refs/heads/main")
+                self.assertEqual(receipt["invocation"]["dispatch"]["candidate_commit"], self.candidate)
+                self.assertEqual(receipt["invocation"]["dispatch"]["records_commit"], self.records_commit)
+                self.assertEqual(receipt["invocation"]["dispatch"]["source_review_ref"], "pull/105")
+
+                role_list = [entry["role"] for entry in receipt["evidence"]]
+                expected_roles = {"allocation_receipt", "incorporated_baseline", "publication_state",
+                                  "build_manifest", "catalog_bundle"}
+                if latest_name is not None:
+                    expected_roles.add("latest_observation")
+                self.assertEqual(set(role_list), expected_roles)
+                self.assertEqual(len(role_list), len(expected_roles))
+                pub_entries = [entry for entry in receipt["evidence"] if entry["role"] == "publication_state"]
+                self.assertEqual(pub_entries, [{
+                    "role": "publication_state",
+                    "source_commit": self.records_commit,
+                    "sha256": self.digests["publication-state.json"],
+                }])
+                manifest_entries = [entry for entry in receipt["evidence"] if entry["role"] == "build_manifest"]
+                self.assertEqual(manifest_entries, [{
+                    "role": "build_manifest",
+                    "name": "release-manifest.json",
+                    "sha256": digest,
+                }])
+
+                self.assertEqual(len(receipt["prerequisite_receipts"]), 1)
+                self.assertEqual(receipt["prerequisite_receipts"][0]["kind"], "allocation")
+                self.assertEqual(receipt["prerequisite_receipts"][0]["sha256"], self.digests[alloc_name])
+
+                identities = receipt["identities"]
+                self.assertEqual(identities["repository"], OWNER_REPO)
+                self.assertEqual(identities["full_version"], REAL)
+                self.assertEqual(identities["candidate_commit"], self.candidate)
+                self.assertEqual(identities["runtime_sha256"], manifest["runtime"]["sha256"])
+                self.assertEqual(identities["catalog_commit"], manifest["catalog"]["commit"])
+                self.assertEqual(identities["tag_ref"], f"refs/tags/{TAG}")
+                self.assertEqual(identities["routes"], routes)
+                self.assertEqual(identities["assets"], manifest["assets"])
+
+                obs = receipt["observations"]
+                self.assertEqual(obs["source_and_build"]["builder_revision"], self.candidate)
+                self.assertEqual(obs["source_and_build"]["toolchain"]["channel"], manifest["build"]["toolchain"]["channel"])
+                self.assertEqual(set(obs["source_and_build"]["host_tools"]), {"cc", "ld"})
+                self.assertNotIn("elf_interpreter", obs["source_and_build"]["runtime_inputs"])
+                self.assertEqual(obs["source_and_build"]["runtime_inputs"]["needed_libraries"],
+                                 manifest["build"]["runtime_inputs"]["needed_libraries"])
+                self.assertEqual(obs["reproduction"]["runs"], 2)
+                self.assertTrue(obs["reproduction"]["equal_file_sets"])
+                self.assertTrue(obs["reproduction"]["byte_equal"])
+                self.assertEqual(obs["reproduction"]["file_count"], output_count)
+                self.assertEqual(len(obs["reproduction"]["outputs"]), output_count)
+                self.assertEqual(obs["runtime"]["reported_version"], REAL)
+                self.assertEqual(obs["runtime"]["sha256"], manifest["runtime"]["sha256"])
+                self.assertEqual(sorted(obs["packages"]), routes)
+                for route in routes:
+                    self.assertEqual(obs["packages"][route]["sha256"], manifest["packages"][route]["sha256"])
+                    self.assertEqual(obs["packages"][route]["modes"], ["0644", "0755"])
+                self.assertEqual(obs["pins"]["runtime_sha256"], manifest["runtime"]["sha256"])
+                self.assertEqual(obs["validation"]["builder_validate"], "pass")
+                self.assertEqual(obs["validation"]["publisher_offline_check"], "pass")
+                self.assertEqual(obs["review"]["source_review_ref"], "pull/105")
+                self.assertEqual(obs["review"]["post_build_manifest_review"], "pending_before_stage")
+
+                limitations_text = " ".join(receipt["limitations"]).lower()
+                self.assertIn("option a", limitations_text)
+                self.assertIn("the repository owner decided", limitations_text)
+                self.assertIn("no write github_token scope", limitations_text)
+                self.assertNotIn("no write permission", limitations_text)
+                self.assertIn("caches scoped to main", limitations_text)
+                self.assertIn("upload artifacts into its own run", limitations_text)
+                self.assertIn("contained", limitations_text)
+                self.assertIn("manifest review", limitations_text)
+                # The receipt attributes the build job's claims instead of presenting them as verified.
+                self.assertIn("does not confirm facts that the build job records", limitations_text)
+                self.assertIn("that two builds ran", limitations_text)
+                self.assertIn("only whether the two archives it receives hold equal files", limitations_text)
+                self.assertIn("does not compare the packaged files with candidate_commit", limitations_text)
+                self.assertIn("fork-release-publish.yml", receipt["next_action"])
+                self.assertIn("step=stage", receipt["next_action"])
+
+                # Output tar is uncompressed with plain top-level files and 0755/0644 modes.
+                with tarfile.open(unit_out, "r:") as tar:
+                    members = tar.getmembers()
+                    self.assertEqual(len(members), output_count)
+                    for member in members:
+                        self.assertTrue(member.isfile())
+                        self.assertNotIn("/", member.name)
+                        expected_mode = 0o755 if member.name == self.builder.RUNTIME_ASSET else 0o644
+                        self.assertEqual(member.mode, expected_mode)
+
+                # Real publisher `check --operation stage` accepts the emitted tar and receipt.
+                check = subprocess.run(
+                    [sys.executable, str(self.repo / ".agents/fork-release/publish.py"),
+                     "check", "--operation", "stage", "--unit-archive", str(unit_out),
+                     "--manifest-sha256", digest, "--receipt", str(receipt_out)],
+                    capture_output=True, text=True, env=case_environment(os.environ))
+                self.assertEqual(check.returncode, 0, check.stderr + check.stdout)
+
+    def test_raw_manifest_unsafe_fields_never_leak_into_construction_receipt(self):
+        build_dir = self.build_dir_for(self.two_route_unit, "build-unsafe-check")
+        receipt_out = self.tmp / "receipt.json"
+        status, _, stderr = self.run_construct(
+            "verify", *self.base_args(), "--build-dir", build_dir, "--receipt-out", receipt_out,
+            env={"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW_REF": "evil/other.yml", "GITHUB_RUN_ID": "bad-id"})
+        self.assertEqual(status, 0, stderr)
+        text = receipt_out.read_text()
+        for forbidden in ("/lib64/ld-linux-x86-64.so.2", "\x1f", "=/source", "=/cargo",
+                          "release-builder@computer-use-linux.invalid", str(self.tmp), "evil/other.yml", "bad-id"):
+            self.assertNotIn(forbidden, text)
+        receipt = json.loads(text)
+        self.assertEqual(receipt["invocation"]["workflow"]["github_workflow_ref"], "unrecognized")
+        self.assertEqual(receipt["invocation"]["workflow"]["github_run_id"], "unrecognized")
+        self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+
+    def test_construction_refusal_statuses_on_preconditions_and_post_draft(self):
+        build_dir = self.build_dir_for(self.two_route_unit, "build-refuse")
+        # 1. Post-draft publication-state record (release_id present) -> refused until #69.
+        post_draft_bytes = json.dumps({
+            "schema": "computer-use-linux/publication-state/v1", "status": "pass",
+            "repository": OWNER_REPO, "tag_ref": f"refs/tags/{TAG}",
+            "tag_object": None, "tag_object_type": None, "release_id": 42,
+        }).encode()
+        # 2. Non-public-safe input record (host path inside baseline / latest observation).
+        unsafe_latest_bytes = json.dumps({"note": "/home/private/secret.txt"}).encode()
+        extra_files = {
+            **self.records_files,
+            "post-draft-state.json": post_draft_bytes,
+            "unsafe-latest.json": unsafe_latest_bytes,
+        }
+        extra_commit = commit_records_branch(self.repo, "refs/heads/release-records-extra", extra_files)
+        extra_digests = {name: sha256(body) for name, body in extra_files.items()}
+        # 3. Unmerged commit not on main.
+        side_commit = builder_tests.derive_candidate(self.repo, self.candidate, {"README.md": b"side\n"})
+
+        cases = [
+            ("post-draft release_id", [
+                "--records-ref", "refs/heads/release-records-extra", "--records-commit", extra_commit,
+                "--publication-state-sha256", extra_digests["post-draft-state.json"]], None),
+            ("non-public-safe latest observation", [
+                "--records-ref", "refs/heads/release-records-extra", "--records-commit", extra_commit,
+                "--latest-observation-sha256", extra_digests["unsafe-latest.json"]], "/home/private/secret.txt"),
+            ("missing record digest", ["--allocation-receipt-sha256", "f" * 64], None),
+            ("records_commit outside records_ref", ["--records-commit", self.candidate], None),
+            ("candidate not on main", ["--candidate", side_commit], None),
+            ("synthetic version", ["--full-version", builder_tests.SYNTHETIC], None),
+            ("invalid source_review_ref", ["--source-review-ref", "https://example.com/private/1"],
+             "https://example.com/private/1"),
+        ]
+        for label, overrides, secret_text in cases:
+            with self.subTest(label):
+                args = list(self.base_args())
+                for index in range(0, len(overrides), 2):
+                    flag, value = overrides[index], overrides[index + 1]
+                    if flag in args:
+                        args[args.index(flag) + 1] = value
+                    else:
+                        args += [flag, value]
+                unit_out = self.tmp / f"refuse-unit-{abs(hash(label))}.tar"
+                receipt_out = self.tmp / f"refuse-receipt-{abs(hash(label))}.json"
+                status, _, stderr = self.run_construct(
+                    "verify", *args, "--build-dir", build_dir, "--unit-out", unit_out, "--receipt-out", receipt_out)
+                self.assertEqual(status, 2, stderr)
+                self.assertFalse(unit_out.exists())
+                self.assertTrue(receipt_out.is_file())
+                receipt = json.loads(receipt_out.read_text())
+                self.assertEqual(set(receipt), set(self.publisher.RECEIPT_KEYS))
+                self.assertEqual(receipt["kind"], "construction")
+                self.assertEqual(receipt["status"], "refused")
+                self.assertTrue(receipt["observations"])
+                self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+                if secret_text:
+                    self.assertNotIn(secret_text, receipt_out.read_text())
+                    self.assertNotIn(secret_text, stderr)
+
+    def test_the_resolvers_latest_observation_is_accepted_with_its_exact_release_notes(self):
+        record = json.loads(self.records_files["latest-observation.json"])
+        self.assertEqual(record["release"]["body"], UPSTREAM_NOTES)
+        self.assertEqual({where for where, _ in self.publisher.public_findings(record)}, {"$.release.body"})
+        digest = self.digests["latest-observation.json"]
+
+        status, stdout, stderr = self.run_construct("preflight", *self.base_args())
+        self.assertEqual(status, 0, stderr + stdout)
+        printed = stdout + stderr
+
+        receipt_out = self.tmp / "receipt.json"
+        status, stdout, stderr = self.run_construct(
+            "verify", *self.base_args(), "--build-dir", self.build_dir_for(self.two_route_unit),
+            "--receipt-out", receipt_out)
+        self.assertEqual(status, 0, stderr + stdout)
+        self.assertEqual(self.two_route_manifest["latest_observation_sha256"], digest)
+        receipt = json.loads(receipt_out.read_text())
+        self.assertEqual(receipt["observations"]["source_and_build"]["latest_observation_sha256"], digest)
+        self.assertEqual([entry["sha256"] for entry in receipt["evidence"] if entry["role"] == "latest_observation"],
+                         [digest])
+        printed += stdout + stderr + receipt_out.read_text()
+        for line in ("Fixture upstream notes", "see https://github.com/agent-sh", "Another fixture change line"):
+            self.assertIn(line, UPSTREAM_NOTES)
+            self.assertNotIn(line, printed)
+
+    def test_only_the_release_notes_of_a_resolver_record_skip_the_public_safety_check(self):
+        secret = "/home/private/secret.txt"
+        observation = json.loads(self.records_files["latest-observation.json"])
+        baseline = json.loads(self.records_files["baseline.json"])
+        allocation = json.loads(self.records_files["allocation.json"])
+        release = observation["release"]
+        latest, base, alloc = "--latest-observation-sha256", "--baseline-sha256", "--allocation-receipt-sha256"
+        cases = [
+            ("another release field", latest, {**observation, "release": {**release, "tag": secret}}),
+            ("an extra release key", latest, {**observation, "release": {**release, secret: True}}),
+            ("a top-level value", latest, {**observation, "note": secret}),
+            ("a body outside the release", latest, {**observation, "body": secret}),
+            ("a body that is not a string", latest, {**observation, "release": {**release, "body": [secret]}}),
+            ("a release that is not an object", latest, {**observation, "release": [{"body": secret}]}),
+            ("another schema", latest,
+             {"schema": "computer-use-linux/upstream-release-input/v2", "release": {"body": secret}}),
+            ("no schema", latest, {"release": {"body": secret}}),
+            ("a resolver record as the baseline", base, {**observation, "release": {**release, "body": secret}}),
+            ("baseline diagnostics", base, {**baseline, "diagnostics": f"first line\n{secret}"}),
+            ("an allocation reason", alloc, {**allocation, "observations": {"reason": f"first line\n{secret}"}}),
+        ]
+        files = dict(self.records_files)
+        for index, (_, _, record) in enumerate(cases):
+            files[f"unsafe-{index}.json"] = json.dumps(record).encode()
+        ref = "refs/heads/release-records-unsafe"
+        commit = commit_records_branch(self.repo, ref, files)
+        for index, (label, flag, _) in enumerate(cases):
+            with self.subTest(label):
+                args = self.base_args(records_commit=commit)
+                args[args.index("--records-ref") + 1] = ref
+                args[args.index(flag) + 1] = sha256(files[f"unsafe-{index}.json"])
+                status, stdout, stderr = self.run_construct("preflight", *args)
+                self.assertEqual(status, 2, stderr + stdout)
+                self.assertIn("is not public-safe", stderr)
+
+    def test_construction_failure_statuses_on_build_output_defects(self):
+        def make_bad_build(name, mutate):
+            first = self.tmp / f"{name}-first"
+            second = self.tmp / f"{name}-second"
+            shutil.copytree(self.two_route_unit, first)
+            shutil.copytree(self.two_route_unit, second)
+            build_dir = self.tmp / f"{name}-build"
+            build_dir.mkdir()
+            mutate(first, second, build_dir)
+            if not (build_dir / "first-unit.tar").exists():
+                pack_unit_tar(first, build_dir / "first-unit.tar")
+            if not (build_dir / "second-unit.tar").exists():
+                pack_unit_tar(second, build_dir / "second-unit.tar")
+            return build_dir
+
+        def mutate_diff_bytes(first, second, build_dir):
+            (second / self.builder.RUNTIME_ASSET).write_bytes(b"different-runtime")
+
+        def mutate_bad_mode(first, second, build_dir):
+            os.chmod(first / self.builder.RUNTIME_ASSET, 0o644)
+            os.chmod(second / self.builder.RUNTIME_ASSET, 0o644)
+
+        def mutate_extra_file_in_build_dir(first, second, build_dir):
+            (build_dir / "stray.txt").write_text("stray")
+
+        def mutate_compressed_tar(first, second, build_dir):
+            with tarfile.open(build_dir / "first-unit.tar", "w:gz") as tar:
+                for p in sorted(first.iterdir()):
+                    tar.add(p, arcname=p.name)
+
+        def mutate_manifest_sha256_mismatch(first, second, build_dir):
+            for directory in (first, second):
+                (directory / "release-manifest.json.sha256").write_text("0" * 64 + "  release-manifest.json\n")
+
+        def mutate_wrong_unit_routes(first, second, build_dir):
+            # Valid catalog-only unit, but dispatch named the two-route allocation receipt.
+            pack_unit_tar(self.catalog_unit, build_dir / "first-unit.tar")
+            pack_unit_tar(self.catalog_unit, build_dir / "second-unit.tar")
+
+        cases = [
+            ("non-reproducible bytes", mutate_diff_bytes),
+            ("wrong runtime mode", mutate_bad_mode),
+            ("unexpected file in build artifact", mutate_extra_file_in_build_dir),
+            ("compressed tar refused", mutate_compressed_tar),
+            ("manifest sha256 file mismatch", mutate_manifest_sha256_mismatch),
+            ("unit binds another allocation receipt", mutate_wrong_unit_routes),
+        ]
+        for label, mutate in cases:
+            with self.subTest(label):
+                build_dir = make_bad_build(label.replace(" ", "_"), mutate)
+                unit_out = self.tmp / f"fail-unit-{abs(hash(label))}.tar"
+                receipt_out = self.tmp / f"fail-receipt-{abs(hash(label))}.json"
+                status, _, stderr = self.run_construct(
+                    "verify", *self.base_args(), "--build-dir", build_dir,
+                    "--unit-out", unit_out, "--receipt-out", receipt_out)
+                self.assertEqual(status, 3, stderr)
+                self.assertFalse(unit_out.exists())
+                self.assertTrue(receipt_out.is_file())
+                receipt = json.loads(receipt_out.read_text())
+                self.assertEqual(set(receipt), set(self.publisher.RECEIPT_KEYS))
+                self.assertEqual(receipt["kind"], "construction")
+                self.assertEqual(receipt["status"], "fail")
+                self.assertTrue(receipt["observations"])
+                self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+
+    def test_verify_normalizes_archive_modes_and_packs_the_canonical_unit(self):
+        build_dir = self.build_dir_for(self.two_route_unit)
+        canonical = (build_dir / "first-unit.tar").read_bytes()
+        with tarfile.open(build_dir / "first-unit.tar", "r:") as source, \
+                tarfile.open(build_dir / "second-unit.tar", "w:") as target:
+            for member in source.getmembers():
+                member.mode = 0o700 if member.name == self.builder.RUNTIME_ASSET else 0o600
+                target.addfile(member, source.extractfile(member))
+        self.assertNotEqual((build_dir / "second-unit.tar").read_bytes(), canonical)
+        unit_out = self.tmp / "release-unit.tar"
+        status, stdout, stderr = self.run_construct(
+            "verify", *self.base_args(), "--build-dir", build_dir, "--unit-out", unit_out)
+        self.assertEqual(status, 0, stderr + stdout)
+        self.assertEqual(unit_out.read_bytes(), canonical)
+
+    def test_build_subcommand_constructs_twice_checks_parity_and_packs_tars(self):
+        calls = []
+
+        def fake_build_construct(source_repo, candidate, full_version, baseline_path, allocation_path,
+                                 pub_state_path, latest_path, output_dir):
+            calls.append(Path(output_dir).name)
+            extra = ["--allocation-receipt", str(allocation_path), "--publication-state", str(pub_state_path)]
+            if latest_path is not None:
+                extra += ["--latest-observation", str(latest_path)]
+            rc = builder_tests.construct(self.builder, source_repo, candidate, full_version,
+                                         baseline_path, output_dir, *extra)
+            if rc != 0:
+                raise self.construct_module.BuildFailure("stub build failed")
+
+        out_dir = self.tmp / "build-out"
+        out_dir.mkdir()  # as the workflow wrapper does: an empty directory is not occupied
+        with unittest.mock.patch.object(self.construct_module, "RUN_BUILD_CONSTRUCT", fake_build_construct):
+            status, stdout, stderr = self.run_construct("build", *self.base_args(), "--output-dir", out_dir)
+        self.assertEqual(status, 0, stderr + stdout)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["first-unit.tar", "second-unit.tar"])
+        self.assertNotIn(str(self.tmp), stdout)
+        summary = json.loads(stdout)
+        self.assertEqual(summary["status"], "built")
+        self.assertEqual(summary["runs"], 2)
+        self.assertTrue(summary["byte_equal"])
+        self.assertEqual(list(self.publisher.public_findings(summary)), [])
+
+        # A rerun into the earlier output directory is refused before it builds, and keeps the first pair.
+        first_pair = {path.name: path.read_bytes() for path in out_dir.iterdir()}
+        for actions in ({}, {"GITHUB_ACTIONS": "true"}):
+            with self.subTest(actions=actions), unittest.mock.patch.object(
+                    self.construct_module, "RUN_BUILD_CONSTRUCT", fake_build_construct):
+                status, stdout, stderr = self.run_construct(
+                    "build", *self.base_args(), "--output-dir", out_dir, env=actions)
+                self.assertEqual(status, 2, stderr + stdout)
+                self.assertIn("--output-dir", stderr)
+                self.assertEqual(str(out_dir) in stderr, not actions)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual({path.name: path.read_bytes() for path in out_dir.iterdir()}, first_pair)
+
+        # Non-reproducible second build fails before packing.
+        def nondeterministic(source_repo, candidate, full_version, baseline_path, allocation_path,
+                             pub_state_path, latest_path, output_dir):
+            fake_build_construct(source_repo, candidate, full_version, baseline_path, allocation_path,
+                                 pub_state_path, latest_path, output_dir)
+            if len(calls) == 4:
+                (Path(output_dir) / self.builder.RUNTIME_ASSET).write_bytes(b"drift")
+
+        bad_out = self.tmp / "bad-build-out"
+        with unittest.mock.patch.object(self.construct_module, "RUN_BUILD_CONSTRUCT", nondeterministic):
+            status, _, stderr = self.run_construct("build", *self.base_args(), "--output-dir", bad_out)
+        self.assertEqual(status, 3, stderr)
+        self.assertFalse((bad_out / "first-unit.tar").exists())
+
+    def test_verify_refuses_an_occupied_destination_and_keeps_the_earlier_pair(self):
+        good = self.build_dir_for(self.two_route_unit, "good-build")
+        broken = self.tmp / "broken-build"
+        broken.mkdir()
+        artifact_dir, unit_out = self.tmp / "artifact", self.tmp / "release-unit.tar"
+        artifact_dir.mkdir()  # an empty directory is not occupied
+        status, stdout, stderr = self.run_construct(
+            "verify", *self.base_args(), "--build-dir", good, "--artifact-dir", artifact_dir, "--unit-out", unit_out)
+        self.assertEqual(status, 0, stderr + stdout)
+
+        def snapshot():
+            return {path.name: path.read_bytes() for path in [*artifact_dir.iterdir(), unit_out]}
+
+        first = snapshot()
+        self.assertEqual(sorted(first), ["construction-receipt.json", "release-unit.tar"])
+        a_file, dangling = self.tmp / "a-file", self.tmp / "dangling"
+        a_file.write_text("kept")
+        dangling.symlink_to(self.tmp / "absent")
+        cases = [
+            ("the earlier artifact directory", "--artifact-dir", artifact_dir),
+            ("a file as the artifact directory", "--artifact-dir", a_file),
+            ("a dangling link as the artifact directory", "--artifact-dir", dangling),
+            ("the earlier unit file", "--unit-out", unit_out),
+            ("a dangling link as the unit file", "--unit-out", dangling),
+            ("the earlier unit file with a trailing slash", "--unit-out", f"{unit_out}/"),
+        ]
+        for (label, option, destination), (build_label, build_dir), actions in itertools.product(
+                cases, [("valid build", good), ("broken build", broken)], ({}, {"GITHUB_ACTIONS": "true"})):
+            with self.subTest(label, build=build_label, actions=actions):
+                receipt_out = self.tmp / "rerun-receipt.json"
+                receipt_out.write_text("an earlier receipt")
+                status, stdout, stderr = self.run_construct(
+                    "verify", *self.base_args(), "--build-dir", build_dir, option, destination,
+                    "--receipt-out", receipt_out, env=actions)
+                self.assertEqual(status, 2, stderr + stdout)
+                self.assertIn(option, stderr)
+                self.assertEqual(str(destination) in stderr, not actions)
+                self.assertNotIn(str(destination), stdout + receipt_out.read_text())
+                receipt = json.loads(receipt_out.read_text())
+                self.assertEqual(receipt["status"], "refused")
+                self.assertIn(option, receipt["observations"]["result"])
+                self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+                self.assertEqual(snapshot(), first)
+                self.assertEqual(a_file.read_text(), "kept")
+                self.assertFalse((self.tmp / "absent").exists())
+
+    def test_preflight_dirty_checkout_publisher_failure_and_unsafe_manifest_field(self):
+        # 1. preflight passes on valid inputs and prints public-safe JSON.
+        status, stdout, stderr = self.run_construct("preflight", *self.base_args())
+        self.assertEqual(status, 0, stderr + stdout)
+        summary = json.loads(stdout)
+        self.assertEqual(summary["status"], "preflight-passed")
+        self.assertEqual(summary["candidate_commit"], self.candidate)
+        self.assertEqual(list(self.publisher.public_findings(summary)), [])
+
+        # 2. verify fails closed (status=fail, exit 3, no unit written) if publish.py check fails.
+        build_dir = self.build_dir_for(self.two_route_unit, "build-pub-fail")
+        unit_out = self.tmp / "pub-fail-unit.tar"
+        receipt_out = self.tmp / "pub-fail-receipt.json"
+        with unittest.mock.patch.object(
+                self.construct_module, "RUN_PUBLISHER_CHECK",
+                side_effect=self.construct_module.BuildFailure("publisher check failed", stage="publisher_check")):
+            status, _, stderr = self.run_construct(
+                "verify", *self.base_args(), "--build-dir", build_dir,
+                "--unit-out", unit_out, "--receipt-out", receipt_out)
+        self.assertEqual(status, 3, stderr)
+        self.assertFalse(unit_out.exists())
+        receipt = json.loads(receipt_out.read_text())
+        self.assertEqual(receipt["status"], "fail")
+        self.assertEqual(receipt["observations"]["stage"], "publisher_check")
+        self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+
+        # 3. verify fails closed if a manifest value copied into observations fails public_findings.
+        unsafe_obs = lambda manifest, outputs, pre: {"host_tool": "/usr/local/private/cc"}
+        unsafe_unit = self.tmp / "unsafe-obs-unit.tar"
+        unsafe_receipt = self.tmp / "unsafe-obs-receipt.json"
+        with unittest.mock.patch.object(self.construct_module, "build_pass_observations", unsafe_obs):
+            status, _, stderr = self.run_construct(
+                "verify", *self.base_args(), "--build-dir", build_dir,
+                "--unit-out", unsafe_unit, "--receipt-out", unsafe_receipt)
+        self.assertEqual(status, 3, stderr)
+        self.assertFalse(unsafe_unit.exists())
+        self.assertNotIn("/usr/local/private/cc", unsafe_receipt.read_text())
+        receipt = json.loads(unsafe_receipt.read_text())
+        self.assertEqual(receipt["status"], "fail")
+        self.assertEqual(receipt["observations"]["stage"], "public_safety")
+        self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+
+        # 4. Dirty construct.py refuses both preflight and verify without writing a unit.
+        original = self.construct_path.read_bytes()
+        self.addCleanup(self.construct_path.write_bytes, original)
+        self.construct_path.write_bytes(original + b"\n# dirty\n")
+        status, _, stderr = self.run_construct("preflight", *self.base_args())
+        self.assertEqual(status, 2, stderr)
+        self.assertIn("differs from revision", stderr)
+        dirty_unit = self.tmp / "dirty-unit.tar"
+        dirty_receipt = self.tmp / "dirty-receipt.json"
+        status, _, stderr = self.run_construct(
+            "verify", *self.base_args(), "--build-dir", build_dir,
+            "--unit-out", dirty_unit, "--receipt-out", dirty_receipt)
+        self.assertEqual(status, 2, stderr)
+        self.assertFalse(dirty_unit.exists())
+        receipt = json.loads(dirty_receipt.read_text())
+        self.assertEqual(receipt["status"], "refused")
+        self.assertEqual(receipt["procedure_revision"], "unknown")
+        self.assertEqual(list(self.publisher.public_findings(receipt)), [])
+
+
+class ConstructWorkflowTest(unittest.TestCase):
+    WORKFLOW = "fork-release-construct.yml"
+    INPUTS = {
+        "candidate_commit",
+        "full_version",
+        "records_commit",
+        "allocation_receipt_sha256",
+        "baseline_sha256",
+        "publication_state_sha256",
+        "latest_observation_sha256",
+        "source_review_ref",
+    }
+
+    def text(self):
+        return (WORKFLOWS / self.WORKFLOW).read_text()
+
+    def test_the_construction_workflow_enforces_guards_permissions_and_pins(self):
+        text = self.text()
+        guard = "github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'"
+        on = text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", on), ["workflow_dispatch"])
+        self.assertRegex(text, r"(?m)^permissions: \{\}$")
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("pull_request", text)
+        self.assertNotRegex(text, r"(?m):\s*write\b", "construct workflow must grant no write GITHUB_TOKEN scope")
+
+        blocks = jobs(text)
+        self.assertEqual(set(blocks), {"preflight", "build", "verify"})
+        self.assertNotIn("observe-state", blocks)
+
+        expected_perms = {
+            "preflight": {"contents": "read"},
+            "build": {"contents": "read"},
+            "verify": {"contents": "read", "actions": "read"},
+        }
+        for job, block in blocks.items():
+            permissions = job_permissions(block)
+            self.assertEqual(permissions, expected_perms[job], job)
+            self.assertIn(guard, " ".join(block.split()), f"{job} lacks the repository and main guard")
+            self.assertIn("bash .agents/fork-release/construct-in-actions.sh", block, job)
+            self.assertNotIn("GITHUB_TOKEN:", block, f"{job} must not pass GITHUB_TOKEN")
+            self.assertNotIn("GH_TOKEN:", block, f"{job} must not pass GH_TOKEN")
+            self.assertIn("fetch-depth: 0", block, job)
+
+        self.assertIn("construct-in-actions.sh preflight", blocks["preflight"])
+
+        build_block = blocks["build"]
+        self.assertRegex(build_block, r"\n    needs: preflight\n")
+        self.assertRegex(build_block, r"\n    runs-on: ubuntu-24\.04\n")
+        self.assertIn("construct-in-actions.sh build", build_block)
+        self.assertNotIn("rust-cache", build_block)
+        self.assertNotIn("actions/cache", build_block)
+        self.assertNotIn("apt-get", build_block)
+        self.assertRegex(build_block, r"(?m)name: fork-release-build-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}$")
+        self.assertRegex(build_block, r"(?m)path: \$\{\{ runner\.temp \}\}/fork-release-construct/build/\n"
+                                      r" +retention-days: 1\n"
+                                      r" +if-no-files-found: error$")
+
+        verify_block = blocks["verify"]
+        self.assertRegex(verify_block, r"\n    needs: build\n")
+        self.assertIn("construct-in-actions.sh verify", verify_block)
+        self.assertIn("actions/download-artifact@", verify_block)
+        self.assertRegex(verify_block, r"(?m)name: fork-release-unit\n"
+                                       r" +path: \$\{\{ runner\.temp \}\}/fork-release-construct/unit/\n"
+                                       r" +if-no-files-found: error$")
+        self.assertRegex(verify_block, r"(?m)if: failure\(\)\n"
+                                       r" +uses: actions/upload-artifact@[0-9a-f]{40}.*\n"
+                                       r" +with:\n"
+                                       r" +name: fork-release-construction-receipt-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}\n"
+                                       r" +path: \$\{\{ runner\.temp \}\}/fork-release-construct/receipt/\n"
+                                       r" +if-no-files-found: ignore$")
+
+        for line in text.splitlines():
+            if "uses:" in line:
+                self.assertRegex(line, r"uses: [\w./-]+@[0-9a-f]{40}( |$)")
+        self.assertEqual(text.count("actions/checkout@"), 3)
+        self.assertEqual(text.count("actions/checkout@"), text.count("persist-credentials: false"))
+
+        # Parse the YAML when PyYAML is available to confirm structural validity.
+        try:
+            import yaml  # type: ignore[import-not-found]
+        except ImportError:
+            return
+        parsed = yaml.safe_load(text)
+        # PyYAML parses unquoted `on:` as boolean True.
+        triggers = parsed.get("on", parsed.get(True))
+        self.assertEqual(list(triggers), ["workflow_dispatch"])
+        self.assertEqual(parsed["permissions"], {})
+        self.assertEqual(set(parsed["jobs"]), {"preflight", "build", "verify"})
+        self.assertEqual(parsed["jobs"]["build"]["permissions"], {"contents": "read"})
+        self.assertEqual(parsed["jobs"]["build"]["runs-on"], "ubuntu-24.04")
+
+    def test_construction_inputs_are_public_safe_and_reach_scripts_only_through_env(self):
+        text = self.text()
+        inputs = text.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(set(re.findall(r"(?m)^      ([a-z0-9_]+):$", inputs)), self.INPUTS)
+        self.assertNotRegex(inputs.lower(), r"base64|receipts:|token|account|path")
+        for match in re.finditer(r"\$\{\{ *inputs\.([a-z0-9_]+) *\}\}", text):
+            self.assertIn(match.group(1), self.INPUTS)
+            line = text[text.rfind("\n", 0, match.start()) + 1:text.find("\n", match.end())]
+            self.assertRegex(line, r"^ +[A-Z0-9_]+:\s", line)
+        script = (ROOT / ".agents/fork-release/construct-in-actions.sh").read_text()
+        for name in (
+            "CANDIDATE_COMMIT", "FULL_VERSION", "RECORDS_COMMIT",
+            "ALLOCATION_RECEIPT_SHA256", "BASELINE_SHA256",
+            "PUBLICATION_STATE_SHA256", "LATEST_OBSERVATION_SHA256", "SOURCE_REVIEW_REF",
+        ):
+            self.assertRegex(script, rf"\${{?{name}\b", f"the script must check {name}")
+        self.assertNotIn("set -x", script)
+        self.assertNotIn("eval", script)
+        work = re.search(r'(?m)^work="\$RUNNER_TEMP/([^"]+)"$', script).group(1)
+        self.assertEqual(work, "fork-release-construct")
+        self.assertIn('--output-dir "$work/build"', script)
+        self.assertIn('--build-dir "$work/in"', script)
+        self.assertIn('--artifact-dir "$work/unit"', script)
+        self.assertIn('--receipt-out "$work/receipt/construction-receipt.json"', script)
+
+    def fake_construct_runner(self, tmp):
+        (tmp / "bin").mkdir()
+        git_calls = tmp / "git-calls"
+        py_argv = tmp / "python-argv"
+        git_stub = tmp / "bin" / "git"
+        git_stub.write_text(f'#!/bin/sh\necho "$*" >> "{git_calls}"\nexit 0\n')
+        py_stub = tmp / "bin" / "python3"
+        py_stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{py_argv}"\nexit 0\n')
+        for fake in (git_stub, py_stub):
+            fake.chmod(0o755)
+        base = {
+            "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp),
+            "CANDIDATE_COMMIT": "1" * 40,
+            "FULL_VERSION": REAL,
+            "RECORDS_COMMIT": "2" * 40,
+            "ALLOCATION_RECEIPT_SHA256": "a" * 64,
+            "BASELINE_SHA256": "b" * 64,
+            "PUBLICATION_STATE_SHA256": "c" * 64,
+            "LATEST_OBSERVATION_SHA256": "",
+            "SOURCE_REVIEW_REF": "pull/105",
+        }
+        return base, git_calls, py_argv
+
+    def test_construct_wrapper_refuses_malformed_inputs_before_any_git_call(self):
+        script = ROOT / ".agents/fork-release/construct-in-actions.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            base, git_calls, py_argv = self.fake_construct_runner(Path(tmp))
+            refused = [
+                ("missing mode", "", {}, "usage: construct-in-actions.sh preflight|build|verify"),
+                ("bad mode", "stage", {}, "usage: construct-in-actions.sh preflight|build|verify"),
+                ("short candidate", "preflight", {"CANDIDATE_COMMIT": "1" * 39},
+                 "candidate_commit must be a 40-character lowercase commit ID"),
+                ("uppercase candidate", "preflight", {"CANDIDATE_COMMIT": "A" * 40},
+                 "candidate_commit must be a 40-character lowercase commit ID"),
+                ("synthetic version", "preflight", {"FULL_VERSION": builder_tests.SYNTHETIC},
+                 "full_version must be a non-synthetic release version"),
+                ("bad version", "preflight", {"FULL_VERSION": "v0.7.11"},
+                 "full_version must be a non-synthetic release version"),
+                ("bad records_commit", "preflight", {"RECORDS_COMMIT": "not-a-sha"},
+                 "records_commit must be a 40-character lowercase commit ID"),
+                ("short allocation digest", "preflight", {"ALLOCATION_RECEIPT_SHA256": "a" * 63},
+                 "allocation_receipt_sha256 must be a SHA-256 digest"),
+                ("uppercase baseline digest", "preflight", {"BASELINE_SHA256": "B" * 64},
+                 "baseline_sha256 must be a SHA-256 digest"),
+                ("newline publication state digest", "preflight", {"PUBLICATION_STATE_SHA256": "c" * 64 + "\n"},
+                 "publication_state_sha256 must be a SHA-256 digest"),
+                ("bad latest digest", "preflight", {"LATEST_OBSERVATION_SHA256": "d" * 63},
+                 "latest_observation_sha256 must be empty or a SHA-256 digest"),
+                ("empty source_review_ref", "preflight", {"SOURCE_REVIEW_REF": ""},
+                 "source_review_ref must be a public-safe review reference"),
+                ("host path review ref", "preflight", {"SOURCE_REVIEW_REF": "/etc/passwd"},
+                 "source_review_ref must be a public-safe review reference"),
+                ("external URL review ref", "preflight", {"SOURCE_REVIEW_REF": "https://example.com/pull/1"},
+                 "source_review_ref must be a public-safe review reference"),
+                ("repo URL with query review ref", "preflight",
+                 {"SOURCE_REVIEW_REF": f"https://github.com/{OWNER_REPO}/pull/1?x=1"},
+                 "source_review_ref must be a public-safe review reference"),
+                ("email review ref", "preflight", {"SOURCE_REVIEW_REF": "user@example.com"},
+                 "source_review_ref must be a public-safe review reference"),
+                ("tab review ref", "preflight", {"SOURCE_REVIEW_REF": "pull/1\t2"},
+                 "source_review_ref must be a public-safe review reference"),
+                ("missing RUNNER_TEMP", "preflight", {"RUNNER_TEMP": ""}, "RUNNER_TEMP must be set"),
+            ]
+            for label, mode, override, message in refused:
+                with self.subTest(label):
+                    git_calls.unlink(missing_ok=True)
+                    py_argv.unlink(missing_ok=True)
+                    argv = ["bash", str(script)] + ([mode] if mode else [])
+                    result = subprocess.run(argv, env=base | override, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(git_calls.exists(), "refusal must occur before git fetch")
+                    self.assertFalse(py_argv.exists(), "refusal must occur before python3")
+
+            names = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.split()
+            utf8 = next((name for name in names if name.lower().replace("-", "") == "en_us.utf8"), None)
+            if utf8 is not None:
+                git_calls.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["bash", str(script), "preflight"],
+                    env=base | {"LC_ALL": utf8, "SOURCE_REVIEW_REF": "pull/\uff11\uff10\uff15"},
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertFalse(git_calls.exists())
+
+    def test_construct_wrapper_forwards_inputs_and_fetches_release_records(self):
+        script = ROOT / ".agents/fork-release/construct-in-actions.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            base, git_calls, py_argv = self.fake_construct_runner(Path(tmp))
+            work = Path(tmp) / "fork-release-construct"
+            producer = str(script.parent / "construct.py")
+            common = [
+                "--candidate", "1" * 40,
+                "--full-version", REAL,
+                "--records-ref", "refs/remotes/origin/release-records",
+                "--records-commit", "2" * 40,
+                "--allocation-receipt-sha256", "a" * 64,
+                "--baseline-sha256", "b" * 64,
+                "--publication-state-sha256", "c" * 64,
+                "--source-review-ref", "pull/105",
+            ]
+            cases = [
+                ("preflight", {}, [producer, "preflight", *common]),
+                ("build", {"LATEST_OBSERVATION_SHA256": "d" * 64},
+                 [producer, "build", *common, "--latest-observation-sha256", "d" * 64,
+                  "--output-dir", f"{work}/build"]),
+                ("verify", {"SOURCE_REVIEW_REF": f"https://github.com/{OWNER_REPO}/pull/105"},
+                 [producer, "verify", *common[:-1], f"https://github.com/{OWNER_REPO}/pull/105",
+                  "--build-dir", f"{work}/in", "--artifact-dir", f"{work}/unit",
+                  "--receipt-out", f"{work}/receipt/construction-receipt.json"]),
+            ]
+            for mode, override, expected in cases:
+                with self.subTest(mode=mode):
+                    git_calls.unlink(missing_ok=True)
+                    py_argv.unlink(missing_ok=True)
+                    result = subprocess.run(["bash", str(script), mode], env=base | override,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        git_calls.read_text().splitlines(),
+                        ["fetch --no-tags --quiet origin refs/heads/release-records:refs/remotes/origin/release-records"],
+                    )
+                    self.assertEqual(py_argv.read_text().splitlines(), expected)
+
+    def test_construct_wrapper_runs_real_preflight_and_verify_against_local_origin(self):
+        with tempfile.TemporaryDirectory(prefix="cul-construct-wrapper-e2e-") as scratch:
+            tmp = Path(scratch)
+            env_git = builder_tests.git_env()
+            seed = tmp / "seed"
+            builder_tests.sh("git", "clone", "--quiet", "--template=", "--no-hardlinks",
+                             str(ROOT), str(seed), env=env_git)
+            target = seed / ".agents/fork-release"
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.copytree(ROOT / ".agents/fork-release", target, ignore=shutil.ignore_patterns("__pycache__"))
+            builder_tests.apply_version(seed, REAL)
+            # `-B` also works from a detached HEAD, which a clone of a pull request checkout has.
+            builder_tests.sh("git", "-C", seed, "checkout", "--quiet", "-B", "main", env=env_git)
+            candidate = builder_tests.commit_all(seed, f"fixture: {REAL} on main")
+
+            baseline = builder_tests.baseline_record(tmp, seed, candidate)
+            allocation = builder_tests.allocation_receipt(tmp / "allocation.json", candidate, baseline)
+            pub_state = builder_tests.publication_state_record(tmp / "pub-state.json")
+            records_files = {
+                "baseline.json": baseline.read_bytes(),
+                "allocation.json": allocation.read_bytes(),
+                "publication-state.json": pub_state.read_bytes(),
+            }
+            records_commit = commit_records_branch(seed, "refs/heads/release-records", records_files)
+            digests = {name: sha256(body) for name, body in records_files.items()}
+
+            origin = tmp / "origin.git"
+            builder_tests.sh("git", "clone", "--quiet", "--bare", "--template=", str(seed), str(origin), env=env_git)
+            checkout = tmp / "checkout"
+            builder_tests.sh("git", "clone", "--quiet", "--template=", "--branch", "main", "--single-branch",
+                             str(origin), str(checkout), env=env_git)
+
+            # Build a stub unit from the checkout and place first-unit.tar + second-unit.tar in $work/in.
+            builder = builder_tests.load_builder(checkout / ".agents/fork-release")
+            builder_tests.stub_builder(builder, reported=lambda command: REAL)
+            unit_dir = tmp / "unit"
+            rc = builder_tests.construct(builder, checkout, candidate, REAL, baseline, unit_dir,
+                                         "--allocation-receipt", str(allocation),
+                                         "--publication-state", str(pub_state))
+            self.assertEqual(rc, 0)
+            runner_temp = tmp / "runner-temp"
+            build_in = runner_temp / "fork-release-construct/in"
+            build_in.mkdir(parents=True)
+            pack_unit_tar(unit_dir, build_in / "first-unit.tar")
+            pack_unit_tar(unit_dir, build_in / "second-unit.tar")
+
+            wrapper = checkout / ".agents/fork-release/construct-in-actions.sh"
+            run_env = case_environment(os.environ) | {
+                "RUNNER_TEMP": str(runner_temp),
+                "CANDIDATE_COMMIT": candidate,
+                "FULL_VERSION": REAL,
+                "RECORDS_COMMIT": records_commit,
+                "ALLOCATION_RECEIPT_SHA256": digests["allocation.json"],
+                "BASELINE_SHA256": digests["baseline.json"],
+                "PUBLICATION_STATE_SHA256": digests["publication-state.json"],
+                "LATEST_OBSERVATION_SHA256": "",
+                "SOURCE_REVIEW_REF": "pull/105",
+            }
+            pre = subprocess.run(["bash", str(wrapper), "preflight"], cwd=checkout, env=run_env,
+                                 capture_output=True, text=True)
+            self.assertEqual(pre.returncode, 0, pre.stderr + pre.stdout)
+            self.assertEqual(json.loads(pre.stdout)["status"], "preflight-passed")
+
+            ver = subprocess.run(["bash", str(wrapper), "verify"], cwd=checkout, env=run_env,
+                                 capture_output=True, text=True)
+            self.assertEqual(ver.returncode, 0, ver.stderr + ver.stdout)
+            summary = json.loads(ver.stdout)
+            self.assertEqual(summary["status"], "pass")
+            unit_out_dir = runner_temp / "fork-release-construct/unit"
+            self.assertEqual(sorted(p.name for p in unit_out_dir.iterdir()),
+                             ["construction-receipt.json", "release-unit.tar"])
+            # The docs send the operator to these printed digests, not to the downloaded artifact.
+            with tarfile.open(unit_out_dir / "release-unit.tar", "r:") as tar:
+                manifest_bytes = tar.extractfile("release-manifest.json").read()
+            self.assertEqual(summary["manifest_sha256"], sha256(manifest_bytes))
+            self.assertEqual(summary["receipt_sha256"],
+                             sha256((unit_out_dir / "construction-receipt.json").read_bytes()))
+            receipt = json.loads((unit_out_dir / "construction-receipt.json").read_text())
+            self.assertEqual(receipt["status"], "pass")
+
+            # Hand the emitted fork-release-unit artifact straight into run-in-actions.sh check.
+            pub_bin = tmp / "pub-bin"
+            pub_bin.mkdir()
+            gh = pub_bin / "gh"
+            gh.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1 $2" = "run download" ]; then\n'
+                '  while [ "$#" -gt 0 ]; do [ "$1" = --dir ] && dir=$2; shift; done\n'
+                '  mkdir -p "$dir"\n'
+                f'  cp "{unit_out_dir}/release-unit.tar" "{unit_out_dir}/construction-receipt.json" "$dir/"\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            gh.chmod(0o755)
+            pub_wrapper = checkout / ".agents/fork-release/run-in-actions.sh"
+            pub_env = case_environment(os.environ) | {
+                "PATH": f"{pub_bin}:{os.environ['PATH']}",
+                "RUNNER_TEMP": str(tmp / "pub-runner-temp"),
+                "GITHUB_REPOSITORY": OWNER_REPO,
+                "STEP": "stage",
+                "UNIT_RUN_ID": "99",
+                "UNIT_ARTIFACT": "fork-release-unit",
+                "MANIFEST_SHA256": receipt["manifest_sha256"],
+                "RECEIPT_SHA256": sha256((unit_out_dir / "construction-receipt.json").read_bytes()),
+                "RECEIPT_RUNS": "",
+            }
+            handoff = subprocess.run(["bash", str(pub_wrapper), "check"], cwd=checkout, env=pub_env,
+                                     capture_output=True, text=True)
+            self.assertEqual(handoff.returncode, 0, handoff.stderr + handoff.stdout)
+            self.assertEqual(json.loads(handoff.stdout)["status"], "valid")
 
 
 class DocumentationTest(unittest.TestCase):
@@ -8751,6 +9932,23 @@ class DocumentationTest(unittest.TestCase):
         for command in dispatch:
             fields = set(re.findall(r"-f ([a-z0-9_]+)=", command))
             self.assertLessEqual(fields, WorkflowTest.INPUTS, command)
+
+    def test_documented_construction_invocations_parse(self):
+        construct = load_module(ROOT / ".agents/fork-release/construct.py", "doc_construct")
+        text = (ROOT / "docs/agents/release-unit.md").read_text()
+        commands = re.findall(r"python3 \.agents/fork-release/construct\.py ((?:[^\n\\]|\\\n)+)", text)
+        self.assertEqual({command.split()[0] for command in commands}, {"preflight", "build", "verify"}, commands)
+        for command in commands:
+            words = re.sub(r"<[^>]+>", "x", command.replace("\\\n", " ")).split()
+            with self.subTest(command), contextlib.redirect_stderr(io.StringIO()):
+                construct.build_parser().parse_args(words)
+        dispatch = re.findall(r"gh workflow run fork-release-construct\.yml((?:[^\n\\]|\\\n)+)", text)
+        self.assertTrue(dispatch)
+        for command in dispatch:
+            fields = set(re.findall(r"-f ([a-z0-9_]+)=", command))
+            self.assertLessEqual(fields, ConstructWorkflowTest.INPUTS, command)
+            required = ConstructWorkflowTest.INPUTS - {"latest_observation_sha256"}
+            self.assertTrue(required.issubset(fields), command)
 
 
 if __name__ == "__main__":

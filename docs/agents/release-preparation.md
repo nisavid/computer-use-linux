@@ -140,10 +140,10 @@ changed unexposed content needs renewed construction/review evidence. Until
 the builder can bind an existing tag or draft (#69), it refuses real
 construction unless a passing publication-state record shows that neither the
 version's tag nor any release of it, draft included, exists: otherwise its
-manifest would omit their identities. The builder trusts that record, which its
-supplier must observe just before construction with access that lists drafts;
-the publisher's `observe --publication-state` prints it. See the
-[release-unit interfaces](release-unit.md).
+manifest would omit their identities. The builder trusts that record; see
+[Construction workflow and receipt](release-unit.md#construction-workflow-and-receipt)
+in the [release-unit interfaces](release-unit.md) for how it is currently
+supplied.
 
 ## Construct and qualify one release unit
 
@@ -166,22 +166,32 @@ the publisher's `observe --publication-state` prints it. See the
    and native evidence to the actual source and runtime digest. Method tests,
    a successful API response, or prior-candidate observations retain their scope.
 
-The builder described in `release-unit.md` covers part of these steps. One
-`construct` run builds the runtime and records its locked inputs, packages the
-declared installation packages (omitting the account ZIP when only `catalog`
-is declared), binds them in a manifest, and validates that manifest and every
-output before writing it. `validate` repeats the manifest checks and,
-with `--outputs`, the output checks for a consumer. It proves only internal
-consistency and agreement of the outputs with the manifest it is given; a
-consumer compares its printed `manifest_sha256` with a digest held apart from
-the directory being validated (a copy retained from construction and kept
-outside that directory, or the digest recorded in review) before relying on the
-verdict. The `release-manifest.json.sha256` file inside that directory is not
-an independent anchor. Neither command produces reproducibility, refusal/cache,
-or contained-start evidence for a unit;
-`release-unit.md` gives the two-construction reproduction procedure and states
-which contained-start evidence is maintained. Construction and qualification
-consume the interfaces; neither operation allocates or publishes by itself.
+The builder and construction workflow described in `release-unit.md` implement
+unit construction, two-build reproduction, builder validation, and the
+public-safe construction receipt. One `build.py construct` run builds the
+runtime and records its locked inputs, packages the declared installation
+packages (omitting the account ZIP when only `catalog` is declared), binds them
+in a manifest, and validates that manifest and every output before writing it.
+`build.py validate` repeats the manifest checks and, with `--outputs`, the
+output checks for a consumer. It proves only internal consistency and agreement
+of the outputs with the manifest it is given; a consumer compares its printed
+`manifest_sha256` with a digest held apart from the directory being validated
+(a copy retained from construction and kept outside that directory, or the
+digest recorded in review) before relying on the verdict. The
+`release-manifest.json.sha256` file inside that directory is not an independent
+anchor. `.github/workflows/fork-release-construct.yml` runs the maintained
+construction workflow and uploads `fork-release-unit` (`release-unit.tar` plus
+`construction-receipt.json`); see
+[Construction workflow and receipt](release-unit.md#construction-workflow-and-receipt)
+for its jobs, trust boundary, input-record ref, and current limitations.
+Post-build manifest review of `manifest_sha256` and `construction-receipt.json`
+remains required before `stage`, with both digests taken from the `verify` job's
+log, as that section describes. Neither `build.py` nor
+`fork-release-construct.yml` produces refusal/cache, contained-start, native,
+route, or public-download qualification evidence for a supplied unit;
+`release-unit.md` states which contained-start evidence is maintained.
+Construction and qualification consume the interfaces; neither operation
+allocates or publishes by itself.
 
 ## Stage, publish, and promote
 

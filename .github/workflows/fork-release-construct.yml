@@ -1,0 +1,149 @@
+name: fork release construct
+
+# Fork-local. Constructs and verifies one KDE Wayland x86_64 release unit on
+# reviewed commits on main with no write GITHUB_TOKEN scope anywhere, and
+# uploads artifact `fork-release-unit` containing uncompressed
+# `release-unit.tar` plus `construction-receipt.json` for
+# fork-release-publish.yml.
+#
+# See docs/agents/release-unit.md (Construction workflow and receipt).
+#
+# The repository is public, so inputs, logs, and artifacts carry only
+# public-safe values: versions, commit IDs, digests, and review references.
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_commit:
+        description: Full 40-hex commit ID on main to construct
+        required: true
+      full_version:
+        description: Allocated non-synthetic full version (for example 0.7.11+from.0.7.10)
+        required: true
+      records_commit:
+        description: Full 40-hex commit ID on release-records holding the input records
+        required: true
+      allocation_receipt_sha256:
+        description: SHA-256 digest of the passing allocation receipt in records_commit
+        required: true
+      baseline_sha256:
+        description: SHA-256 digest of the incorporated-baseline record in records_commit
+        required: true
+      publication_state_sha256:
+        description: SHA-256 digest of the passing publication-state record in records_commit
+        required: true
+      latest_observation_sha256:
+        description: Optional SHA-256 digest of a retained latest-observation record in records_commit
+        required: false
+        default: ''
+      source_review_ref:
+        description: Public-safe review reference (this repository's pull, issue, or commit, or a sha256 digest)
+        required: true
+
+permissions: {}
+
+jobs:
+  preflight:
+    name: validate construction inputs and records
+    if: github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out main, candidate history, and release-records
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: validate inputs, candidate, and release-records
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          FULL_VERSION: ${{ inputs.full_version }}
+          RECORDS_COMMIT: ${{ inputs.records_commit }}
+          ALLOCATION_RECEIPT_SHA256: ${{ inputs.allocation_receipt_sha256 }}
+          BASELINE_SHA256: ${{ inputs.baseline_sha256 }}
+          PUBLICATION_STATE_SHA256: ${{ inputs.publication_state_sha256 }}
+          LATEST_OBSERVATION_SHA256: ${{ inputs.latest_observation_sha256 }}
+          SOURCE_REVIEW_REF: ${{ inputs.source_review_ref }}
+        run: bash .agents/fork-release/construct-in-actions.sh preflight
+
+  build:
+    name: construct twice and check byte parity
+    needs: preflight
+    if: github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read # check out main, candidate history, and release-records
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: install pinned Rust toolchain
+        run: |
+          toolchain=$(python3 -c 'import json; print(json.load(open(".agents/fork-release/inputs.json"))["rust_toolchain"])')
+          target=$(python3 -c 'import json; print(json.load(open(".agents/fork-release/inputs.json"))["target"])')
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update --target "$target"
+      - name: build the release unit twice and check byte equality
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          FULL_VERSION: ${{ inputs.full_version }}
+          RECORDS_COMMIT: ${{ inputs.records_commit }}
+          ALLOCATION_RECEIPT_SHA256: ${{ inputs.allocation_receipt_sha256 }}
+          BASELINE_SHA256: ${{ inputs.baseline_sha256 }}
+          PUBLICATION_STATE_SHA256: ${{ inputs.publication_state_sha256 }}
+          LATEST_OBSERVATION_SHA256: ${{ inputs.latest_observation_sha256 }}
+          SOURCE_REVIEW_REF: ${{ inputs.source_review_ref }}
+        run: bash .agents/fork-release/construct-in-actions.sh build
+      - name: hand build outputs to verify
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fork-release-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fork-release-construct/build/
+          retention-days: 1
+          if-no-files-found: error
+
+  verify:
+    name: verify build outputs and write construction receipt
+    needs: build
+    if: github.repository == 'nisavid/computer-use-linux' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out main, candidate history, and release-records
+      actions: read # download the build job's outputs artifact
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: download build outputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: fork-release-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fork-release-construct/in
+      - name: verify outputs, write receipt, and self-check with publisher
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          FULL_VERSION: ${{ inputs.full_version }}
+          RECORDS_COMMIT: ${{ inputs.records_commit }}
+          ALLOCATION_RECEIPT_SHA256: ${{ inputs.allocation_receipt_sha256 }}
+          BASELINE_SHA256: ${{ inputs.baseline_sha256 }}
+          PUBLICATION_STATE_SHA256: ${{ inputs.publication_state_sha256 }}
+          LATEST_OBSERVATION_SHA256: ${{ inputs.latest_observation_sha256 }}
+          SOURCE_REVIEW_REF: ${{ inputs.source_review_ref }}
+        run: bash .agents/fork-release/construct-in-actions.sh verify
+      - name: upload the verified release unit and construction receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fork-release-unit
+          path: ${{ runner.temp }}/fork-release-construct/unit/
+          if-no-files-found: error
+      - name: preserve the construction receipt on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fork-release-construction-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fork-release-construct/receipt/
+          if-no-files-found: ignore
