@@ -9,6 +9,7 @@ or writes a real release, tag, asset, or ref.
 """
 
 import ast
+import base64
 import contextlib
 import copy
 import email.message
@@ -8898,6 +8899,33 @@ def commit_records_branch(repo, ref, files):
         return commit
 
 
+# Ordinary upstream release notes: line breaks, an upstream URL, non-ASCII text, and more than 1,000 characters.
+UPSTREAM_NOTES = (
+    "## Fixture upstream notes\r\n\r\n"
+    "- Fixed input \u2013 see https://github.com/agent-sh/computer-use-linux/pull/1?x=1#top\n"
+    + "- Another fixture change line\n" * 50
+)
+
+
+def resolver_observation(destination, notes):
+    """Write the latest-observation record that `upstream-release-input.py` resolves and retains; only its GitHub and
+    Git reads are stubbed."""
+    resolver = load_module(ROOT / ".agents/upstream-release-input.py", "construct_test_resolver")
+    tag_object, commit = "a" * 40, "b" * 40
+    release = {"id": 72, "tag_name": "v0.7.72", "draft": False, "prerelease": False,
+               "published_at": "2026-12-17T00:00:00Z", "body": notes}
+    api = {"releases/latest": release,
+           "git/ref/tags/v0.7.72": {"ref": "refs/tags/v0.7.72", "object": {"sha": tag_object, "type": "tag"}}}
+    git = {("rev-parse", "--verify", "FETCH_HEAD^{object}"): tag_object.encode(),
+           ("cat-file", "-t", tag_object): b"tag",
+           ("rev-parse", "--verify", f"{tag_object}^{{commit}}"): commit.encode(),
+           ("cat-file", "blob", f"{commit}:Cargo.toml"): b'[package]\nversion = "0.7.72"\n'}
+    resolver.api = lambda repo, endpoint: api[endpoint]
+    resolver.git = lambda *args: git[args]
+    selected = base64.b64encode(json.dumps(release).encode())
+    resolver.retain(resolver.resolve("agent-sh/computer-use-linux", "v0.7.72", commit, selected), Path(destination))
+
+
 class ConstructReceiptTest(unittest.TestCase):
     """Construction helper and receipt producer: preflight, build, verify, public safety, and statuses."""
 
@@ -8926,12 +8954,7 @@ class ConstructReceiptTest(unittest.TestCase):
             directory / "catalog-allocation.json", cls.candidate, cls.baseline_path, routes={"catalog": catalog_route})
         cls.pub_state_path = builder_tests.publication_state_record(directory / "publication-state.json")
         cls.latest_path = directory / "latest-observation.json"
-        cls.latest_path.write_text(json.dumps({
-            "schema": "computer-use-linux/upstream-release-input/v1",
-            "upstream_repository": "agent-sh/computer-use-linux",
-            "version": "0.7.72",
-            "observed_at": "2026-12-17T00:00:00Z",
-        }, indent=2) + "\n")
+        resolver_observation(cls.latest_path, UPSTREAM_NOTES)
 
         cls.records_ref = "refs/heads/release-records"
         cls.records_files = {
@@ -9226,6 +9249,66 @@ class ConstructReceiptTest(unittest.TestCase):
                 if secret_text:
                     self.assertNotIn(secret_text, receipt_out.read_text())
                     self.assertNotIn(secret_text, stderr)
+
+    def test_the_resolvers_latest_observation_is_accepted_with_its_exact_release_notes(self):
+        record = json.loads(self.records_files["latest-observation.json"])
+        self.assertEqual(record["release"]["body"], UPSTREAM_NOTES)
+        self.assertEqual({where for where, _ in self.publisher.public_findings(record)}, {"$.release.body"})
+        digest = self.digests["latest-observation.json"]
+
+        status, stdout, stderr = self.run_construct("preflight", *self.base_args())
+        self.assertEqual(status, 0, stderr + stdout)
+        printed = stdout + stderr
+
+        receipt_out = self.tmp / "receipt.json"
+        status, stdout, stderr = self.run_construct(
+            "verify", *self.base_args(), "--build-dir", self.build_dir_for(self.two_route_unit),
+            "--receipt-out", receipt_out)
+        self.assertEqual(status, 0, stderr + stdout)
+        self.assertEqual(self.two_route_manifest["latest_observation_sha256"], digest)
+        receipt = json.loads(receipt_out.read_text())
+        self.assertEqual(receipt["observations"]["source_and_build"]["latest_observation_sha256"], digest)
+        self.assertEqual([entry["sha256"] for entry in receipt["evidence"] if entry["role"] == "latest_observation"],
+                         [digest])
+        printed += stdout + stderr + receipt_out.read_text()
+        for line in ("Fixture upstream notes", "see https://github.com/agent-sh", "Another fixture change line"):
+            self.assertIn(line, UPSTREAM_NOTES)
+            self.assertNotIn(line, printed)
+
+    def test_only_the_release_notes_of_a_resolver_record_skip_the_public_safety_check(self):
+        secret = "/home/private/secret.txt"
+        observation = json.loads(self.records_files["latest-observation.json"])
+        baseline = json.loads(self.records_files["baseline.json"])
+        allocation = json.loads(self.records_files["allocation.json"])
+        release = observation["release"]
+        latest, base, alloc = "--latest-observation-sha256", "--baseline-sha256", "--allocation-receipt-sha256"
+        cases = [
+            ("another release field", latest, {**observation, "release": {**release, "tag": secret}}),
+            ("an extra release key", latest, {**observation, "release": {**release, secret: True}}),
+            ("a top-level value", latest, {**observation, "note": secret}),
+            ("a body outside the release", latest, {**observation, "body": secret}),
+            ("a body that is not a string", latest, {**observation, "release": {**release, "body": [secret]}}),
+            ("a release that is not an object", latest, {**observation, "release": [{"body": secret}]}),
+            ("another schema", latest,
+             {"schema": "computer-use-linux/upstream-release-input/v2", "release": {"body": secret}}),
+            ("no schema", latest, {"release": {"body": secret}}),
+            ("a resolver record as the baseline", base, {**observation, "release": {**release, "body": secret}}),
+            ("baseline diagnostics", base, {**baseline, "diagnostics": f"first line\n{secret}"}),
+            ("an allocation reason", alloc, {**allocation, "observations": {"reason": f"first line\n{secret}"}}),
+        ]
+        files = dict(self.records_files)
+        for index, (_, _, record) in enumerate(cases):
+            files[f"unsafe-{index}.json"] = json.dumps(record).encode()
+        ref = "refs/heads/release-records-unsafe"
+        commit = commit_records_branch(self.repo, ref, files)
+        for index, (label, flag, _) in enumerate(cases):
+            with self.subTest(label):
+                args = self.base_args(records_commit=commit)
+                args[args.index("--records-ref") + 1] = ref
+                args[args.index(flag) + 1] = sha256(files[f"unsafe-{index}.json"])
+                status, stdout, stderr = self.run_construct("preflight", *args)
+                self.assertEqual(status, 2, stderr + stdout)
+                self.assertIn("is not public-safe", stderr)
 
     def test_construction_failure_statuses_on_build_output_defects(self):
         def make_bad_build(name, mutate):

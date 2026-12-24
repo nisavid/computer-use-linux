@@ -460,11 +460,11 @@ pins every action by 40-hex commit SHA, and checks out full history with
    preflight`. `preflight` checks committed procedure files, verifies that
    `candidate_commit` is an ancestor of `main` with matching `.github/workflows`
    files, loads the digest-selected regular `.json` records (at most 256 KiB
-   each) from `records_commit` under `refs/heads/release-records`, checks every
-   input record against `publish.py`'s `public_findings` filter, and runs the
-   builder's candidate, baseline, allocation, and publication-state checks
-   (refusing post-draft construction while any tag or release exists, until
-   #69).
+   each) from `records_commit` under `refs/heads/release-records`, checks the
+   input records with `publish.py`'s `public_findings` filter (see **Input
+   records** below for its one exception), and runs the builder's candidate,
+   baseline, allocation, and publication-state checks (refusing post-draft
+   construction while any tag or release exists, until #69).
 2. `build` (`ubuntu-24.04`, `needs: preflight`, `contents: read`): installs the
    Rust toolchain and target pinned in `.agents/fork-release/inputs.json` via
    `rustup` (without OS upgrades or cache actions) and runs
@@ -512,6 +512,11 @@ Current prerequisites, trust boundary, and unverified assumptions:
   and its shape (the recommended shape for that ruling is an orphan branch, not
   one cut from `main`: otherwise every `main` commit passes the `records_commit`
   ancestry check).
+- The repository owner has not decided whether verbatim upstream release notes
+  may be committed to the public `release-records` branch. That `construct.py`
+  accepts a record holding them (see **Input records** below) does not decide
+  it. `latest_observation_sha256` is optional, so construction does not depend
+  on the decision.
 - An in-workflow `observe-state` job is deferred until the live draft-listing
   check (#108) confirms whether listing draft releases needs `contents: write`.
   Today the operator obtains the publication-state record locally by running
@@ -530,13 +535,25 @@ Current prerequisites, trust boundary, and unverified assumptions:
   job, the 45-minute build limit, and anonymous fetch of `release-records`) are
   unverified until the first run.
 
+**Input records.** A record committed to `release-records` is public, and the
+filter reads it only afterwards: it can refuse to use an unsafe record, not
+prevent its disclosure. It checks every key and value of each record, with one
+exception. In the `latest_observation` record, when `schema` is
+`computer-use-linux/upstream-release-input/v1`, it skips `release.body` if that
+is a string: `docs/testing/upstream-release-input.md` retains the exact upstream
+notes there, and ordinary notes hold line breaks, URLs, and other text that the
+filter refuses. Construction binds only the digest of that record's original
+bytes; the notes reach no manifest, receipt, or log. Write the
+incorporated-baseline record and the allocation receipt public-safe, and keep
+raw commands and diagnostics elsewhere: the filter checks both records in full.
+
 Every construction workflow input is public-safe:
 
 | Input | Value |
 | --- | --- |
 | `candidate_commit` | Full 40-hex commit ID on `main` to build. |
 | `full_version` | Allocated non-synthetic full version. |
-| `records_commit` | Full 40-hex commit ID on `release-records` holding the public-safe JSON input records. |
+| `records_commit` | Full 40-hex commit ID on `release-records` holding the JSON input records. |
 | `allocation_receipt_sha256` | SHA-256 digest of the passing allocation receipt in `records_commit`. |
 | `baseline_sha256` | SHA-256 digest of the incorporated-baseline record in `records_commit`. |
 | `publication_state_sha256` | SHA-256 digest of the passing publication-state record in `records_commit`. |

@@ -163,7 +163,7 @@ kind = "script"
 path = ".agents/fork-release/construct.py"
 domain = "release-preparation"
 portability_hint = "fork-specific"
-notes = "Preflights digest-checked public-safe inputs from release-records, runs build.py construct twice for byte parity, and verifies outputs on a clean VM to emit release-unit.tar and a public-safe construction-receipt.json self-checked with publish.py check."
+notes = "Preflights digest-checked input records from release-records, runs build.py construct twice for byte parity, and verifies outputs on a clean VM to emit release-unit.tar and a public-safe construction-receipt.json self-checked with publish.py check."
 
 [[local_surfaces]]
 kind = "script"

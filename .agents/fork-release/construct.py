@@ -2,7 +2,7 @@
 """Preflight, build, verify, and receipt-produce a computer-use-linux fork release unit.
 
 `preflight` checks dispatch inputs, candidate ancestry on main, workflow-tree
-parity for staging, and digest-selected public-safe input records read from the
+parity for staging, and digest-selected input records read from the
 `release-records` ref (including post-draft refusal while any tag or release
 exists). `build` constructs the release unit twice into separate empty
 directories, checks byte-for-byte parity across all declared outputs, and packs
@@ -64,6 +64,7 @@ EXIT = {"pass": 0, "refused": 2, "fail": 3}
 
 DEFAULT_RECORDS_REF = "refs/remotes/origin/release-records"
 LOGICAL_RECORDS_REF = "refs/heads/release-records"
+UPSTREAM_OBSERVATION_SCHEMA = "computer-use-linux/upstream-release-input/v1"
 CONSTRUCT_WORKFLOW_PATH = ".github/workflows/fork-release-construct.yml"
 CONSTRUCT_WORKFLOW_REF = f"{REPOSITORY}/{CONSTRUCT_WORKFLOW_PATH}@refs/heads/main"
 BUILD_ARCHIVE_NAMES = ("first-unit.tar", "second-unit.tar")
@@ -284,8 +285,19 @@ def check_candidate_on_main_and_workflows(source_repo, candidate, revision):
     return {"dispatched_revision": base, "workflows_tree": cand_tree, "workflows_match": True}
 
 
+def publicly_checked(role, record):
+    """Return the part of an input record that must be public-safe: all of it, except the release notes that
+    `.agents/upstream-release-input.py` retains verbatim in a latest observation. Construction uses only that
+    record's digest, so the notes reach no output."""
+    release = record.get("release")
+    if (role == "latest_observation" and record.get("schema") == UPSTREAM_OBSERVATION_SCHEMA
+            and isinstance(release, dict) and isinstance(release.get("body"), str)):
+        return {**record, "release": {key: value for key, value in release.items() if key != "body"}}
+    return record
+
+
 def load_records_from_ref(source_repo, records_ref, records_commit, needed):
-    """Load digest-selected, public-safe JSON records from `records_commit` under `records_ref`.
+    """Load digest-selected JSON records, checked by `publicly_checked`, from `records_commit` under `records_ref`.
 
     `needed` maps logical role name -> expected 64-hex SHA-256 digest.
     Reads raw Git blobs only (no checkout, no filters, no symlinks).
@@ -337,7 +349,7 @@ def load_records_from_ref(source_repo, records_ref, records_commit, needed):
             refuse(f"input record {role} is not valid UTF-8 JSON without repeated keys",
                    stage="records", detail=str(error))
         require(isinstance(parsed, dict), f"input record {role} must be a JSON object", stage="records")
-        for where, reason in PUBLISH.public_findings(parsed):
+        for where, reason in PUBLISH.public_findings(publicly_checked(role, parsed)):
             refuse(f"input record {role} is not public-safe: {reason}", stage="records", detail=where)
         loaded[role] = (body, parsed)
     return loaded
