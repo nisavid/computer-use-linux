@@ -159,12 +159,61 @@ agent-maintenance and drift-monitoring infrastructure includes:
 
 The fork also carries development dependency integrity enforcement:
 
-- `pi/package-lock.json` supplies six missing child tarball digests and omits
-  the parent's `hasShrinkwrap` reload flag, preserving the locked graph.
+- `pi/package-lock.json` supplies six missing `@earendil-works/pi-*` child
+  tarball digests and omits `@earendil-works/pi-coding-agent`'s
+  `hasShrinkwrap` reload flag. The locked graph no longer matches
+  `@earendil-works/pi-coding-agent` 0.84.4's published `npm-shrinkwrap.json`:
+  the security dependency bumps below update four nested packages
+  (`cross-spawn`, `brace-expansion`, `protobufjs`, `undici`) and remove the
+  nested `@aws-sdk/xml-builder` 3.972.24 subtree.
 - `scripts/check_npm_lockfile_integrity.mjs` and its npm regression test run
   before the Pi CI job installs dependencies.
 - `CONTRIBUTING.md` records the Pi installation checks and lock regeneration
   constraint.
+
+The fork also carries npm security dependency bumps ahead of the synchronized
+v0.7.10 baseline, taking upstream `main` (`5979d6c`) versions where applicable
+and rebuilding `pi/extension/mcp-client.bundle.cjs` and
+`pi/extension/THIRD_PARTY_NOTICES.txt` to match:
+
+- PR #121 (every bumped version matches upstream `5979d6c`):
+  - `pi/`: `cross-spawn` 7.1.2 (top-level and nested under
+    `@earendil-works/pi-coding-agent` 0.84.4 via `overrides.cross-spawn`),
+    `vite` 8.4.4, `source-map-js` 1.3.0, and `vite`'s updated transitive graph
+    (`rolldown` and `@rolldown/binding-*` 1.5.1, `@oxc-project/types` 0.163.0,
+    `postcss` 8.5.35, `nanoid` 3.3.20, `napi-windows-process-start-time`
+    0.1.0).
+  - `scripts/zod-check/`: `cross-spawn` 7.1.2 and `proxy-addr` 2.0.8.
+- PR #122 (every bumped version matches upstream `5979d6c`;
+  `scripts/zod-check/` matches upstream `5979d6c` with no version differences):
+  - `pi/`: `vitest` 5.0.5 (with `@vitest/mocker` and `@vitest/spy` 5.0.5,
+    `chai` 6.3.0, `magic-string` 1.4.3, `obug` 3.0.0, `std-env` 4.3.0,
+    `tinybench` 6.2.2, `tinyexec` 1.3.1, `why-is-node-running` 3.2.1;
+    `siginfo` and `stackback` removed), `zod` 4.6.7, and nested under
+    `@earendil-works/pi-coding-agent` 0.84.4 (top-level in upstream):
+    `brace-expansion` 5.0.12, `protobufjs` 7.6.6, and `undici` 8.12.2 (via
+    `overrides.undici`). PR #122 also bumped `@modelcontextprotocol/client`
+    and `@modelcontextprotocol/core` to upstream's 2.3.1 (superseded below).
+  - `scripts/zod-check/`: `@modelcontextprotocol/sdk` 1.32.0 (`^1.32.0`),
+    `@hono/node-server` 2.1.8, `body-parser` 2.4.0 (with nested
+    `content-type` 2.1.0 and `iconv-lite` 0.7.3), `fast-uri` 3.1.9, `hono`
+    4.13.28, `ip-address` 10.7.4, `qs` 6.16.1, and `zod` 4.6.7.
+  - Departures from upstream `5979d6c` in `pi/`: `@earendil-works/pi-ai` and
+    `@earendil-works/pi-coding-agent` stay at 0.84.4 (upstream: 1.10.0),
+    `typescript` stays at 5.9.3 (upstream: 7.0.2), nested `minimatch` stays at
+    10.2.5 (upstream overrides to 11.0.10, a major bump), nested `semver`
+    stays at 7.8.0 (upstream overrides to 7.8.6), and the nested
+    `@aws-sdk/xml-builder` 3.972.24 entry (with its `fast-xml-parser` 5.7.3
+    subtree) is removed so nested `@aws-sdk/core` 3.974.11 resolves to the
+    existing top-level `@aws-sdk/xml-builder` 3.972.40 (upstream has top-level
+    3.972.41 with no nested entry).
+- Ahead of upstream `5979d6c`: `pi/` pins `@modelcontextprotocol/client` 2.6.0
+  (with `@modelcontextprotocol/core` 2.6.0 and new dependency
+  `@opentelemetry/api` 1.9.1, off by default), ahead of upstream's 2.3.1, to
+  update the vendored `fast-uri` inside bundled Ajv (8.18.0) from 3.1.0 to
+  3.1.9. The shipped bundle and notices carry `cross-spawn` 7.1.2, `zod`
+  4.6.7, `@modelcontextprotocol/client` 2.6.0, `@modelcontextprotocol/core`
+  2.6.0, and `@opentelemetry/api` 1.9.1.
 
 The fork also pins automatic npm/plugin release downloads independently of
 downloaded checksums. Version-bound manifests ship with each installer; the
