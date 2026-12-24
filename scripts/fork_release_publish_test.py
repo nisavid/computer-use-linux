@@ -8916,12 +8916,10 @@ def resolver_observation(destination, notes):
                "published_at": "2026-12-17T00:00:00Z", "body": notes}
     api = {"releases/latest": release,
            "git/ref/tags/v0.7.72": {"ref": "refs/tags/v0.7.72", "object": {"sha": tag_object, "type": "tag"}}}
-    git = {("rev-parse", "--verify", "FETCH_HEAD^{object}"): tag_object.encode(),
-           ("cat-file", "-t", tag_object): b"tag",
-           ("rev-parse", "--verify", f"{tag_object}^{{commit}}"): commit.encode(),
-           ("cat-file", "blob", f"{commit}:Cargo.toml"): b'[package]\nversion = "0.7.72"\n'}
+    git = {"FETCH_HEAD^{object}": tag_object.encode(), tag_object: b"tag", f"{tag_object}^{{commit}}": commit.encode(),
+           f"{commit}:Cargo.toml": b'[package]\nversion = "0.7.72"\n'}
     resolver.api = lambda repo, endpoint: api[endpoint]
-    resolver.git = lambda *args: git[args]
+    resolver.git = lambda *args: git[args[-1]]
     selected = base64.b64encode(json.dumps(release).encode())
     resolver.retain(resolver.resolve("agent-sh/computer-use-linux", "v0.7.72", commit, selected), Path(destination))
 
@@ -9474,6 +9472,7 @@ class ConstructReceiptTest(unittest.TestCase):
             ("a dangling link as the artifact directory", "--artifact-dir", dangling),
             ("the earlier unit file", "--unit-out", unit_out),
             ("a dangling link as the unit file", "--unit-out", dangling),
+            ("the earlier unit file with a trailing slash", "--unit-out", f"{unit_out}/"),
         ]
         for (label, option, destination), (build_label, build_dir), actions in itertools.product(
                 cases, [("valid build", good), ("broken build", broken)], ({}, {"GITHUB_ACTIONS": "true"})):

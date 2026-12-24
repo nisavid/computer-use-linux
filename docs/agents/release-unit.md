@@ -487,9 +487,9 @@ pins every action by 40-hex commit SHA, and checks out full history with
    six for two-route), checks that only the runtime is owner-executable (the
    extractor normalizes every mode to `0755` or `0644` by that bit alone, so
    other mode differences between the archives are not detected), validates both
-   outputs with `build.py validate --outputs --publication-state`, cross-checks the manifest against
-   `release-manifest.json.sha256` and every dispatch input it binds
-   (`candidate_commit`, `full_version`, `allocation_receipt_sha256`,
+   outputs with `build.py validate --outputs --publication-state`, cross-checks
+   the manifest against `release-manifest.json.sha256` and every dispatch input
+   it binds (`candidate_commit`, `full_version`, `allocation_receipt_sha256`,
    `baseline_sha256`, and optional `latest_observation_sha256`;
    `records_commit`, `publication_state_sha256`, and `source_review_ref` have
    no manifest field), packs the extracted files again as canonical uncompressed
@@ -578,7 +578,7 @@ record, not re-observed), the build manifest, and the catalog bundle. Its
 `observations` record `source_and_build` (builder revision, Rust/Cargo/LLVM
 versions, `cc`/`ld` version lines and digests, `needed_libraries`, and
 `minimum_glibc`), `reproduction` (`runs: 2`, equal file sets, and byte-for-byte
-mode/digest parity for every declared output), `runtime` (reported version and
+parity for every declared output), `runtime` (reported version and
 digest), `packages` (counts, modes, executables, ZIP/launcher/pin digests for
 each declared route), `pins`, `validation` (`build.py validate` and
 `publish.py check --operation stage`), and `review` (`source_review_ref` and
@@ -588,9 +588,9 @@ Give each local run of the commands below fresh destinations. `build` refuses
 (exit 2) an `--output-dir` that exists and is not an empty directory, and
 `verify` refuses an `--artifact-dir` like that or an existing `--unit-out`. Both
 refuse before any other work and leave the earlier files as they are, because a
-run that stops writes no outputs and would otherwise leave an earlier run's
-passing files looking like its own. `--receipt-out` is the exception: every
-completed `verify` run replaces it, including with a `refused` receipt.
+run that stops would otherwise leave an earlier run's passing files looking like
+its own. `--receipt-out` is the exception: every completed `verify` run replaces
+it, including with a `refused` receipt.
 
 ```sh
 python3 .agents/fork-release/construct.py preflight \

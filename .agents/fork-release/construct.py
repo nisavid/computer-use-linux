@@ -617,7 +617,7 @@ def require_new_directory(path, option):
 
 
 def require_new_file(path, option):
-    require(not os.path.lexists(path), f"{option} must name a new file", stage="output", detail=str(path))
+    require(not os.path.lexists(Path(path)), f"{option} must name a new file", stage="output", detail=str(path))
 
 
 def cmd_preflight(args):
