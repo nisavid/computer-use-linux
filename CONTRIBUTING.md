@@ -34,10 +34,12 @@ COMPUTER_USE_LINUX_TEST_BINARY="$PWD/target/debug/computer-use-linux" npm test -
 The Pi lock pins SHA-512 digests for every remote tarball. It deliberately omits
 `hasShrinkwrap` on the Pi coding-agent entry: npm 11 otherwise reloads that
 package's published shrinkwrap during `npm ci`, replacing the checked-in child
-digests with incomplete upstream metadata. The complete locked dependency tree
-and all versions stay unchanged. Run the dependency-free check before installing
-after any lockfile regeneration; do not restore shrinkwrap reload flags. The npm
-regression test checks both a valid install and rejection of substituted bytes.
+digests with incomplete upstream metadata. The locked dependency tree departs
+from that published shrinkwrap where the fork carries security updates; see
+`docs/agents/fork-stewardship.md` for the departures. Run the dependency-free
+check before installing after any lockfile regeneration; do not restore
+shrinkwrap reload flags. The npm regression test checks both a valid install
+and rejection of substituted bytes.
 
 ## Before Opening a PR
 
