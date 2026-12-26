@@ -69,6 +69,11 @@ EXIT_SIGNALS = {
     "exit-restore-fails": (signal.SIGTERM,),
 }
 LATE_SIGTERM_SECONDS = 5.6
+# With this suffix, the server's stderr is a pipe that nobody reads any more.
+CLOSED_STDERR = "-closed-stderr"
+CLOSED_STDERR_CASES = {f"exit-restore-fails{CLOSED_STDERR}", f"exit-second-signal{CLOSED_STDERR}"}
+# Fake portal never answers the press of a press_key call, and stdin closes.
+KEY_REPLY_WITHHELD = "key-reply-withheld"
 # Cleanup's clipboard read and write, in milliseconds.
 SLOW_CLIPBOARD_MS = {SLOW_CLEANUP_READ: (2200, 1500), EXIT_EOF_LATE_SIGTERM: (2600, 2600)}
 # The call spends most of its 60 seconds waiting for Start. A paste with too
@@ -273,6 +278,9 @@ class Portal(dbus.service.Object):
             self.withheld_v_reply = reply
             self.state.record("paste_reply_withheld", session=str(session))
             return
+        if self.state.mode == KEY_REPLY_WITHHELD and pressed == ESCAPE_KEYS[0]:
+            self.withheld_key_reply = reply
+            return
         if (
             self.state.mode == "cancel-dispatched"
             and pressed == PASTE_KEYS[0]
@@ -373,8 +381,14 @@ def serve(address, output, mode):
 
 
 @contextlib.contextmanager
-def child(command, environment, stderr, *, mcp=False):
-    with stderr.open("wb") as error:
+def child(command, environment, stderr, *, mcp=False, closed_stderr=False):
+    with contextlib.ExitStack() as stack:
+        if closed_stderr:
+            unread, error = os.pipe()
+            os.close(unread)
+            stack.callback(os.close, error)
+        else:
+            error = stack.enter_context(stderr.open("wb"))
         process = subprocess.Popen(
             command, env=environment, stderr=error,
             stdin=subprocess.PIPE if mcp else subprocess.DEVNULL,
@@ -534,7 +548,24 @@ def check_settled(events):
     return 0
 
 
-def end_after_chord(client, output, mode):
+def stop_unanswered_key(client, output):
+    """Close stdin while press_key waits for the portal to answer its press."""
+    client.tool(2, "press_key", key="Escape")
+    wait_for(
+        lambda: True if snapshot(output)["keys"] == ESCAPE_KEYS[:1] else None, 8, "no key press",
+    )
+    client.process.stdin.close()
+    message = (action_payload(client.receive(2, time.monotonic() + 5)) or {}).get("message", "")
+    require(client.process.wait(timeout=8) == 0, "unexpected exit status")
+    final = snapshot(output)
+    require(final["keys"] == ESCAPE_KEYS and not final["held"], "the pressed key was not released")
+    if message.count("input may be partial, inspect before retrying") != 1:
+        print(f"RED: stopped_key_omitted_partial_input {message}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def end_after_chord(client, output, mode, closed_stderr):
     """End the server right after the chord; return 0 if its cleanup was right."""
     mcp = client.process
     wait_for(
@@ -557,12 +588,12 @@ def end_after_chord(client, output, mode):
     final = snapshot(output)
     require(final["keys"] == PASTE_KEYS and not final["held"], "expected one released chord")
     require(final["field"] == PASTED_FIELD, "the paste did not land")
-    log = (output / "mcp.stderr").read_text(encoding="utf-8")
+    log = "" if closed_stderr else (output / "mcp.stderr").read_text(encoding="utf-8")
     require(PREPARED not in log and ORIGINAL not in log, "clipboard text reached stderr")
     reads = sum(event["event"] == "clipboard_read" for event in fixture_events(output))
     if mode in ("exit-second-signal", "exit-restore-fails"):
         require(final["clipboard"] == PREPARED, "the clipboard was restored")
-        require(log.count(NOT_RESTORED) == 1, "expected one line about the clipboard")
+        require(closed_stderr or log.count(NOT_RESTORED) == 1, "expected one line about the clipboard")
         if mode == "exit-second-signal":
             require(reads == 1 and elapsed < 1, "the second signal did not end the cleanup")
         else:
@@ -644,6 +675,8 @@ def bus_config(root):
 
 
 def scenario(binary, output, mode):
+    closed_stderr = mode in CLOSED_STDERR_CASES
+    mode = mode.removesuffix(CLOSED_STDERR)
     output.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix="cul-paste-", dir="/tmp") as directory:
         root = Path(directory)
@@ -672,7 +705,8 @@ def scenario(binary, output, mode):
                 control = dbus.Interface(
                     bus.get_object(CONTROL, CONTROL_PATH, introspect=False), CONTROL,
                 )
-                with child([binary, "mcp"], environment, output / "mcp.stderr", mcp=True) as mcp:
+                with child([binary, "mcp"], environment, output / "mcp.stderr", mcp=True,
+                           closed_stderr=closed_stderr) as mcp:
                     client = Client(mcp, output)
                     client.send(id=1, method="initialize", params={
                         "protocolVersion": "2024-11-05",
@@ -682,9 +716,11 @@ def scenario(binary, output, mode):
                     initialized = client.receive(1, time.monotonic() + 5)
                     require(initialized.get("result", {}).get("protocolVersion"), "initialize failed")
                     client.send(method="notifications/initialized")
+                    if mode == KEY_REPLY_WITHHELD:
+                        return stop_unanswered_key(client, output)
                     client.tool(2, "type_text", text="" if mode == EMPTY_TEXT else PREPARED)
                     if mode in EXIT_SIGNALS:
-                        return end_after_chord(client, output, mode)
+                        return end_after_chord(client, output, mode, closed_stderr)
                     if mode in (START_HANGS, START_HANGS_EOF):
                         wait_for(lambda: snapshot(output)["barrier_time"], 8, "portal Start was not held")
                     if mode == START_HANGS_EOF:
@@ -871,7 +907,8 @@ def main():
     require(len(selection) <= 1, "select one paste case")
     mode = selection[0] if selection else "cancel-prepared"
     require(
-        mode in CANCELLATION_CASES | REFUSAL_CASES | EXIT_SIGNALS.keys() | {
+        mode in CANCELLATION_CASES | REFUSAL_CASES | EXIT_SIGNALS.keys() | CLOSED_STDERR_CASES | {
+            KEY_REPLY_WITHHELD,
             PASTE_REPLY_TIMEOUT, CLIPBOARD_CHANGED, EMPTY_TEXT, START_HANGS, START_HANGS_EOF, LATE_SENT,
         },
         f"unknown paste case {mode}",

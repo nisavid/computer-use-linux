@@ -44,7 +44,11 @@ creates a fresh evidence directory.
   the paste chord. `exit-eof-late-sigterm` slows the restoration and sends
   SIGTERM 5.6 seconds after closing stdin, when only cleanup is still running.
   `exit-second-signal` sends SIGTERM twice, and
-  `exit-restore-fails` fails the clipboard read that precedes restoration.
+  `exit-restore-fails` fails the clipboard read that precedes restoration. Both
+  also run with the suffix `-closed-stderr`, where the server's stderr is a pipe
+  whose read end is closed.
+- `key-reply-withheld` never answers the press of a `press_key` call and closes
+  stdin while the call waits.
 - `late-refused` answers `Start` so late that a paste could not settle before
   the 60-second deadline. `late-sent` answers it a little earlier and delays
   each key reply by 1.5 seconds, so the paste is still settling at the deadline.
@@ -170,7 +174,12 @@ refusal case: it requires no keys and an immediate restoration.
 The exit cases require one released chord, the synthetic paste, the expected
 exit status, and no clipboard text on stderr. `exit-second-signal` and
 `exit-restore-fails` require the prepared text to stay on the clipboard and one
-stderr line that says so. The latter also requires a single restore attempt.
+stderr line that says so. The latter also requires a single restore attempt. The
+`-closed-stderr` variants require the same, apart from the line itself.
+
+For `key-reply-withheld`, exit `0` requires the key's release, exit status 0,
+and a response that says once that input may be partial. Exit `1` with
+`stopped_key_omitted_partial_input` prints the message.
 
 For `start-hangs`, exit `0` requires the queued Escape to succeed while `Start`
 is still unanswered; exit `1` with

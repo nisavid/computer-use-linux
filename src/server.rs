@@ -4,7 +4,7 @@ use crate::atspi_tree::{
     set_element_value, snapshot_accessibility_tree, AccessibilityAction, AccessibilityNode,
     AccessibleAppSummary, Bounds, FocusProbe, FocusedElementSummary, ValueSetInvocation,
 };
-use crate::command_runner::{output_with_timeout, run_command, CommandError};
+use crate::command_runner::{output_with_timeout, run_command, CommandError, REAP_TIMEOUT};
 use crate::diagnostics::{doctor_report, setup_accessibility_report, DoctorReport, SetupReport};
 use crate::gnome_extension::{setup_window_targeting_report, WindowTargetingSetupReport};
 use crate::input_gate::{
@@ -14,7 +14,7 @@ use crate::remote_desktop::{
     click as portal_click, drag as portal_drag, keysyms_for_text, press_key_chord,
     scroll as portal_scroll, start_portal_keyboard_session, start_portal_pointer_session,
     type_text_with_keysyms, ChordError, PointerButton, PortalKey, PortalKeyboardSession,
-    PortalPointerSession, ScrollDirection,
+    PortalPointerSession, ScrollDirection, CHORD_STOP_GRACE,
 };
 use crate::screenshot::{
     capture_screenshot_raw, prepare_screenshot_payload, RawScreenshotCapture, ScreenshotCapture,
@@ -42,6 +42,7 @@ use std::{
     env,
     ffi::OsString,
     future::Future,
+    io::Write as _,
     path::Path,
     pin::Pin,
     process::{Command, Output},
@@ -66,9 +67,30 @@ const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPE_TEXT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bound on lifting a key or button after an input program was killed.
 const INPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long an exiting server waits for input calls to stop and clean up. A
-/// test adds up the bounds of the steps that this covers.
-const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+const EXIT_CLEANUP_MARGIN: Duration = Duration::from_secs(1);
+/// How long an exiting server waits for input calls to stop and clean up: the
+/// longer of the two longest cleanups, plus a margin.
+const EXIT_CLEANUP_TIMEOUT: Duration = {
+    // A chord is stopped, its keys are released, the longest text settles, and
+    // the clipboard is read and written.
+    let settle_ms =
+        (TYPE_TEXT_MAX_CHARS as u64 * 1_000).div_ceil(KDE_CLIPBOARD_RESTORE_CHARS_PER_SECOND);
+    let paste = CHORD_STOP_GRACE
+        .saturating_add(TYPE_TEXT_CLEANUP_TIMEOUT)
+        .saturating_add(Duration::from_millis(settle_ms))
+        .saturating_add(KDE_CLIPBOARD_DBUS_TIMEOUT.saturating_mul(2));
+    // A drag's program is killed, its button is released, and the drag's own
+    // release follows.
+    let drag = INPUT_RELEASE_TIMEOUT
+        .saturating_add(INPUT_COMMAND_TIMEOUT)
+        .saturating_add(REAP_TIMEOUT.saturating_mul(3));
+    let longest = if paste.as_millis() > drag.as_millis() {
+        paste
+    } else {
+        drag
+    };
+    longest.saturating_add(EXIT_CLEANUP_MARGIN)
+};
 const MAX_SCROLL_PAGES: f64 = 100.0;
 const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1830,9 +1852,13 @@ impl ComputerUseLinux {
                         if !failure.error.is::<Stopped>() {
                             self.clear_portal_keyboard_session(&session);
                         }
+                        let mut message = format!("{:#}", failure.error);
+                        if failure.committed {
+                            message.push_str("; input may be partial, inspect before retrying");
+                        }
                         Json(action_result_with_focus(
                             "press_key",
-                            Err(format!("{:#}", failure.error)),
+                            Err(message),
                             received,
                             focus,
                         ))
@@ -5860,7 +5886,11 @@ enum PasteChord {
 static KDE_CLIPBOARD_BORROWED: AtomicBool = AtomicBool::new(false);
 
 fn report_unrestored_clipboard() {
-    eprintln!("[computer-use-linux] The previous KDE clipboard contents were not restored.");
+    // The client may have closed stderr, and `eprintln!` would then panic.
+    let _ = writeln!(
+        std::io::stderr(),
+        "[computer-use-linux] The previous KDE clipboard contents were not restored."
+    );
 }
 
 async fn finish_typing_cleanup(
@@ -6247,8 +6277,9 @@ fn kde_chord_error_message(error: &str, committed: bool) -> String {
 
 /// The read and the write each have their own bound, so a slow read cannot spend
 /// the write's. A read that times out restores nothing: without it, an external
-/// copy could be overwritten. Klipper has no compare-and-set method. Preserve a change already visible
-/// at restoration; the read and the following write are not atomic.
+/// copy could be overwritten. Klipper has no compare-and-set method. Preserve a
+/// change already visible at restoration; the read and the following write are
+/// not atomic.
 async fn restore_kde_clipboard_text(
     prepared: &str,
     previous: &str,
@@ -7068,9 +7099,7 @@ fn looks_like_desktop_app(name: &str, command: &str) -> bool {
 mod tests {
     use super::*;
     use crate::atspi_tree::{AccessibilityAction, Bounds};
-    use crate::command_runner::REAP_TIMEOUT;
     use crate::input_gate::{testing, INPUT_CALL_TIMEOUT, INPUT_CANCELLED};
-    use crate::remote_desktop::CHORD_STOP_GRACE;
     use crate::windows::{WindowBounds, GNOME_SHELL_EXTENSION_BACKEND};
     use std::os::unix::fs::PermissionsExt;
 
@@ -7360,8 +7389,9 @@ mod tests {
         // A drag's program is killed, its button is released, and the drag's
         // own release follows.
         let drag = INPUT_RELEASE_TIMEOUT + INPUT_COMMAND_TIMEOUT + REAP_TIMEOUT * 3;
-        let margin = Duration::from_secs(1);
-        assert!(paste.max(drag) + margin <= EXIT_CLEANUP_TIMEOUT);
+        assert!(paste.max(drag) + EXIT_CLEANUP_MARGIN <= EXIT_CLEANUP_TIMEOUT);
+        // The guides state this number.
+        assert_eq!(EXIT_CLEANUP_TIMEOUT, Duration::from_secs(15));
     }
 
     #[tokio::test]

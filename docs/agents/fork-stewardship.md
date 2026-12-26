@@ -78,9 +78,10 @@ The fork carries these runtime behavior changes:
   waits up to 15 seconds for cleanup, which releases keys and buttons before it
   restores the clipboard; a server test adds up the steps' bounds. After closed
   stdin, rmcp first takes up to 5 seconds to finish its responses. A first
-  signal after closed stdin does not cut cleanup short. A second signal does,
-  and can leave the pasted text on the clipboard, which one stderr line
-  reports. Many clients close stdin, send SIGTERM a few seconds later, and
+  signal after closed stdin does not cut cleanup short. A second signal ends
+  it at once, which can leave a key or button held down or the pasted text on
+  the clipboard. For the clipboard, one stderr line says that the previous
+  contents were not restored. Many clients close stdin, send SIGTERM a few seconds later, and
   SIGKILL soon after, so the full wait helps only where the client allows it.
   The exit kills helpers that run through `src/command_runner.rs`, including the
   command that `run_shell` is running, but not what such a command put in a
