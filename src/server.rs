@@ -6027,7 +6027,7 @@ where
 
 /// Run one input program for a committed dispatch. It is killed when the call
 /// stops or its time is up. That can leave a key or button down, so `release`
-/// is then run too.
+/// is then run too, and its failure is added to the error.
 async fn run_input_program(
     command: TokioCommand,
     action: &str,
@@ -6048,11 +6048,31 @@ async fn run_input_program(
     if !matches!(result, Err(CommandError::NotStarted(_))) {
         dispatch.step_ran();
     }
-    if let (Err(CommandError::Unfinished(_)), Some(release)) = (&result, release) {
-        let _ =
-            output_with_timeout(release, "release keys or buttons", INPUT_RELEASE_TIMEOUT).await;
+    match (result, release) {
+        (Err(CommandError::Unfinished(error)), Some(release)) => {
+            let error = match release_input(release).await {
+                Ok(()) => error,
+                Err(release_error) => anyhow::anyhow!(
+                    "{error:#}; a key or button may still be held down, because releasing it also failed: {release_error}"
+                ),
+            };
+            Err(CommandError::Unfinished(error))
+        }
+        (result, _) => result,
     }
-    result
+}
+
+async fn release_input(command: TokioCommand) -> std::result::Result<(), String> {
+    let action = "release keys or buttons";
+    let output = output_with_timeout(command, action, INPUT_RELEASE_TIMEOUT)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    // ydotool can report an error and still exit with success.
+    let reported = ydotool::cli_error(&output.stderr);
+    if !output.status.success() {
+        return Err(command_output_error("the release command", output));
+    }
+    reported.map_or(Ok(()), Err)
 }
 
 /// A supported ydotool and its daemon's socket.
@@ -7254,6 +7274,33 @@ mod tests {
 
     fn assert_may_be_partial(message: String) {
         assert!(
+    #[tokio::test]
+    async fn a_failed_release_is_reported_with_the_interruption() {
+        // The release exits with an error, reports one but exits with success,
+        // or hangs.
+        for release_script in [
+            "echo no device >&2; exit 3",
+            "echo unknown command >&2",
+            "exec sleep 60",
+        ] {
+            let program = FakeInputProgram::new("key*");
+            let script = std::fs::read_to_string(&program.program).unwrap();
+            let script = script.replace("esac", &format!("up*) {release_script};; esac"));
+            std::fs::write(&program.program, script).unwrap();
+            let scope = testing::scope();
+            let dispatch = action_permit(&scope).commit().await.unwrap();
+            let ydotool = program.ydotool();
+            let press = ["key".to_string()];
+            let run = ydotool.run(&press, Some(vec!["up".to_string()]), &dispatch);
+            let (result, ()) = tokio::join!(run, cancel_after(&program, 1, &scope));
+            let message = result.unwrap_err();
+            assert!(message.contains("cancelled"), "{message}");
+            assert!(message.contains("may still be held down"), "{message}");
+            assert_may_be_partial(message);
+            assert_eq!(program.calls(), ["key", "up"]);
+        }
+    }
+
             message.contains("input may be partial, inspect"),
             "{message}"
         );
