@@ -338,6 +338,25 @@ impl Permit {
         Self { target, ..self }
     }
 
+    /// Add a check that runs at commit, after the target's own.
+    pub(crate) fn with_last_check<F>(self, check: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let check = Arc::new(check);
+        let target = match self.target.clone() {
+            Target::Unnamed => Target::checked(move || check()),
+            Target::Checked(first) => Target::checked(move || {
+                let (first, check) = (first(), Arc::clone(&check));
+                async move {
+                    first.await?;
+                    check().await
+                }
+            }),
+        };
+        self.with_target(target)
+    }
+
     /// Commit to the dispatch, or say why the input must not be sent. Call it
     /// after every other wait and check, right before the first irreversible
     /// write.
@@ -510,6 +529,49 @@ mod tests {
 
     fn reason(result: Result<Dispatch, Stopped>) -> Stopped {
         result.err().expect("the commit must be refused")
+    }
+
+    #[tokio::test]
+    async fn the_last_check_runs_after_the_target_check_and_without_a_target() {
+        let scope = testing::scope();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let check = |name: &'static str, result: Result<(), &'static str>| {
+            let calls = Arc::clone(&calls);
+            move || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.lock().unwrap().push(name);
+                    result.map_err(str::to_string)
+                }
+            }
+        };
+        let lost = || Target::checked(check("target", Err("Lost.")));
+        let kept = || Target::checked(check("target", Ok(())));
+        for (target, last, ran, refusal) in [
+            (Target::Unnamed, Ok(()), vec!["last"], None),
+            (
+                Target::Unnamed,
+                Err("Changed."),
+                vec!["last"],
+                Some("Changed."),
+            ),
+            (kept(), Ok(()), vec!["target", "last"], None),
+            (
+                kept(),
+                Err("Changed."),
+                vec!["target", "last"],
+                Some("Changed."),
+            ),
+            (lost(), Ok(()), vec!["target"], Some("Lost.")),
+        ] {
+            let permit = scope.permit(scope.admit_action(), target);
+            let result = permit.with_last_check(check("last", last)).commit().await;
+            assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), ran);
+            assert_eq!(
+                result.err().map(String::from),
+                refusal.map(|message| format!("{message} No input was sent."))
+            );
+        }
     }
 
     #[tokio::test]

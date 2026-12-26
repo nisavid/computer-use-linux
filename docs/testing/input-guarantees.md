@@ -70,6 +70,9 @@ The scenarios that cover the fork's literal-input guarantees are:
   release task to end; here the task's 1-second key-release bound leaves
   Control's release unsent, and the fake portal's session close releases
   Control before restoration.
+- `targeted-copy-before-paste`: another application copies while the server checks
+  the target's focus, after the clipboard write. The paste is refused with no key
+  sent, and the newer copy stays on the clipboard.
 - `paste`, `clipboard-changed`, `write-error`, `portal-error`,
   `cancel-prepared`, `cancel-dispatched`, and `targeted-no-screenshot`: KDE
   paste, cleanup, and targeted input without screenshots.

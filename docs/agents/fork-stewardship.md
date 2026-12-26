@@ -17,7 +17,11 @@ The fork carries these runtime behavior changes:
 - KDE clipboard typing sends the paste chord as keysyms
   (`Control_L`/`Shift_L` with `v`/`Insert`) through the #50 single-commit
   permit path, not as physical keycodes. It observes request cancellation
-  before its first paste key submission. It restores the previous clipboard
+  before its first paste key submission. The commit checks the named window's
+  focus and then that Klipper still holds the text, because the user can copy
+  something else during that focus check; if it does not, the paste is refused
+  and the newer copy stays. A copy made after the check, or one that Klipper may
+  not report (such as a password manager's), can be pasted instead. It restores the previous clipboard
   text only while Klipper still holds the pasted text, once, in the bounded
   cleanup that ends every call, and only once the portal input lock is free.
   If the chord was committed, cleanup first waits 1.5 to 4 seconds, by the

@@ -325,7 +325,9 @@ class Klipper(dbus.service.Object):
         if self.state.mode == "cancel-read" and self.state.barrier_kind is None or cleanup_read:
             self.state.hold_reply("clipboard_read_reply", lambda: reply(value), value=value)
             return
-        if self.state.mode in SLOW_CLIPBOARD_MS and value == PREPARED:
+        # The server also reads right before its chord; that read is not slowed.
+        cleaning = self.state.keys or self.state.mode == SLOW_CLEANUP_READ
+        if self.state.mode in SLOW_CLIPBOARD_MS and value == PREPARED and cleaning:
             def slow_read():
                 self.state.record("slow_clipboard_read_reply", value=value)
                 reply(value)
@@ -631,16 +633,17 @@ def end_after_chord(client, control, output, mode, closed_stderr):
     require(final["field"] == PASTED_FIELD, "the paste did not land")
     log = "" if closed_stderr else (output / "mcp.stderr").read_text(encoding="utf-8")
     require(PREPARED not in log and ORIGINAL not in log, "clipboard text reached stderr")
+    # One read before the write, one before the chord, and the cleanup's.
     reads = sum(event["event"] == "clipboard_read" for event in fixture_events(output))
     if mode in ("exit-second-signal", "exit-restore-fails"):
         require(final["clipboard"] == PREPARED, "the clipboard was restored")
         require(closed_stderr or log.count(NOT_RESTORED) == 1, "expected one line about the clipboard")
         if mode == "exit-second-signal":
             # Klipper never answers, so a cleanup that goes on takes KLIPPER_SECONDS.
-            require(reads == 2 and snapshot(output)["pending"], "the cleanup was not held")
+            require(reads == 3 and snapshot(output)["pending"], "the cleanup was not held")
             require(time.monotonic() - signalled < 2, "the second signal did not end the cleanup")
         else:
-            require(reads == 2, f"expected one restore attempt, saw {reads - 1}")
+            require(reads == 3, f"expected one restore attempt, saw {reads - 2}")
         return 0
     require(NOT_RESTORED not in log, "a restored clipboard was reported as not restored")
     return check_settled(fixture_events(output))

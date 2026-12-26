@@ -6288,7 +6288,9 @@ async fn run_kde_clipboard_paste_text(
     };
     // Start only with the settling time left before the deadline. A started
     // chord is not cut by it, so on a slow portal the paste can settle later.
-    let permit = permit.reserve(kde_clipboard_restore_delay(&text) + TYPE_TEXT_CLEANUP_TIMEOUT);
+    let permit = permit
+        .reserve(kde_clipboard_restore_delay(&text) + TYPE_TEXT_CLEANUP_TIMEOUT)
+        .with_last_check(move || check_kde_clipboard_kept(text.clone()));
     let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
     let on_commit = || chord(PasteChord::Sent);
     match press_key_chord(session, modifiers, key, permit, on_commit).await {
@@ -6303,6 +6305,19 @@ async fn run_kde_clipboard_paste_text(
                 committed,
             )),
         }),
+    }
+}
+
+/// Check that Klipper still holds the text to paste: the user can copy something
+/// else while the target is checked. A copy made after this check, or one that
+/// Klipper may not report (such as a password manager's), can be pasted instead.
+async fn check_kde_clipboard_kept(prepared: String) -> std::result::Result<(), String> {
+    match kde_clipboard_contents().await {
+        Ok(current) if current == prepared => Ok(()),
+        Ok(_) => Err("The clipboard changed before the paste.".to_string()),
+        Err(error) => Err(format!(
+            "The clipboard could not be checked before the paste: {error}."
+        )),
     }
 }
 
