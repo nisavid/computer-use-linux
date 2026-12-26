@@ -1,8 +1,15 @@
 use anyhow::{anyhow, Context, Result};
 use std::{
+    collections::BTreeSet,
+    future::Future,
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt as _},
-    process::{Command as StdCommand, Output, Stdio},
+    process::{Command as StdCommand, ExitStatus, Output, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    task::Poll,
     thread,
     time::Instant as StdInstant,
 };
@@ -15,10 +22,9 @@ use tokio::{
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
-const REAP_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_COMMAND_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const BLOCKING_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const MAX_BLOCKING_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_BLOCKING_DRAIN_BYTES: usize = 64 * 1024;
 /// `exec` fails with ETXTBSY while any process holds a write handle on the
 /// program file. That happens when a helper binary is being replaced, and in
@@ -46,12 +52,7 @@ pub(crate) fn spawn_std_retrying_busy(command: &mut StdCommand) -> io::Result<st
     }
 }
 
-/// Tokio `Command::spawn` that retries a transient ETXTBSY.
-pub(crate) async fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
-    spawn_retrying_busy_checked(command, || Ok(())).await
-}
-
-pub(crate) async fn spawn_retrying_busy_checked(
+async fn spawn_retrying_busy_checked(
     command: &mut Command,
     check_spawn: impl Fn() -> io::Result<()>,
 ) -> io::Result<Child> {
@@ -77,18 +78,60 @@ pub(crate) async fn output_with_timeout(
     action: &str,
     timeout: Duration,
 ) -> Result<Output> {
-    output_with_input(command, action, timeout, None, || Ok(())).await
+    run_command(
+        command,
+        action,
+        timeout,
+        None,
+        || Ok(()),
+        std::future::pending(),
+    )
+    .await
+    .map_err(|error| match error {
+        CommandError::NotStarted(error) => {
+            anyhow::Error::new(error).context(format!("failed to {action}"))
+        }
+        CommandError::Unfinished(error) => error,
+    })
 }
 
-/// Check permission before each spawn attempt. A started child is supervised normally.
-pub(crate) async fn output_with_stdin_checked(
-    command: Command,
+#[derive(Debug)]
+pub(crate) enum CommandError {
+    /// The program never ran.
+    NotStarted(io::Error),
+    /// The program started but did not finish by itself, or its output was
+    /// lost. Its process group has been killed.
+    Unfinished(anyhow::Error),
+}
+
+/// Run a program that `check_spawn` can refuse before each spawn attempt, and
+/// that is killed with its process group when `stop` completes. The timeout
+/// counts from here, so retries of a busy spawn use it up too.
+pub(crate) async fn run_command(
+    mut command: Command,
     action: &str,
     timeout: Duration,
-    input: Vec<u8>,
+    input: Option<Vec<u8>>,
     check_spawn: impl Fn() -> io::Result<()>,
-) -> Result<Output> {
-    output_with_input(command, action, timeout, Some(input), check_spawn).await
+    stop: impl Future<Output = ()>,
+) -> Result<Output, CommandError> {
+    let deadline = Instant::now() + timeout;
+    command
+        .kill_on_drop(true)
+        .process_group(0)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = spawn_retrying_busy_checked(&mut command, check_spawn)
+        .await
+        .map_err(CommandError::NotStarted)?;
+    supervise_child(child, action, deadline, timeout, input, stop)
+        .await
+        .map_err(CommandError::Unfinished)
 }
 
 pub(crate) fn output_blocking(command: &mut StdCommand, action: &str) -> Result<Output> {
@@ -108,6 +151,7 @@ pub(crate) fn output_blocking_with_timeout(
     let mut child =
         spawn_std_retrying_busy(command).with_context(|| format!("failed to {action}"))?;
     let pgid = i32::try_from(child.id()).context("child process id did not fit in i32")?;
+    let mut process_group = ProcessGroupGuard::new(pgid);
     let mut stdout = child
         .stdout
         .take()
@@ -119,7 +163,7 @@ pub(crate) fn output_blocking_with_timeout(
     if let Err(error) =
         set_nonblocking(stdout.as_raw_fd()).and_then(|()| set_nonblocking(stderr.as_raw_fd()))
     {
-        terminate_blocking_process(&mut child, pgid);
+        terminate_blocking_process(&mut child, &mut process_group);
         return Err(error).with_context(|| format!("failed to configure {action} output pipes"));
     }
 
@@ -134,7 +178,7 @@ pub(crate) fn output_blocking_with_timeout(
             match drain_nonblocking(&mut stdout, &mut stdout_bytes) {
                 Ok(eof) => stdout_eof = eof,
                 Err(error) => {
-                    terminate_blocking_process(&mut child, pgid);
+                    terminate_blocking_process(&mut child, &mut process_group);
                     return Err(error)
                         .with_context(|| format!("failed to collect {action} stdout"));
                 }
@@ -144,14 +188,14 @@ pub(crate) fn output_blocking_with_timeout(
             match drain_nonblocking(&mut stderr, &mut stderr_bytes) {
                 Ok(eof) => stderr_eof = eof,
                 Err(error) => {
-                    terminate_blocking_process(&mut child, pgid);
+                    terminate_blocking_process(&mut child, &mut process_group);
                     return Err(error)
                         .with_context(|| format!("failed to collect {action} stderr"));
                 }
             }
         }
         if stdout_eof && stderr_eof {
-            match child.try_wait() {
+            match process_group.reap(|| child.try_wait()) {
                 Ok(Some(status)) => {
                     return Ok(Output {
                         status,
@@ -161,13 +205,13 @@ pub(crate) fn output_blocking_with_timeout(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    terminate_blocking_process(&mut child, pgid);
+                    terminate_blocking_process(&mut child, &mut process_group);
                     return Err(error).with_context(|| format!("failed to wait for {action}"));
                 }
             }
         }
         if StdInstant::now() >= deadline {
-            terminate_blocking_process(&mut child, pgid);
+            terminate_blocking_process(&mut child, &mut process_group);
             return Err(timeout_error(action, timeout));
         }
         // Wait for pipe activity instead of sleeping through newly available
@@ -194,7 +238,7 @@ pub(crate) fn output_blocking_with_timeout(
             if result < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {
-                    terminate_blocking_process(&mut child, pgid);
+                    terminate_blocking_process(&mut child, &mut process_group);
                     return Err(error)
                         .with_context(|| format!("failed to wait for {action} output"));
                 }
@@ -203,38 +247,13 @@ pub(crate) fn output_blocking_with_timeout(
     }
 }
 
-async fn output_with_input(
-    mut command: Command,
-    action: &str,
-    timeout: Duration,
-    input: Option<Vec<u8>>,
-    check_spawn: impl Fn() -> io::Result<()>,
-) -> Result<Output> {
-    command
-        .kill_on_drop(true)
-        .process_group(0)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = spawn_retrying_busy_checked(&mut command, check_spawn)
-        .await
-        .with_context(|| format!("failed to {action}"))?;
-    supervise_child(child, action, timeout, input).await
-}
-
-pub(crate) async fn output_child(child: Child, action: &str, timeout: Duration) -> Result<Output> {
-    supervise_child(child, action, timeout, None).await
-}
-
 async fn supervise_child(
     mut child: Child,
     action: &str,
+    deadline: Instant,
     timeout: Duration,
     input: Option<Vec<u8>>,
+    stop: impl Future<Output = ()>,
 ) -> Result<Output> {
     let pid = child
         .id()
@@ -260,8 +279,7 @@ async fn supervise_child(
     };
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let (result_tx, result_rx) = oneshot::channel();
-    let deadline = Instant::now() + timeout;
+    let (result_tx, mut result_rx) = oneshot::channel();
     let action = action.to_string();
     tokio::spawn(async move {
         supervise_command(
@@ -280,11 +298,19 @@ async fn supervise_child(
     });
 
     let mut cancellation = CancelOnDrop(Some(cancel_tx));
-    let result = result_rx
-        .await
-        .context("command supervisor stopped before returning a result")?;
-    cancellation.0 = None;
-    result
+    let result = tokio::select! {
+        biased;
+        result = &mut result_rx => {
+            cancellation.0 = None;
+            result
+        }
+        () = stop => {
+            drop(cancellation);
+            // The supervisor kills and reaps the program before it answers.
+            result_rx.await
+        }
+    };
+    result.context("command supervisor stopped before returning a result")?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,7 +358,19 @@ async fn supervise_command(
                     .context("failed to read command stderr")
             };
             let ((), stdout, stderr) = tokio::try_join!(stdin, stdout, stderr)?;
-            let status = child.wait().await.context("failed to wait for command")?;
+            let mut wait = std::pin::pin!(child.wait());
+            let status = std::future::poll_fn(|context| {
+                let poll = || match wait.as_mut().poll(context) {
+                    Poll::Ready(status) => status.map(Some),
+                    Poll::Pending => Ok(None),
+                };
+                process_group
+                    .reap(poll)
+                    .transpose()
+                    .map_or(Poll::Pending, Poll::Ready)
+            })
+            .await
+            .context("failed to wait for command")?;
             Ok(Output {
                 status,
                 stdout,
@@ -348,10 +386,7 @@ async fn supervise_command(
     };
 
     let result = match completion {
-        Completion::Finished(Ok(output)) => {
-            process_group.disarm();
-            Ok(output)
-        }
+        Completion::Finished(Ok(output)) => Ok(output),
         Completion::Finished(Err(error)) => {
             terminate_command(
                 &mut child,
@@ -425,9 +460,9 @@ fn drain_nonblocking(reader: &mut impl Read, output: &mut Vec<u8>) -> io::Result
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(true),
             Ok(length) => {
-                if output.len().saturating_add(length) > MAX_BLOCKING_OUTPUT_BYTES {
+                if output.len().saturating_add(length) > MAX_COMMAND_OUTPUT_BYTES {
                     return Err(io::Error::other(format!(
-                        "command output exceeded {MAX_BLOCKING_OUTPUT_BYTES} bytes"
+                        "command output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes"
                     )));
                 }
                 output.extend_from_slice(&buffer[..length]);
@@ -443,10 +478,12 @@ fn drain_nonblocking(reader: &mut impl Read, output: &mut Vec<u8>) -> io::Result
     }
 }
 
-fn terminate_blocking_process(child: &mut std::process::Child, pgid: i32) {
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
+fn terminate_blocking_process(
+    child: &mut std::process::Child,
+    process_group: &mut ProcessGroupGuard,
+) {
+    process_group.kill();
+    process_group.disarm();
     let _ = child.kill();
     let deadline = StdInstant::now() + REAP_TIMEOUT;
     loop {
@@ -465,7 +502,9 @@ async fn terminate_command(
     stderr_reader: &mut JoinHandle<std::io::Result<Vec<u8>>>,
     stdin_writer: Option<&mut JoinHandle<std::io::Result<()>>>,
 ) {
+    // Retire the group before its leader is reaped.
     process_group.kill();
+    process_group.disarm();
     let _ = child.start_kill();
     let _ = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
     stdout_reader.abort();
@@ -473,7 +512,6 @@ async fn terminate_command(
     if let Some(stdin_writer) = stdin_writer {
         stdin_writer.abort();
     }
-    process_group.disarm();
 }
 
 fn timeout_error(action: &str, timeout: Duration) -> anyhow::Error {
@@ -483,6 +521,24 @@ fn timeout_error(action: &str, timeout: Duration) -> anyhow::Error {
     )
 }
 
+/// The process groups of this process's running helpers. An exit that skips
+/// destructors has to kill them itself. Each entry's leader is still unreaped, so
+/// its id names no other group.
+static LIVE_PROCESS_GROUPS: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+/// Set when the process is about to exit: a helper that starts now is killed.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Kill every helper of this module, with its descendants. A blocking caller could
+/// otherwise start its next one, so that is killed too.
+pub(crate) fn stop_helpers() {
+    EXITING.store(true, Ordering::SeqCst);
+    for pgid in LIVE_PROCESS_GROUPS.lock().unwrap().iter() {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
 struct ProcessGroupGuard {
     pgid: i32,
     armed: bool,
@@ -490,7 +546,12 @@ struct ProcessGroupGuard {
 
 impl ProcessGroupGuard {
     fn new(pgid: i32) -> Self {
-        Self { pgid, armed: true }
+        LIVE_PROCESS_GROUPS.lock().unwrap().insert(pgid);
+        let group = Self { pgid, armed: true };
+        if EXITING.load(Ordering::SeqCst) {
+            group.kill();
+        }
+        group
     }
 
     fn kill(&self) {
@@ -501,14 +562,32 @@ impl ProcessGroupGuard {
         }
     }
 
+    /// Run `wait`, which reaps the leader if it returns a status. The entry goes
+    /// in the same step, because the id can be reused from then on.
+    fn reap(
+        &mut self,
+        wait: impl FnOnce() -> io::Result<Option<ExitStatus>>,
+    ) -> io::Result<Option<ExitStatus>> {
+        let mut groups = LIVE_PROCESS_GROUPS.lock().unwrap();
+        let status = wait()?;
+        if status.is_some() {
+            self.armed = false;
+            groups.remove(&self.pgid);
+        }
+        Ok(status)
+    }
+
     fn disarm(&mut self) {
-        self.armed = false;
+        if std::mem::take(&mut self.armed) {
+            LIVE_PROCESS_GROUPS.lock().unwrap().remove(&self.pgid);
+        }
     }
 }
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.kill();
+        self.disarm();
     }
 }
 
@@ -579,7 +658,7 @@ mod tests {
             drop(writer);
         });
 
-        let mut child = spawn_retrying_busy(&mut Command::new(&path))
+        let mut child = spawn_retrying_busy_checked(&mut Command::new(&path), || Ok(()))
             .await
             .expect("retry must outlast a 20 ms busy window");
         assert!(child.wait().await.unwrap().success());
@@ -601,6 +680,108 @@ mod tests {
         );
         drop(writer);
         let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_time_before_a_spawn_counts_against_the_timeout() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 0.5"]);
+        let limit = Duration::from_millis(900);
+        let result = run_command(
+            command,
+            "run a late child",
+            limit,
+            None,
+            || {
+                // Stands in for the pauses between busy-file retries.
+                thread::sleep(limit);
+                Ok(())
+            },
+            std::future::pending(),
+        )
+        .await;
+        let Err(CommandError::Unfinished(error)) = result else {
+            panic!("the late child ran past the limit: {result:?}");
+        };
+        assert!(error.to_string().contains("timed out after 900 ms"));
+    }
+
+    fn is_zombie(pid: i32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat.rsplit(')').next().unwrap().starts_with(" Z"))
+    }
+
+    /// `stop_helpers` holds the registry while it signals. A leader that exits
+    /// then must stay unreaped, so that its id cannot name another group yet.
+    #[test]
+    fn a_sweep_never_sees_the_id_of_a_reaped_leader() {
+        fn run_blocking(script: String) -> Result<Output> {
+            let limit = Duration::from_secs(10);
+            output_blocking_with_timeout(
+                StdCommand::new("sh").args(["-c", &script]),
+                "run a leader",
+                limit,
+            )
+        }
+        fn run_async(script: String) -> Result<Output> {
+            let mut command = Command::new("sh");
+            command.args(["-c", &script]);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(output_with_timeout(
+                    command,
+                    "run a leader",
+                    Duration::from_secs(10),
+                ))
+        }
+        for (label, run) in [
+            ("blocking", run_blocking as fn(String) -> Result<Output>),
+            ("async", run_async),
+        ] {
+            let pid_path = temporary_pid_path(&format!("sweep-{label}"));
+            let go_path = pid_path.with_extension("go");
+            let script = format!(
+                "printf %s $$ > '{}'; until [ -e '{}' ]; do sleep 0.01; done",
+                pid_path.display(),
+                go_path.display()
+            );
+            let helper = thread::spawn(move || run(script));
+            let until = |ready: &dyn Fn() -> bool| {
+                let started = Instant::now();
+                while !ready() && started.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                ready()
+            };
+            let pid = || fs::read_to_string(&pid_path).ok()?.parse::<i32>().ok();
+            assert!(
+                until(&|| pid().is_some()),
+                "{label}: the leader did not start"
+            );
+            let pid = pid().unwrap();
+            assert!(until(&|| LIVE_PROCESS_GROUPS
+                .lock()
+                .unwrap()
+                .contains(&pid)));
+
+            let sweep = LIVE_PROCESS_GROUPS.lock().unwrap();
+            fs::write(&go_path, "").unwrap();
+            let exited = until(&|| is_zombie(pid));
+            thread::sleep(Duration::from_millis(100));
+            let kept = is_zombie(pid) && sweep.contains(&pid);
+            drop(sweep);
+
+            assert!(helper.join().unwrap().unwrap().status.success());
+            assert!(
+                exited && kept,
+                "{label}: the leader was reaped during a sweep"
+            );
+            assert!(!LIVE_PROCESS_GROUPS.lock().unwrap().contains(&pid));
+            let _ = fs::remove_file(pid_path);
+            let _ = fs::remove_file(go_path);
+        }
     }
 
     #[tokio::test]
@@ -716,12 +897,13 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "cat"]);
 
-        let output = output_with_stdin_checked(
+        let output = run_command(
             command,
             "echo stdin",
             Duration::from_secs(1),
-            b"portal input".to_vec(),
+            Some(b"portal input".to_vec()),
             || Ok(()),
+            std::future::pending(),
         )
         .await
         .expect("stdin command should complete");
@@ -747,11 +929,11 @@ mod tests {
             let cancelled = Cell::new(false);
             let mut command = Command::new(&path);
             command.arg(&marker);
-            let running = output_with_stdin_checked(
+            let running = run_command(
                 command,
                 "run fixture command",
                 Duration::from_secs(1),
-                b"fixture stdin".to_vec(),
+                Some(b"fixture stdin".to_vec()),
                 || {
                     checks.set(checks.get() + 1);
                     if cancelled.get() {
@@ -762,6 +944,7 @@ mod tests {
                     }
                     Ok(())
                 },
+                std::future::pending(),
             );
             tokio::pin!(running);
             // The first attempt hits the still-open writer. Poll once to reach
@@ -774,11 +957,11 @@ mod tests {
 
             let result = running.await;
             if cancel_on_backoff {
-                let error = result.unwrap_err();
-                assert_eq!(
-                    error.downcast_ref::<io::Error>().unwrap().kind(),
-                    io::ErrorKind::Interrupted,
-                );
+                assert!(matches!(
+                    result,
+                    Err(CommandError::NotStarted(error))
+                        if error.kind() == io::ErrorKind::Interrupted
+                ));
                 assert!(!marker.exists());
             } else {
                 let output = result.unwrap();
@@ -792,6 +975,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_a_command_kills_and_reaps_it_before_returning() {
+        let pid_path = temporary_pid_path("stopped-command");
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "sleep 60 & printf '%s' $! > \"$1\"; wait",
+            "stopped-command",
+        ]);
+        command.arg(&pid_path);
+        let child = Mutex::new(None);
+        let result = run_command(
+            command,
+            "run stopped child",
+            Duration::from_secs(30),
+            None,
+            || Ok(()),
+            async { *child.lock().unwrap() = Some(wait_for_pid(&pid_path).await) },
+        )
+        .await;
+        let Err(CommandError::Unfinished(error)) = result else {
+            panic!("a stopped command must not finish");
+        };
+        assert!(error.to_string().contains("cancelled while trying"));
+        wait_for_process_exit(child.into_inner().unwrap().unwrap()).await;
+        let _ = fs::remove_file(pid_path);
+    }
+
+    #[tokio::test]
     async fn command_output_is_bounded() {
         let mut command = Command::new("sh");
         command.args(["-c", "head -c 9000000 /dev/zero"]);
@@ -801,6 +1012,19 @@ mod tests {
                 .await
                 .unwrap_err();
 
+        assert!(format!("{error:#}").contains("output exceeded"));
+    }
+
+    #[test]
+    fn blocking_command_output_has_the_same_bound() {
+        let head = |bytes: usize| {
+            let mut command = StdCommand::new("head");
+            command.args(["-c", &bytes.to_string(), "/dev/zero"]);
+            output_blocking_with_timeout(&mut command, "read zeros", Duration::from_secs(5))
+        };
+        let output = head(MAX_COMMAND_OUTPUT_BYTES).expect("output within the bound");
+        assert_eq!(output.stdout.len(), MAX_COMMAND_OUTPUT_BYTES);
+        let error = head(MAX_COMMAND_OUTPUT_BYTES + 1).unwrap_err();
         assert!(format!("{error:#}").contains("output exceeded"));
     }
 

@@ -11,26 +11,41 @@
 The fork carries these runtime behavior changes:
 
 - `type_text` bounds each request to 1,000 characters and 4,000 bytes, a
-  60-second execution deadline, and at most nine seconds of key-release and
+  60-second execution deadline, and at most 13 seconds of key-release and
   clipboard cleanup that keeps input serialization even when the caller drops
   the request.
 - KDE clipboard typing sends the paste chord as keysyms
   (`Control_L`/`Shift_L` with `v`/`Insert`) through the #50 single-commit
   permit path, not as physical keycodes. It observes request cancellation
-  before its first paste key submission. It restores the previous clipboard
-  text only while Klipper still holds the pasted text, in-band and in bounded
-  cleanup, and only once the portal input lock is free. A chord that completes
-  frees it after its keys' releases are confirmed. A chord that fails or is
+  before its first paste key submission. The commit checks the named window's
+  focus and then that Klipper still holds the text, because the user can copy
+  something else during that focus check; if it does not, or does not answer
+  within half a second, the paste is refused; a newer copy stays. A copy made
+  after the check, or one that Klipper may not report (such as a password
+  manager's), can be pasted instead. It restores the previous clipboard text
+  only while Klipper still holds the pasted text, once, in the bounded cleanup
+  that ends every call, and only once the portal input lock is free.
+  If the chord was committed, cleanup first waits 1.5 to 4 seconds, by the
+  text's length, from the release of its keys, because the application reads
+  the clipboard some time after the chord. A failure, the deadline, a
+  cancellation, and a server exit do not shorten that wait. A chord does not
+  start when too little of the call's 60 seconds is left for that wait and the
+  release. Once its first key is sent, the deadline does not cut it, so on a
+  slow portal the call can take longer than its 60 seconds and the cleanup.
+  Each key press or release has 3 seconds to be answered; one that is not ends
+  the paste with an error. A chord that completes
+  frees the input lock after its keys' releases are confirmed. A chord that fails or is
   dropped with keys held frees it when its release task ends. The task tries
   to send the held keys' releases in turn within one shared 1-second bound,
   so some or all may go unsent, and then tries for 1 second to close the
-  portal session. It checks neither step's result, so restoration after such
-  a chord can run while a key is still held. The wait for the lock is
-  bounded: if it times out in-band and again in cleanup, the conditional
-  restoration proceeds after the portal session is invalidated, without
-  waiting for it to close. Cleanup bounds the Klipper read and the restoring
-  write at 3 seconds each, so a slow read cannot spend the write's bound; a
-  read that times out restores nothing. Every KDE paste failure is terminal (no other route
+  portal session, which also ends what the session holds. If the portal
+  confirms neither step, restoration can run while a key is still held; the
+  result then carries a warning, and a line on stderr says so. The wait for
+  the lock is bounded: if it times out, cleanup invalidates the portal session and goes on
+  without waiting for it to close. Cleanup bounds the Klipper read and the
+  restoring write at 3 seconds each, so a slow read cannot spend the write's
+  bound; a read that times out restores nothing. A failed restoration adds a
+  warning to the result and one line on stderr, without the text. Every KDE paste failure is terminal (no other route
   runs), and an ambiguous clipboard write is never replayed. Failures before
   paste dispatch (including a chord that fails before its dispatch commit)
   report that no input was sent, and failures after dispatch warn that input
@@ -46,14 +61,49 @@ The fork carries these runtime behavior changes:
   even when ydotool is available. For targeted literal `type_text`, focus is
   verified again after a portal request before dispatch or fallback. Every
   literal route, not only the KDE route, observes request cancellation before
-  dispatch; the non-KDE routes report an observed cancellation as "Text input
-  cancelled before dispatch." On both portal routes, the check is a one-shot
-  permit inside the helper that sends the keys, after its input-lock wait and
-  portal-owner lookup and before the first key: the non-KDE keysym helper
-  takes the KDE chord's permit in place of a last check in its caller, so a
-  wait added before dispatch cannot reopen the gap. Cancellation after the
-  first keysym does not stop the rest of the text; that stays a follow-up.
-  `scripts/paste_backend_test.py` covers these routes.
+  dispatch and reports it as "Input cancelled before dispatch. No input was
+  sent." `scripts/paste_backend_test.py` covers these routes.
+- Every input route (text, keys, pointer input, element actions, and
+  `set_value`) goes through the gate in `src/input_gate.rs`. A call gets a
+  scope with a 60-second deadline before it waits for the input lock. Each
+  sink takes a one-shot permit and commits it after its own waits, right
+  before its first irreversible write. The commit checks cancellation, the
+  deadline, and the named window's focus or, for an AT-SPI change, the
+  element's owner, and the permit owns the admitted text. A sink that sends
+  several steps can stop between them, and a running xdotool, ydotool, or wtype
+  is killed. In private test sessions, a killed xdotool or ydotool left a letter
+  and Shift down and repeating, and a killed wtype left nothing held. So the
+  server lifts the keys after killing xdotool or ydotool, but not after wtype.
+  If that fails, the call's error says that a key or button may still be held
+  down. The server kills a typing program at the latest 4 seconds before the
+  deadline, so that lifting the keys fits before it, and starts none after that.
+  After a cancellation, a portal chord that was started has up to one
+  second in total to complete. A `press_key` chord presses no further key after
+  the deadline; the deadline does not stop a KDE paste chord.
+  Modifiers that the user held and that `xdotool --clearmodifiers` lifted stay
+  up if it is killed. Releases and clipboard restoration need no permit and are
+  bounded. Another backend takes over only from one that proved it sent
+  nothing. An AT-SPI change that was sent is awaited until its call is
+  cancelled or reaches its deadline. The message then says that the change may
+  still be applied later, and nothing is retried. A call that stops while it
+  focuses its target window starts no further focus change. The window tools
+  and screen capture do not use the gate, and neither does input that a program
+  started by `run_shell` sends. `tests/input_sinks.rs` lists the functions that
+  name a known sink.
+- Closing stdin, SIGTERM, and SIGINT cancel every input call. The server then
+  waits up to 15 seconds for cleanup, which tries to release keys and buttons before it
+  restores the clipboard; a server test adds up the steps' bounds. After closed
+  stdin, rmcp first takes up to 5 seconds to finish its responses. A first
+  signal after closed stdin does not cut cleanup short. A second signal ends
+  it at once, which can leave a key or button held down or the pasted text on
+  the clipboard. For the clipboard, one stderr line says that the previous
+  contents were not restored. Many clients close stdin, send SIGTERM a few
+  seconds later, and SIGKILL soon after, so the full wait helps only where the
+  client allows it. The exit kills helpers that run through
+  `src/command_runner.rs`, including the command that `run_shell` is running,
+  but not what such a command put in a process group of its own.
+  `tests/server_exit.rs` and `scripts/kde_paste_cancellation_test.py` cover the
+  exit.
 - Input and window geometry, absolute pointer setup and drag use cached
   dimensions only (no screenshots), from an earlier explicit capture. Without
   them, optional feedback is omitted, the uinput absolute pointer is not

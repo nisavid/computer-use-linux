@@ -13,7 +13,6 @@ use std::{
     io::{Cursor, Read},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::process::Command;
@@ -437,37 +436,22 @@ async fn capture_with_gnome_screenshot() -> Result<RawScreenshotCapture> {
     // foreground window required. `tokio::process::Command` searches PATH and
     // provides an async, non-polling wait.
     let mut command = Command::new("gnome-screenshot");
-    command
-        .args(["-f", filename])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = match crate::command_runner::spawn_retrying_busy(&mut command).await {
-        Ok(child) => child,
-        Err(error) => {
-            cleanup_gnome_requested_path(&path);
-            return Err(error).context("failed to spawn gnome-screenshot");
+    command.args(["-f", filename]);
+    let captured = crate::command_runner::output_with_timeout(
+        command,
+        "run gnome-screenshot",
+        GNOME_SCREENSHOT_TIMEOUT,
+    )
+    .await
+    .and_then(|output| {
+        if output.status.success() {
+            return Ok(());
         }
-    };
-
-    // A hung capture must not block the tool forever, so bound the wait and
-    // kill the child if it outlives the deadline.
-    let status = match tokio::time::timeout(GNOME_SCREENSHOT_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(error)) => {
-            cleanup_gnome_requested_path(&path);
-            return Err(error).context("failed to wait for gnome-screenshot");
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            cleanup_gnome_requested_path(&path);
-            bail!("gnome-screenshot timed out");
-        }
-    };
-
-    if !status.success() {
+        bail!("gnome-screenshot exited with {}", output.status)
+    });
+    if let Err(error) = captured {
         cleanup_gnome_requested_path(&path);
-        bail!("gnome-screenshot exited with {status}");
+        return Err(error);
     }
 
     read_png_as_capture(
