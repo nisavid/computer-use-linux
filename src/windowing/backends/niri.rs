@@ -22,6 +22,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
+use tokio::process::Command;
 
 pub const NIRI_BACKEND: &str = "niri";
 
@@ -80,31 +81,38 @@ pub async fn list_windows() -> Result<Vec<WindowInfo>> {
 /// window is now focused". Callers that need certainty re-query the focused
 /// window, which is what the server's focus verification already does.
 pub async fn activate_window(window_id: u64) -> Result<()> {
-    tokio::task::spawn_blocking(move || activate_window_blocking(window_id))
-        .await
-        .context("niri focus task panicked")?
+    let socket = niri_socket_path()
+        .with_context(|| format!("niri action focus-window --id {window_id} failed"))?;
+    activate_window_at(Path::new("niri"), socket, window_id).await
 }
 
-fn activate_window_blocking(window_id: u64) -> Result<()> {
+/// The two attempts are awaited one after the other, so that dropping this
+/// future during the first one never starts the second.
+async fn activate_window_at(niri: &Path, socket: PathBuf, window_id: u64) -> Result<()> {
+    let mut command = Command::new(niri);
+    command
+        .args(["msg", "action", "focus-window", "--id"])
+        .arg(window_id.to_string())
+        .env("NIRI_SOCKET", &socket);
+    let Err(cli_error) = command_runner::output(command, "run niri msg")
+        .await
+        .and_then(|output| ensure_cli_succeeded(&output))
+    else {
+        return Ok(());
+    };
+
     let request = format!("{{\"Action\":{{\"FocusWindow\":{{\"id\":{window_id}}}}}}}");
-    let cli_args = [
-        "msg",
-        "action",
-        "focus-window",
-        "--id",
-        &window_id.to_string(),
-    ];
-    match cli_action(&cli_args) {
-        Ok(()) => Ok(()),
-        Err(cli_error) => match socket_request(&request)
-            .and_then(|reply| ensure_socket_action_succeeded(&request, &reply))
-        {
-            Ok(()) => Ok(()),
-            Err(socket_error) => Err(anyhow!(
-                "niri action focus-window --id {window_id} failed: {cli_error:#} (the direct niri IPC fallback also failed: {socket_error:#})"
-            )),
-        },
-    }
+    tokio::task::spawn_blocking(move || {
+        let reply = socket_request_at(&socket, &request)?;
+        ensure_socket_action_succeeded(&request, &reply)
+    })
+    .await
+    .context("niri focus task panicked")?
+    .map_err(|socket_error| {
+        anyhow!(
+            "niri action focus-window --id {window_id} failed: {cli_error:#} (the direct niri IPC fallback also failed: {socket_error:#})"
+        )
+    })
 }
 
 fn list_windows_with_transport() -> Result<(Vec<WindowInfo>, &'static str)> {
@@ -285,10 +293,9 @@ fn cli_value(cli_args: &[&str], key: &str) -> Result<Value> {
     parse_reply(&String::from_utf8_lossy(&output.stdout), key)
 }
 
-fn cli_action(cli_args: &[&str]) -> Result<()> {
-    let output = niri_cli(cli_args)?;
+fn ensure_cli_succeeded(output: &std::process::Output) -> Result<()> {
     if !output.status.success() {
-        bail!("{}", command_detail(&output));
+        bail!("{}", command_detail(output));
     }
     Ok(())
 }
@@ -979,6 +986,83 @@ mod tests {
             assert_eq!(positive_dimension(value), None);
         }
         assert_eq!(positive_dimension(0.5), Some(1));
+    }
+
+    /// Focus window 7 through a `niri` that takes half a second to fail, and
+    /// return the result with the request that reached the socket, if any.
+    /// With `cancel`, the call is dropped while `niri` runs.
+    async fn focus_through_a_failing_niri(cancel: bool) -> (Option<Result<()>>, Option<String>) {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let dir = TempDir::new();
+        let niri = dir.0.join("niri");
+        let started = dir.0.join("started");
+        fs::write(
+            &niri,
+            format!(
+                "#!/bin/sh\n: > '{}'\nsleep 0.5\necho refused >&2\nexit 1\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&niri, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.0.join("niri.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            // Longer than the failing `niri` takes.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut request = String::new();
+                    BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut request)
+                        .unwrap();
+                    stream.write_all(b"{\"Ok\":\"Handled\"}\n").unwrap();
+                    return Some(request);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            None
+        });
+
+        let focus = activate_window_at(&niri, socket, 7);
+        let result = if cancel {
+            tokio::select! {
+                result = focus => Some(result),
+                () = async {
+                    while !started.exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => None,
+            }
+        } else {
+            Some(focus.await)
+        };
+        let request = tokio::task::spawn_blocking(|| server.join().unwrap())
+            .await
+            .unwrap();
+        (result, request)
+    }
+
+    #[tokio::test]
+    async fn focus_falls_back_to_the_socket_when_niri_msg_fails() {
+        let (result, request) = focus_through_a_failing_niri(false).await;
+        result.expect("the focus was cancelled").unwrap();
+        assert_eq!(
+            request.as_deref(),
+            Some("{\"Action\":{\"FocusWindow\":{\"id\":7}}}\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_focus_cancelled_during_niri_msg_never_reaches_the_socket() {
+        let (result, request) = focus_through_a_failing_niri(true).await;
+        assert!(
+            result.is_none(),
+            "niri msg finished before the cancellation"
+        );
+        assert_eq!(request, None);
     }
 
     #[test]
