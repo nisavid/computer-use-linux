@@ -1,5 +1,6 @@
 //! How the stdio server ends while a call is in flight. A fake xdotool stands
-//! in for the input program, so no input is sent.
+//! in for the input program, and the server cannot find the desktop that runs
+//! the test, so no input is sent.
 
 use serde_json::json;
 use std::{
@@ -31,6 +32,12 @@ impl Drop for Server {
 
 impl Server {
     /// The fake xdotool records its arguments and its pid. Pressing a key hangs.
+    ///
+    /// The server looks for a desktop in its parents' environment, systemd, and
+    /// /run/user, but keeps what is already set. So every variable that it looks
+    /// for names something that does not exist. An X11 session with a display
+    /// selects xdotool and rules out the portal, wtype, and WAYLAND_DISPLAY. A
+    /// fallback to ydotool finds a fake that fails and shows up in `calls`.
     fn start() -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -39,17 +46,36 @@ impl Server {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).unwrap();
-        let xdotool = dir.join("xdotool");
-        fs::write(
-            &xdotool,
-            "#!/bin/sh\necho \"$*\" >> \"${0%/*}/calls\"\n\
+        write_program(
+            &dir.join("xdotool"),
+            "echo \"$*\" >> \"${0%/*}/calls\"\n\
              [ \"$1\" = key ] || exit 0\nprintf %s $$ > \"${0%/*}/pid\"\nexec sleep 60\n",
-        )
-        .unwrap();
-        fs::set_permissions(&xdotool, fs::Permissions::from_mode(0o700)).unwrap();
+        );
+        for name in ["ydotool", "wtype"] {
+            write_program(
+                &dir.join(name),
+                "echo \"${0##*/} $*\" >> \"${0%/*}/calls\"\nexit 1\n",
+            );
+        }
+        let missing = dir.join("missing");
         let mut child = Command::new(env!("CARGO_BIN_EXE_computer-use-linux"))
             .arg("mcp")
+            .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("HOME", &dir)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("DISPLAY", missing.join("display"))
+            .env("XAUTHORITY", missing.join("xauthority"))
+            .env("YDOTOOL_SOCKET", missing.join("ydotool"))
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", missing.join("bus").display()),
+            )
+            .env("XDG_CURRENT_DESKTOP", "none")
+            .env("XDG_SESSION_DESKTOP", "none")
+            .env("DESKTOP_SESSION", "none")
+            .env("HYPRLAND_INSTANCE_SIGNATURE", "none")
             .env("COMPUTER_USE_LINUX_FORCE_XDOTOOL_KEYBOARD", "1")
             .env("COMPUTER_USE_LINUX_ENABLE_SHELL", "1")
             .env("COMPUTER_USE_LINUX_SCREENSHOT_BACKEND", "gnome-screenshot")
@@ -92,15 +118,10 @@ impl Server {
     fn hang_helper(&mut self, tool: &str, name: &str) -> u32 {
         let program = self.dir.join(name);
         let pid = self.dir.join("helper-pid");
-        fs::write(
+        write_program(
             &program,
-            format!(
-                "#!/bin/sh\nprintf %s $$ > '{}'\nexec sleep 60\n",
-                pid.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            &format!("printf %s $$ > '{}'\nexec sleep 60\n", pid.display()),
+        );
         self.call(2, tool, json!({}));
         wait_for_pid(&pid)
     }
@@ -128,6 +149,11 @@ impl Server {
         );
         assert!(!is_running(pid), "the input program outlived the server");
     }
+}
+
+fn write_program(path: &Path, script: &str) {
+    fs::write(path, format!("#!/bin/sh\n{script}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 fn wait_for_pid(path: &Path) -> u32 {
