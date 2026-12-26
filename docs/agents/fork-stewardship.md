@@ -81,21 +81,24 @@ The fork carries these runtime behavior changes:
   warning. It asks the process that owned the backend's name when the portal had
   answered `Start`. The portal keeps a session whose backend has gone and goes
   on accepting its input, which then reaches nothing. So once that process loses
-  the name or leaves the bus, the server sends no more input on the session, and
-  the next call starts a new one. That also covers clicks and drags. A backend
-  that has left the bus holds nothing, because KWin releases its keys; a bus
-  that does not answer does not show that it has left. An `UnknownProperty`
-  error from the backend counts as an answer; an `UnknownInterface` error to the
-  first question turns the check off for that call. This uses an interface that
-  is internal to KDE's portal and shows that the backend handled the keys, not
-  that KWin did. Clicks and drags do not ask, and other desktops have no such
-  check, so a frozen backend goes unnoticed there. If no KDE backend was on the
-  bus after `Start`, and none had left it since before the session was created,
-  another backend serves the session, as `portals.conf` can choose, and there is
-  no check either. If the bus could not say, the session is not used. The server
-  cannot see which backend serves a session: if another one does while KDE's
-  also runs, for example for file dialogs, the answers come from KDE's and show
-  nothing about the keys.
+  the name or leaves the bus, the server presses no new key or button on the
+  session, though it still sends the releases that it owes, and the next call
+  starts a new one. That also covers clicks and drags. A backend that has left
+  the bus holds nothing, because KWin releases its keys; a bus that does not
+  answer does not show that it has left. An `UnknownProperty` error from the
+  backend counts as an answer; an `UnknownInterface` error to the first question
+  turns the check off for that call. This uses an interface that is internal to
+  KDE's portal and shows that the backend handled the keys, not that KWin did.
+  Clicks and drags do not ask, and other desktops have no such check, so a
+  frozen backend goes unnoticed there. If no KDE backend was on the bus after
+  `Start`, and none had left it since before the session was created, another
+  backend serves the session, as `portals.conf` can choose, and there is no
+  check either; a KDE backend that starts and leaves later does not end that
+  session. If the bus could not say, the session is not used. The server cannot
+  see which backend serves a session: if another one does while KDE's also runs,
+  for example for file dialogs, the answers come from KDE's and show nothing
+  about the keys. A frozen serving backend can then go unnoticed, and KDE's
+  leaving the bus can wrongly count as a release, with no held-key warning.
 - Literal `type_text` never falls back to raw typing on its own: the xdotool
   and wtype fallback routes refuse, with no layout-safe route it refuses
   before input, and raw ydotool literal typing runs only under

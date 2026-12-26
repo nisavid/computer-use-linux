@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio::time::Instant;
 use xkeysym::Keysym;
 use zbus::{
@@ -94,6 +94,8 @@ struct PortalConnection {
     kde: bool,
     /// The KDE portal backend that the session depends on.
     backend: Option<KdeBackend>,
+    /// Tells the monitor that the session does not depend on a KDE backend.
+    unbound: Arc<Notify>,
     _monitor: Arc<PortalOwnerMonitor>,
 }
 struct PortalOwnerMonitor(tokio::task::JoinHandle<()>);
@@ -140,8 +142,24 @@ impl PortalConnection {
             let current = Arc::new(AtomicBool::new(true));
             let watched_owner = owner.clone();
             let watched_current = Arc::clone(&current);
+            let unbound = Arc::new(Notify::new());
+            let watched_unbound = Arc::clone(&unbound);
             let monitor = tokio::spawn(async move {
-                while let Some(change) = changes.next().await {
+                let mut kde_counts = kde;
+                loop {
+                    let change = tokio::select! {
+                        // Read the changes that came before the notice first: a
+                        // backend that left by then may have served `Start`.
+                        biased;
+                        change = changes.next() => change,
+                        () = watched_unbound.notified() => {
+                            kde_counts = false;
+                            continue;
+                        }
+                    };
+                    let Some(change) = change else {
+                        break;
+                    };
                     let Ok(args) = change.args() else {
                         break;
                     };
@@ -149,7 +167,7 @@ impl PortalConnection {
                     // accepts input for it that reaches nothing. The first start
                     // of the backend has no old owner.
                     let lost = match args.old_owner().as_ref() {
-                        Some(_) if args.name() == kde_backend::SERVICE => true,
+                        Some(_) if args.name() == kde_backend::SERVICE => kde_counts,
                         old => old == Some(watched_owner.inner()),
                     };
                     if lost {
@@ -165,6 +183,7 @@ impl PortalConnection {
                 current,
                 kde,
                 backend: None,
+                unbound,
                 _monitor: Arc::new(PortalOwnerMonitor(monitor)),
             })
         })
@@ -173,11 +192,14 @@ impl PortalConnection {
     }
     /// Tie the session to the KDE portal backend. Call this once the portal has
     /// answered `Start`. If no KDE backend runs then, and none left since this
-    /// connection opened, another backend served the session. A lookup that fails
-    /// does not show that, so it is an error.
+    /// connection opened, another backend served the session, and KDE's can come
+    /// and go. A lookup that fails does not show that, so it is an error.
     async fn bind_backend(&mut self) -> Result<()> {
         if self.kde {
             self.backend = KdeBackend::find(&self.bus).await?;
+            if self.backend.is_none() {
+                self.unbound.notify_one();
+            }
         }
         Ok(())
     }
@@ -984,6 +1006,23 @@ pub(crate) struct ChordError {
     pub(crate) key_sent: bool,
 }
 
+impl ChordError {
+    /// The error of a `press_key` call, with what it may have sent.
+    pub(crate) fn press_key_message(&self) -> String {
+        let error = &self.error;
+        // A stop says itself what was sent.
+        if error.is::<Stopped>() {
+            format!("{error:#}")
+        } else if self.key_sent {
+            format!("{error:#}; input may be partial, inspect before retrying")
+        } else if self.committed {
+            format!("{error:#}. The shortcut was not sent, only its modifiers at most.")
+        } else {
+            format!("{error:#}")
+        }
+    }
+}
+
 /// Press `key` while holding `modifiers`. Keysyms are resolved by the
 /// compositor against the live keymap, so remapped modifiers still act as
 /// the requested modifier; keycodes are physical positions.
@@ -1041,9 +1080,9 @@ async fn send_key_chord(
         let mut modifier_late = false;
         for modifier in modifiers.iter().copied() {
             may_continue()?;
-            modifier_late |= release_guard.press(&proxy, modifier).await.context(
-                "The key was not sent, because the remote desktop portal did not accept its modifier",
-            )?;
+            let pressed = release_guard.press(&proxy, modifier).await;
+            modifier_late |=
+                pressed.context("The remote desktop portal did not confirm a modifier")?;
         }
         let ready = async {
             if recheck || modifier_late {
@@ -3739,6 +3778,7 @@ mod tests {
             current: Arc::new(AtomicBool::new(true)),
             kde: false,
             backend: None,
+            unbound: Arc::default(),
             _monitor: Arc::new(PortalOwnerMonitor(tokio::spawn(std::future::pending()))),
         };
         assert!(remote_desktop_persistence_if_requested(&connection, true)

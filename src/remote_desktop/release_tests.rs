@@ -134,6 +134,7 @@ const V_DOWN: (i32, u32) = (V, KEY_PRESSED);
 const V_UP: (i32, u32) = (V, KEY_RELEASED);
 const CHORD: [(i32, u32); 4] = [CONTROL_DOWN, V_DOWN, V_UP, CONTROL_UP];
 const SLOW: Duration = Duration::from_millis(600);
+const ONLY_MODIFIERS: &str = ". The shortcut was not sent, only its modifiers at most.";
 
 /// Long enough for a loaded machine, and well under any key repeat delay that
 /// the delayed replies would exceed.
@@ -211,11 +212,40 @@ async fn the_key_is_never_pressed_without_an_answer_for_its_modifier() {
     let session = keyboard(&portal.connection);
     let failure = chord(&session, permit()).await.unwrap_err();
     assert!(failure.committed && !failure.key_sent);
-    let error = format!("{:#}", failure.error);
-    assert!(error.contains("was not sent") && error.contains("timed out"));
+    let message = failure.press_key_message();
+    assert!(message.starts_with("The remote desktop portal did not confirm a modifier: "));
+    assert!(message.contains("timed out"), "{message}");
+    assert!(message.ends_with(ONLY_MODIFIERS), "{message}");
+    assert_eq!(message.matches("not sent").count(), 1, "{message}");
     session.wait_for_input_idle().await;
     assert_eq!(session.release_warning(), Some(UNRELEASED_WARNING));
     assert_eq!(portal.events(), [CONTROL_DOWN, CONTROL_UP, CLOSE]);
+}
+
+#[tokio::test]
+async fn a_session_lost_after_a_modifier_says_that_the_key_was_not_sent() {
+    let mut portal = ScriptedPortal::start(|event| match event {
+        CONTROL_DOWN => After(SLOW),
+        _ => NOW,
+    })
+    .await;
+    let backend = Backend::start(&mut portal, [Reads::Value]).await;
+    let session = keyboard(&portal.connection);
+    let scope = scope();
+    let modifiers = [PortalKey::Keysym(CONTROL)];
+    let key = PortalKey::Keysym(V);
+    let lose = async {
+        wait_until(|| !portal.events().is_empty()).await;
+        backend.exit().await;
+    };
+    let permit = key_permit(&scope);
+    let press = press_key_chord(&session, &modifiers, key, false, permit, || {});
+    let failure = tokio::join!(press, lose).0.unwrap_err();
+    let message = failure.press_key_message();
+    assert!(message.contains("no longer valid"), "{message}");
+    assert!(message.ends_with(ONLY_MODIFIERS), "{message}");
+    session.wait_for_input_idle().await;
+    assert_eq!(portal.events(), [CONTROL_DOWN, CONTROL_UP]);
 }
 
 #[tokio::test]
@@ -584,6 +614,19 @@ async fn a_session_that_another_backend_opened_is_not_checked() {
     let backend = Backend::run(&portal._bus, [Reads::Nothing]).await;
     assert_eq!(portal.paste().await, (None, None));
     assert_eq!(backend.unread(), 1);
+    // Nor does its exit.
+    backend.exit().await;
+    let bus = &portal.connection.bus;
+    while KdeBackend::find(bus).await.unwrap().is_some() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(portal.paste().await, (None, None));
+    let buttons = pointer(&portal.connection);
+    let input_guard = Arc::clone(&buttons.input_lock).lock_owned().await;
+    let (start, end) = ((1, 1.0, 1.0), (1, 9.0, 9.0));
+    drag_between(&buttons, input_guard, start, end, permit())
+        .await
+        .unwrap();
     assert!(portal.connection.is_current());
 }
 
@@ -596,6 +639,27 @@ async fn a_backend_that_left_before_the_session_was_tied_to_it_ends_the_session(
     wait_until(|| !portal.connection.is_current()).await;
     let session = keyboard(&portal.connection);
     assert_no_input(&portal, &session, SESSION_ENDED).await;
+}
+
+#[tokio::test]
+async fn a_backend_that_left_before_the_binding_counts_although_the_monitor_runs_later() {
+    let portal = ScriptedPortal::start(|_| NOW).await;
+    let bus = portal.connection.bus.clone();
+    // The monitor runs only while its own runtime blocks on something.
+    let open = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let connection = runtime.block_on(PortalConnection::open(bus, true));
+        (runtime, connection.unwrap())
+    };
+    let (monitor, mut connection) = tokio::task::spawn_blocking(open).await.unwrap();
+    Backend::run(&portal._bus, []).await.exit().await;
+    connection.bind_backend().await.unwrap();
+    assert!(connection.backend.is_none() && connection.is_current());
+    let run = move || monitor.block_on(wait_until(|| !connection.is_current()));
+    tokio::task::spawn_blocking(run).await.unwrap();
 }
 
 #[tokio::test]
@@ -746,8 +810,9 @@ async fn a_cancelled_chord_completes_but_does_not_wait_long_for_replies() {
         match result {
             Ok(()) => assert!(answered && portal.events() == CHORD),
             Err(failure) => {
-                let message = failure.error.to_string();
+                let message = failure.press_key_message();
                 assert!(!answered && message.contains("was stopped"), "{message}");
+                assert!(message.ends_with(ONLY_MODIFIERS), "{message}");
                 assert_eq!(portal.events(), [CONTROL_DOWN, CONTROL_UP, CLOSE]);
                 assert_eq!(session.release_warning(), Some(UNRELEASED_WARNING));
             }
@@ -781,7 +846,9 @@ async fn the_deadline_stops_a_chord_between_keys_unless_its_time_was_reserved() 
             assert_eq!(pressed, [1, 2, 3, 4, 5, 6, V]);
         } else {
             assert!((1..7).contains(&pressed.len()), "{events:?}");
-            assert!(result.unwrap_err().error.is::<Stopped>());
+            let failure = result.unwrap_err();
+            assert!(failure.error.is::<Stopped>());
+            assert_eq!(failure.press_key_message(), failure.error.to_string());
         }
     }
 }

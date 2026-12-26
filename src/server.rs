@@ -1865,15 +1865,10 @@ impl ComputerUseLinux {
                         ))
                     }
                     Err(failure) => {
-                        // A stop says itself what was sent.
-                        let stopped = failure.error.is::<Stopped>();
-                        if !stopped {
+                        if !failure.error.is::<Stopped>() {
                             self.clear_portal_keyboard_session(&session);
                         }
-                        let mut message = format!("{:#}", failure.error);
-                        if failure.key_sent && !stopped {
-                            message.push_str("; input may be partial, inspect before retrying");
-                        }
+                        let message = failure.press_key_message();
                         let output =
                             action_result_with_focus("press_key", Err(message), received, focus);
                         let _ =

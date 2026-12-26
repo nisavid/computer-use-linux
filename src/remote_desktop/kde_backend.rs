@@ -6,7 +6,9 @@
 //! later call shows that it has handled every event that was answered before.
 //!
 //! This uses an interface that is internal to the portal. It shows nothing
-//! about KWin, which gets the events from the backend.
+//! about KWin, which gets the events from the backend. If another backend serves
+//! the session while this one also runs, neither its answers nor its exit show
+//! anything about the keys.
 
 use anyhow::{Context, Result};
 use std::time::Duration;
