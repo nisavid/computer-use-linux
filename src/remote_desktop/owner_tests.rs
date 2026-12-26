@@ -1,4 +1,8 @@
 use super::*;
+use crate::input_gate::{
+    testing::{permit, scope},
+    Stopped,
+};
 use std::{
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
@@ -12,12 +16,21 @@ async fn type_text_with_keysyms(
     keysyms: &[i32],
     permit_dispatch: impl Fn() -> bool,
 ) -> Result<bool> {
-    crate::input_gate::testing::with_permit(
-        "a",
+    let text: String = keysyms
+        .iter()
+        .map(|keysym| Keysym::new(*keysym as u32).key_char().unwrap())
+        .collect();
+    let result = crate::input_gate::testing::with_permit(
+        &text,
         || !permit_dispatch(),
-        |permit| super::type_text_with_keysyms(session, keysyms, permit),
+        |permit| super::type_text_with_keysyms(session, permit),
     )
-    .await
+    .await;
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.is::<Stopped>() => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 const SESSION: &str = "/org/freedesktop/portal/desktop/session/test/session";
 struct TestBus {
@@ -219,15 +232,15 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
         assert!(type_text_with_keysyms(&keyboard, &[97], || true)
             .await
             .unwrap());
-        assert!(press_key_chord_if(
+        press_key_chord(
             &keyboard,
             &[PortalKey::Keycode(29)],
             PortalKey::Keycode(30),
-            || true
+            permit(),
         )
         .await
-        .unwrap());
-        scroll(&pointer, None, ScrollDirection::Down, 1)
+        .unwrap();
+        scroll(&pointer, None, ScrollDirection::Down, 1, permit())
             .await
             .unwrap();
         let in_flight = remote_desktop_proxy(&connection).await.unwrap();
@@ -245,9 +258,11 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
         assert!(type_text_with_keysyms(&cached_keyboard, &[98], || true)
             .await
             .is_err());
-        assert!(scroll(&cached_pointer, None, ScrollDirection::Down, 1)
-            .await
-            .is_err());
+        assert!(
+            scroll(&cached_pointer, None, ScrollDirection::Down, 1, permit())
+                .await
+                .is_err()
+        );
         assert!(select_monitor_sources(&connection, &handle).await.is_err());
         notify_keyboard_keysym(&in_flight, &handle, 99, KEY_RELEASED)
             .await
@@ -447,11 +462,15 @@ async fn portal_owner_cleanup_guards_keep_the_original_destination() {
         let mut keys = KeyboardReleaseGuard::new(
             &keyboard,
             Arc::clone(&keyboard.input_lock).lock_owned().await,
+            scope(),
         );
         keys.push(PortalKey::Keysym(97));
         keys.push(PortalKey::Keycode(29));
-        let mut button =
-            PointerReleaseGuard::new(&pointer, Arc::clone(&pointer.input_lock).lock_owned().await);
+        let mut button = PointerReleaseGuard::new(
+            &pointer,
+            Arc::clone(&pointer.input_lock).lock_owned().await,
+            scope(),
+        );
         button.arm(BTN_LEFT);
         let cleanup =
             PortalSessionCleanup::new(connection.clone(), keyboard.session_handle.clone());
@@ -543,7 +562,33 @@ impl MockTypingPortal {
         self.0.send((state, tx)).unwrap();
         let _ = rx.await;
     }
+
+    async fn notify_pointer_motion_absolute(
+        &self,
+        _session: OwnedObjectPath,
+        _options: HashMap<String, OwnedVariant>,
+        _stream: u32,
+        _x: f64,
+        _y: f64,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send((MOTION, tx)).unwrap();
+        let _ = rx.await;
+    }
+
+    async fn notify_pointer_button(
+        &self,
+        _session: OwnedObjectPath,
+        _options: HashMap<String, OwnedVariant>,
+        _button: i32,
+        state: u32,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send((state, tx)).unwrap();
+        let _ = rx.await;
+    }
 }
+const MOTION: u32 = 10;
 struct MockTypingSession(
     tokio::sync::mpsc::UnboundedSender<(u32, tokio::sync::oneshot::Sender<()>)>,
 );
@@ -663,4 +708,89 @@ async fn typing_permit_observes_cancellation_after_the_input_lock_wait() {
     );
     assert!(session.is_valid());
     assert!(session.input_lock.try_lock().is_ok());
+}
+
+/// Runs `input` against a portal that answers one event at a time, and cancels
+/// the call before the answer to event `cancel_at`. Returns the events that the
+/// portal saw, with a session close as 2.
+async fn events_when_cancelled_at<Fut>(
+    cancel_at: usize,
+    expected: usize,
+    input: impl FnOnce(PortalConnection, OwnedObjectPath, crate::input_gate::Permit) -> Fut,
+) -> (Vec<u32>, String)
+where
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let bus = TestBus::start();
+    let service = bus.connect().await;
+    let client = bus.connect().await;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let path =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/test/stop").unwrap();
+    service
+        .object_server()
+        .at(PORTAL_DESKTOP_PATH, MockTypingPortal(tx.clone()))
+        .await
+        .unwrap();
+    service
+        .object_server()
+        .at(path.clone(), MockTypingSession(tx))
+        .await
+        .unwrap();
+    service.request_name(PORTAL_DESKTOP_SERVICE).await.unwrap();
+    let scope = scope();
+    let permit = scope.permit(
+        scope.admit_text("ab").unwrap(),
+        crate::input_gate::Target::Unnamed,
+    );
+    let connection = PortalConnection::new(client).await.unwrap();
+    let task = tokio::spawn(input(connection, path, permit));
+    let mut seen = Vec::new();
+    while seen.len() < expected {
+        let (event, reply) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if seen.len() == cancel_at {
+            drop(scope.cancel_on_drop());
+        }
+        seen.push(event);
+        reply.send(()).unwrap();
+    }
+    let error = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.is::<Stopped>(), "{error:#}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(events.try_recv().is_err(), "input continued after {seen:?}");
+    (seen, error.to_string())
+}
+#[tokio::test]
+async fn portal_text_stops_between_characters() {
+    let (events, message) = events_when_cancelled_at(0, 2, |connection, path, permit| async move {
+        let mut session = keyboard(&connection);
+        session.session_handle = path;
+        super::type_text_with_keysyms(&session, permit).await
+    })
+    .await;
+    // The first character is finished and the second is never pressed.
+    assert_eq!(events, [KEY_PRESSED, KEY_RELEASED]);
+    assert!(message.contains("may be partial"), "{message}");
+}
+#[tokio::test]
+async fn a_cancelled_portal_drag_releases_the_button_without_reaching_the_end() {
+    let (events, message) = events_when_cancelled_at(1, 4, |connection, path, permit| async move {
+        let mut session = pointer(&connection);
+        session.session_handle = path;
+        let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
+        drag_between(&session, input_guard, (1, 1.0, 1.0), (1, 9.0, 9.0), permit).await
+    })
+    .await;
+    assert_eq!(
+        events,
+        [MOTION, POINTER_BUTTON_PRESSED, POINTER_BUTTON_RELEASED, 2]
+    );
+    assert!(message.contains("may be partial"), "{message}");
 }

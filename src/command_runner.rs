@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use std::{
+    future::Future,
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt as _},
     process::{Command as StdCommand, Output, Stdio},
@@ -51,7 +52,7 @@ pub(crate) async fn spawn_retrying_busy(command: &mut Command) -> io::Result<Chi
     spawn_retrying_busy_checked(command, || Ok(())).await
 }
 
-pub(crate) async fn spawn_retrying_busy_checked(
+async fn spawn_retrying_busy_checked(
     command: &mut Command,
     check_spawn: impl Fn() -> io::Result<()>,
 ) -> io::Result<Child> {
@@ -77,18 +78,58 @@ pub(crate) async fn output_with_timeout(
     action: &str,
     timeout: Duration,
 ) -> Result<Output> {
-    output_with_input(command, action, timeout, None, || Ok(())).await
+    run_command(
+        command,
+        action,
+        timeout,
+        None,
+        || Ok(()),
+        std::future::pending(),
+    )
+    .await
+    .map_err(|error| match error {
+        CommandError::NotStarted(error) => {
+            anyhow::Error::new(error).context(format!("failed to {action}"))
+        }
+        CommandError::Unfinished(error) => error,
+    })
 }
 
-/// Check permission before each spawn attempt. A started child is supervised normally.
-pub(crate) async fn output_with_stdin_checked(
-    command: Command,
+#[derive(Debug)]
+pub(crate) enum CommandError {
+    /// The program never ran.
+    NotStarted(io::Error),
+    /// The program started but did not finish by itself, or its output was
+    /// lost. Its process group has been killed.
+    Unfinished(anyhow::Error),
+}
+
+/// Run a program that `check_spawn` can refuse before each spawn attempt, and
+/// that is killed with its process group when `stop` completes.
+pub(crate) async fn run_command(
+    mut command: Command,
     action: &str,
     timeout: Duration,
-    input: Vec<u8>,
+    input: Option<Vec<u8>>,
     check_spawn: impl Fn() -> io::Result<()>,
-) -> Result<Output> {
-    output_with_input(command, action, timeout, Some(input), check_spawn).await
+    stop: impl Future<Output = ()>,
+) -> Result<Output, CommandError> {
+    command
+        .kill_on_drop(true)
+        .process_group(0)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = spawn_retrying_busy_checked(&mut command, check_spawn)
+        .await
+        .map_err(CommandError::NotStarted)?;
+    supervise_child(child, action, timeout, input, stop)
+        .await
+        .map_err(CommandError::Unfinished)
 }
 
 pub(crate) fn output_blocking(command: &mut StdCommand, action: &str) -> Result<Output> {
@@ -108,6 +149,7 @@ pub(crate) fn output_blocking_with_timeout(
     let mut child =
         spawn_std_retrying_busy(command).with_context(|| format!("failed to {action}"))?;
     let pgid = i32::try_from(child.id()).context("child process id did not fit in i32")?;
+    let mut process_group = ProcessGroupGuard::new(pgid);
     let mut stdout = child
         .stdout
         .take()
@@ -119,7 +161,7 @@ pub(crate) fn output_blocking_with_timeout(
     if let Err(error) =
         set_nonblocking(stdout.as_raw_fd()).and_then(|()| set_nonblocking(stderr.as_raw_fd()))
     {
-        terminate_blocking_process(&mut child, pgid);
+        terminate_blocking_process(&mut child, &mut process_group);
         return Err(error).with_context(|| format!("failed to configure {action} output pipes"));
     }
 
@@ -134,7 +176,7 @@ pub(crate) fn output_blocking_with_timeout(
             match drain_nonblocking(&mut stdout, &mut stdout_bytes) {
                 Ok(eof) => stdout_eof = eof,
                 Err(error) => {
-                    terminate_blocking_process(&mut child, pgid);
+                    terminate_blocking_process(&mut child, &mut process_group);
                     return Err(error)
                         .with_context(|| format!("failed to collect {action} stdout"));
                 }
@@ -144,7 +186,7 @@ pub(crate) fn output_blocking_with_timeout(
             match drain_nonblocking(&mut stderr, &mut stderr_bytes) {
                 Ok(eof) => stderr_eof = eof,
                 Err(error) => {
-                    terminate_blocking_process(&mut child, pgid);
+                    terminate_blocking_process(&mut child, &mut process_group);
                     return Err(error)
                         .with_context(|| format!("failed to collect {action} stderr"));
                 }
@@ -153,6 +195,7 @@ pub(crate) fn output_blocking_with_timeout(
         if stdout_eof && stderr_eof {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    process_group.disarm();
                     return Ok(Output {
                         status,
                         stdout: stdout_bytes,
@@ -161,13 +204,13 @@ pub(crate) fn output_blocking_with_timeout(
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    terminate_blocking_process(&mut child, pgid);
+                    terminate_blocking_process(&mut child, &mut process_group);
                     return Err(error).with_context(|| format!("failed to wait for {action}"));
                 }
             }
         }
         if StdInstant::now() >= deadline {
-            terminate_blocking_process(&mut child, pgid);
+            terminate_blocking_process(&mut child, &mut process_group);
             return Err(timeout_error(action, timeout));
         }
         // Wait for pipe activity instead of sleeping through newly available
@@ -194,7 +237,7 @@ pub(crate) fn output_blocking_with_timeout(
             if result < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {
-                    terminate_blocking_process(&mut child, pgid);
+                    terminate_blocking_process(&mut child, &mut process_group);
                     return Err(error)
                         .with_context(|| format!("failed to wait for {action} output"));
                 }
@@ -203,38 +246,12 @@ pub(crate) fn output_blocking_with_timeout(
     }
 }
 
-async fn output_with_input(
-    mut command: Command,
-    action: &str,
-    timeout: Duration,
-    input: Option<Vec<u8>>,
-    check_spawn: impl Fn() -> io::Result<()>,
-) -> Result<Output> {
-    command
-        .kill_on_drop(true)
-        .process_group(0)
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = spawn_retrying_busy_checked(&mut command, check_spawn)
-        .await
-        .with_context(|| format!("failed to {action}"))?;
-    supervise_child(child, action, timeout, input).await
-}
-
-pub(crate) async fn output_child(child: Child, action: &str, timeout: Duration) -> Result<Output> {
-    supervise_child(child, action, timeout, None).await
-}
-
 async fn supervise_child(
     mut child: Child,
     action: &str,
     timeout: Duration,
     input: Option<Vec<u8>>,
+    stop: impl Future<Output = ()>,
 ) -> Result<Output> {
     let pid = child
         .id()
@@ -260,7 +277,7 @@ async fn supervise_child(
     };
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let (result_tx, result_rx) = oneshot::channel();
+    let (result_tx, mut result_rx) = oneshot::channel();
     let deadline = Instant::now() + timeout;
     let action = action.to_string();
     tokio::spawn(async move {
@@ -280,11 +297,19 @@ async fn supervise_child(
     });
 
     let mut cancellation = CancelOnDrop(Some(cancel_tx));
-    let result = result_rx
-        .await
-        .context("command supervisor stopped before returning a result")?;
-    cancellation.0 = None;
-    result
+    let result = tokio::select! {
+        biased;
+        result = &mut result_rx => {
+            cancellation.0 = None;
+            result
+        }
+        () = stop => {
+            drop(cancellation);
+            // The supervisor kills and reaps the program before it answers.
+            result_rx.await
+        }
+    };
+    result.context("command supervisor stopped before returning a result")?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -443,10 +468,12 @@ fn drain_nonblocking(reader: &mut impl Read, output: &mut Vec<u8>) -> io::Result
     }
 }
 
-fn terminate_blocking_process(child: &mut std::process::Child, pgid: i32) {
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
+fn terminate_blocking_process(
+    child: &mut std::process::Child,
+    process_group: &mut ProcessGroupGuard,
+) {
+    process_group.kill();
+    process_group.disarm();
     let _ = child.kill();
     let deadline = StdInstant::now() + REAP_TIMEOUT;
     loop {
@@ -509,6 +536,7 @@ impl ProcessGroupGuard {
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
         self.kill();
+        self.disarm();
     }
 }
 
@@ -525,7 +553,7 @@ impl Drop for CancelOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::PathBuf, time::Instant};
+    use std::{fs, path::PathBuf, sync::Mutex, time::Instant};
 
     /// A script whose own write handle is still open: `exec` must fail with
     /// ETXTBSY until the handle closes.
@@ -716,12 +744,13 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "cat"]);
 
-        let output = output_with_stdin_checked(
+        let output = run_command(
             command,
             "echo stdin",
             Duration::from_secs(1),
-            b"portal input".to_vec(),
+            Some(b"portal input".to_vec()),
             || Ok(()),
+            std::future::pending(),
         )
         .await
         .expect("stdin command should complete");
@@ -747,11 +776,11 @@ mod tests {
             let cancelled = Cell::new(false);
             let mut command = Command::new(&path);
             command.arg(&marker);
-            let running = output_with_stdin_checked(
+            let running = run_command(
                 command,
                 "run fixture command",
                 Duration::from_secs(1),
-                b"fixture stdin".to_vec(),
+                Some(b"fixture stdin".to_vec()),
                 || {
                     checks.set(checks.get() + 1);
                     if cancelled.get() {
@@ -762,6 +791,7 @@ mod tests {
                     }
                     Ok(())
                 },
+                std::future::pending(),
             );
             tokio::pin!(running);
             // The first attempt hits the still-open writer. Poll once to reach
@@ -774,11 +804,11 @@ mod tests {
 
             let result = running.await;
             if cancel_on_backoff {
-                let error = result.unwrap_err();
-                assert_eq!(
-                    error.downcast_ref::<io::Error>().unwrap().kind(),
-                    io::ErrorKind::Interrupted,
-                );
+                assert!(matches!(
+                    result,
+                    Err(CommandError::NotStarted(error))
+                        if error.kind() == io::ErrorKind::Interrupted
+                ));
                 assert!(!marker.exists());
             } else {
                 let output = result.unwrap();
@@ -789,6 +819,34 @@ mod tests {
             }
             fs::remove_file(path).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_command_kills_and_reaps_it_before_returning() {
+        let pid_path = temporary_pid_path("stopped-command");
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "sleep 60 & printf '%s' $! > \"$1\"; wait",
+            "stopped-command",
+        ]);
+        command.arg(&pid_path);
+        let child = Mutex::new(None);
+        let result = run_command(
+            command,
+            "run stopped child",
+            Duration::from_secs(30),
+            None,
+            || Ok(()),
+            async { *child.lock().unwrap() = Some(wait_for_pid(&pid_path).await) },
+        )
+        .await;
+        let Err(CommandError::Unfinished(error)) = result else {
+            panic!("a stopped command must not finish");
+        };
+        assert!(error.to_string().contains("cancelled while trying"));
+        wait_for_process_exit(child.into_inner().unwrap().unwrap()).await;
+        let _ = fs::remove_file(pid_path);
     }
 
     #[tokio::test]

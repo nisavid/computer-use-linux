@@ -1,5 +1,6 @@
 use crate::atspi::{self, AccessibleProxy, ObjectRefOwned, Proxies, StateSet};
 use crate::diagnostics::hydrate_session_bus_env;
+use crate::input_gate::Permit;
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::atspi_transport::BoundedConnection as Connection;
@@ -659,27 +660,30 @@ async fn focused_element_probe_on_connection(
     Ok(FocusProbe::NoneFocused)
 }
 
-pub async fn perform_action(
+pub(crate) async fn perform_action(
     object_ref_id: &str,
     requested_action: Option<&str>,
+    permit: Permit,
 ) -> Result<ActionInvocation> {
-    perform_action_inner(object_ref_id, requested_action, false).await
+    perform_action_inner(object_ref_id, requested_action, false, permit).await
 }
 
 pub(crate) async fn perform_named_action(
     object_ref_id: &str,
     name: &str,
+    permit: Permit,
 ) -> Result<ActionInvocation> {
-    perform_action_inner(object_ref_id, Some(name), true).await
+    perform_action_inner(object_ref_id, Some(name), true, permit).await
 }
 
 async fn perform_action_inner(
     object_ref_id: &str,
     requested_action: Option<&str>,
     name_only: bool,
+    permit: Permit,
 ) -> Result<ActionInvocation> {
     let conn = connect_for_mutation().await?;
-    perform_action_on_connection(&conn, object_ref_id, requested_action, name_only).await
+    perform_action_on_connection(&conn, object_ref_id, requested_action, name_only, permit).await
 }
 
 async fn perform_action_on_connection(
@@ -687,6 +691,7 @@ async fn perform_action_on_connection(
     object_ref_id: &str,
     requested_action: Option<&str>,
     name_only: bool,
+    permit: Permit,
 ) -> Result<ActionInvocation> {
     let object_ref = object_ref_from_id(object_ref_id)?;
     let (action, action_index, action_name) = timeout(DISCOVERY_TIMEOUT, async {
@@ -712,6 +717,7 @@ async fn perform_action_on_connection(
     })
     .await
     .context("AT-SPI action metadata exceeded its deadline")??;
+    let _dispatch = permit.commit().await?;
     // Once sent, a mutation may finish after an observation deadline. Preserve
     // its completion/error semantics instead of releasing the input lock early.
     let ok = action
@@ -726,15 +732,19 @@ async fn perform_action_on_connection(
     })
 }
 
-pub async fn set_element_value(object_ref_id: &str, value: &str) -> Result<ValueSetInvocation> {
+/// Set the permit's text as the element's value.
+pub(crate) async fn set_element_value(
+    object_ref_id: &str,
+    permit: Permit,
+) -> Result<ValueSetInvocation> {
     let conn = connect_for_mutation().await?;
-    set_element_value_on_connection(&conn, object_ref_id, value).await
+    set_element_value_on_connection(&conn, object_ref_id, permit).await
 }
 
 async fn set_element_value_on_connection(
     conn: &Connection,
     object_ref_id: &str,
-    value: &str,
+    permit: Permit,
 ) -> Result<ValueSetInvocation> {
     let object_ref = object_ref_from_id(object_ref_id)?;
     let proxies = timeout(DISCOVERY_TIMEOUT, async {
@@ -746,8 +756,10 @@ async fn set_element_value_on_connection(
     .await
     .context("AT-SPI value metadata exceeded its deadline")??;
 
-    if let Ok(numeric_value) = value.parse::<f64>() {
+    let numeric_value = permit.text().parse::<f64>();
+    if let Ok(numeric_value) = numeric_value {
         if let Ok(value_proxy) = proxies.value().await {
+            let _dispatch = permit.commit().await?;
             value_proxy
                 .set_current_value(numeric_value)
                 .await
@@ -761,8 +773,9 @@ async fn set_element_value_on_connection(
     }
 
     if let Ok(editable_text) = proxies.editable_text().await {
+        let dispatch = permit.commit().await?;
         let ok = editable_text
-            .set_text_contents(value)
+            .set_text_contents(dispatch.text())
             .await
             .context("failed to set AT-SPI editable text contents")?;
         if ok {
@@ -771,7 +784,7 @@ async fn set_element_value_on_connection(
         return Err(anyhow!("AT-SPI EditableText rejected the new contents"));
     }
 
-    if value.parse::<f64>().is_err() && proxies.value().await.is_ok() {
+    if numeric_value.is_err() && proxies.value().await.is_ok() {
         return Err(anyhow!(
             "element exposes the AT-SPI Value interface, but the requested value is not numeric"
         ));
@@ -1309,6 +1322,7 @@ fn object_ref_id(object_ref: &ObjectRefOwned) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input_gate::testing::permit;
 
     #[test]
     fn split_object_ref_id_separates_bus_name_and_path() {
@@ -1955,13 +1969,21 @@ mod tests {
             .unwrap();
         let object_ref = format!("{}/actions", service.unique_name().unwrap());
         let started = tokio::time::Instant::now();
-        let action = perform_action_on_connection(&conn, &object_ref, Some("click"), true)
-            .await
-            .unwrap();
+        let action =
+            perform_action_on_connection(&conn, &object_ref, Some("click"), true, permit())
+                .await
+                .unwrap();
         assert!(action.ok);
         assert_eq!(action.action_name.as_deref(), Some("click"));
         assert!(started.elapsed() >= Duration::from_millis(600));
-        let result = set_element_value_on_connection(&conn, &object_ref, "42")
+        let scope = crate::input_gate::testing::scope();
+        let value_permit = |value| {
+            scope.permit(
+                scope.admit_value(value).unwrap(),
+                crate::input_gate::Target::Unnamed,
+            )
+        };
+        let result = set_element_value_on_connection(&conn, &object_ref, value_permit("42"))
             .await
             .unwrap();
         assert!(matches!(
@@ -1969,5 +1991,19 @@ mod tests {
             ValueSetInvocation::Numeric { value: 42.0 }
         ));
         assert_eq!(*value.lock().unwrap(), 42.0);
+
+        // Cancelled during discovery: neither mutation is sent.
+        let refused = value_permit("7");
+        drop(scope.cancel_on_drop());
+        let error = set_element_value_on_connection(&conn, &object_ref, refused)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::input_gate::INPUT_CANCELLED);
+        assert_eq!(*value.lock().unwrap(), 42.0);
+        let refused = scope.permit(scope.admit_action(), crate::input_gate::Target::Unnamed);
+        let error = perform_action_on_connection(&conn, &object_ref, Some("click"), true, refused)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::input_gate::INPUT_CANCELLED);
     }
 }

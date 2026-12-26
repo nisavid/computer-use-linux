@@ -1,14 +1,14 @@
 //! Fails when a function that is not listed here uses a name in `SINKS`: a known
-//! input sink, or a known helper that sends input without the gate.
+//! input sink, or a known helper that leads to one.
 //!
-//! Each `type_text` route's sink takes a `Permit`, so calling one without the
-//! gate does not compile. That cannot stop a new raw route, such as another
-//! `Command::new("ydotool")`, or a new call to an ungated helper. This check
+//! Each listed route's sink takes a `Permit`, so calling one without the gate
+//! does not compile. That cannot stop a new raw route, such as another
+//! `Command::new("ydotool")` or a direct `notify_pointer_button`. This check
 //! finds those whose names are in `SINKS`.
 //!
 //! It covers text, keys, pointer input, and element actions, in Rust source. It
-//! does not cover window changes or screen capture. It matches names, not data
-//! flow, so it misses:
+//! does not cover window changes or screen capture, which do not use the gate.
+//! It matches names, not data flow, so it misses:
 //!
 //! - a sink or helper whose name has no row. The rows are kept by hand, and
 //!   nothing checks that they are complete. A new helper that uses a listed name
@@ -19,17 +19,18 @@
 //! - D-Bus methods that are not named here;
 //! - a further use inside a function that is already listed for that name.
 //!
-//! The `Status` labels are for reviewers. The test does not check them.
+//! The `Status` labels are for reviewers. The test does not check them, nor
+//! that a sink commits its permit before it writes.
 
 use std::{collections::BTreeSet, fs, path::Path};
-use Status::{Gated, NotGated, NotInput};
+use Status::{Cleanup, Gated, NotInput};
 
 enum Status {
-    /// Input gets here only through a `Permit`, or this is the bounded cleanup
-    /// of input that did.
+    /// Sends input, or leads to a sink, only with a `Permit` or the `Dispatch`
+    /// that it became. Such a function may also release what it pressed.
     Gated,
-    /// Sends input without the gate. Gating a route removes or changes its row.
-    NotGated,
+    /// Needs no permit: only undoes what gated input did, within a bound.
+    Cleanup,
     /// Names the sink but sends nothing: a probe, a label, or a report.
     NotInput,
 }
@@ -48,26 +49,26 @@ const SINKS: &[Sink] = &[
         "kde_set_clipboard_contents(",
         &[
             ("src/server.rs::run_kde_clipboard_paste_text", Gated),
-            ("src/server.rs::restore_kde_clipboard_text", Gated),
+            ("src/server.rs::restore_kde_clipboard_text", Cleanup),
             (
                 "src/server.rs::restore_kde_clipboard_text_in_cleanup",
-                Gated,
+                Cleanup,
             ),
         ],
     ),
     (
         "restore_kde_clipboard_text",
         &[
-            ("src/server.rs::run_kde_clipboard_paste_text", Gated),
-            ("src/server.rs::finish_typing_cleanup", Gated),
+            ("src/server.rs::run_kde_clipboard_paste_text", Cleanup),
+            ("src/server.rs::finish_typing_cleanup", Cleanup),
         ],
     ),
     // Portal keyboard
     (
         "\"NotifyKeyboard",
         &[
-            ("src/remote_desktop.rs::notify_keyboard_keysym", NotGated),
-            ("src/remote_desktop.rs::notify_keyboard_keycode", NotGated),
+            ("src/remote_desktop.rs::notify_keyboard_keysym", Gated),
+            ("src/remote_desktop.rs::notify_keyboard_keycode", Gated),
             // Constants: the portal methods a report looks for.
             ("src/diagnostics.rs::", NotInput),
         ],
@@ -76,22 +77,22 @@ const SINKS: &[Sink] = &[
         "notify_keyboard_",
         &[
             ("src/remote_desktop.rs::type_text_with_keysyms", Gated),
-            ("src/remote_desktop.rs::press_key_chord_if", NotGated),
-            ("src/remote_desktop.rs::notify_keyboard_key", NotGated),
+            ("src/remote_desktop.rs::send_key_chord", Gated),
+            ("src/remote_desktop.rs::notify_keyboard_key", Gated),
             // Releases held keys.
-            ("src/remote_desktop.rs::drop", NotGated),
+            ("src/remote_desktop.rs::drop", Cleanup),
         ],
     ),
     (
         "press_key_chord(",
-        &[("src/server.rs::press_key", NotGated)],
+        &[
+            ("src/server.rs::press_key_in_scope", Gated),
+            ("src/server.rs::run_kde_clipboard_paste_text", Gated),
+        ],
     ),
     (
-        "press_key_chord_if(",
-        &[
-            ("src/server.rs::run_kde_clipboard_paste_text", Gated),
-            ("src/remote_desktop.rs::press_key_chord", NotGated),
-        ],
+        "send_key_chord(",
+        &[("src/remote_desktop.rs::press_key_chord", Gated)],
     ),
     // Portal pointer
     (
@@ -99,125 +100,136 @@ const SINKS: &[Sink] = &[
         &[
             (
                 "src/remote_desktop.rs::notify_pointer_motion_absolute",
-                NotGated,
+                Gated,
             ),
-            ("src/remote_desktop.rs::notify_pointer_button", NotGated),
-            (
-                "src/remote_desktop.rs::notify_pointer_axis_discrete",
-                NotGated,
-            ),
+            ("src/remote_desktop.rs::notify_pointer_button", Gated),
+            ("src/remote_desktop.rs::notify_pointer_axis_discrete", Gated),
             ("src/diagnostics.rs::", NotInput),
         ],
     ),
     (
         "notify_pointer_",
         &[
-            ("src/remote_desktop.rs::click", NotGated),
-            ("src/remote_desktop.rs::scroll", NotGated),
-            ("src/remote_desktop.rs::drag", NotGated),
+            ("src/remote_desktop.rs::click", Gated),
+            ("src/remote_desktop.rs::scroll", Gated),
+            ("src/remote_desktop.rs::drag_between", Gated),
             // Releases a held button.
-            ("src/remote_desktop.rs::drop", NotGated),
+            ("src/remote_desktop.rs::drop", Cleanup),
         ],
     ),
     // Portal and uinput pointer helpers
     (
         "click(",
         &[
-            ("src/server.rs::click", NotGated),
-            ("src/server.rs::try_abs_click", NotGated),
-            ("src/cli.rs::run_from_env", NotGated),
+            ("src/server.rs::click_in_scope", Gated),
+            ("src/server.rs::try_abs_click", Gated),
+            ("src/cli.rs::run_from_env", Gated),
             ("src/server.rs::resolve_click_target", NotInput),
         ],
     ),
-    ("scroll(", &[("src/server.rs::scroll", NotGated)]),
-    ("drag(", &[("src/server.rs::drag", NotGated)]),
+    ("scroll(", &[("src/server.rs::scroll_in_scope", Gated)]),
+    (
+        "drag(",
+        &[
+            ("src/server.rs::drag_in_scope", Gated),
+            ("src/server.rs::run_ydotool_drag", Gated),
+        ],
+    ),
+    ("drag_between(", &[("src/remote_desktop.rs::drag", Gated)]),
     // uinput pointer
     (
         "VirtualDevice::builder(",
-        &[("src/abs_pointer.rs::create", NotGated)],
+        &[("src/abs_pointer.rs::create", Gated)],
     ),
     (
         "AbsPointer::create(",
         &[
-            ("src/server.rs::ensure_abs_pointer", NotGated),
-            ("src/cli.rs::run_from_env", NotGated),
+            ("src/server.rs::ensure_abs_pointer", NotInput),
+            ("src/cli.rs::run_from_env", Gated),
         ],
     ),
     (
         ".abs_pointer",
         &[
-            ("src/server.rs::ensure_abs_pointer", NotGated),
-            ("src/server.rs::try_abs_click", NotGated),
-            ("src/server.rs::drag", NotGated),
+            ("src/server.rs::ensure_abs_pointer", NotInput),
+            ("src/server.rs::with_abs_pointer", Gated),
+        ],
+    ),
+    (
+        "with_abs_pointer(",
+        &[
+            ("src/server.rs::try_abs_click", Gated),
+            ("src/server.rs::drag_in_scope", Gated),
         ],
     ),
     (
         ".emit(",
         &[
-            ("src/abs_pointer.rs::move_to", NotGated),
-            ("src/abs_pointer.rs::click", NotGated),
-            ("src/abs_pointer.rs::drag", NotGated),
+            ("src/abs_pointer.rs::move_to", Gated),
+            ("src/abs_pointer.rs::button", Gated),
         ],
     ),
     (
         "move_to(",
         &[
-            ("src/abs_pointer.rs::click", NotGated),
-            ("src/abs_pointer.rs::drag", NotGated),
+            ("src/abs_pointer.rs::after_moving_to", Gated),
+            ("src/abs_pointer.rs::drag", Gated),
+        ],
+    ),
+    (".button(", &[("src/abs_pointer.rs::while_pressed", Gated)]),
+    (
+        "while_pressed(",
+        &[
+            ("src/abs_pointer.rs::click", Gated),
+            ("src/abs_pointer.rs::drag", Gated),
         ],
     ),
     // AT-SPI element actions and values
     (
         "do_action(",
-        &[("src/atspi_tree.rs::perform_action_on_connection", NotGated)],
+        &[("src/atspi_tree.rs::perform_action_on_connection", Gated)],
     ),
     (
         "set_current_value(",
-        &[(
-            "src/atspi_tree.rs::set_element_value_on_connection",
-            NotGated,
-        )],
+        &[("src/atspi_tree.rs::set_element_value_on_connection", Gated)],
     ),
     (
         "set_text_contents(",
-        &[(
-            "src/atspi_tree.rs::set_element_value_on_connection",
-            NotGated,
-        )],
+        &[("src/atspi_tree.rs::set_element_value_on_connection", Gated)],
     ),
     (
         "set_element_value(",
-        &[("src/server.rs::set_value", NotGated)],
+        &[("src/server.rs::set_value_in_scope", Gated)],
     ),
     (
         "perform_named_action(",
-        &[("src/server.rs::click", NotGated)],
+        &[("src/server.rs::click_in_scope", Gated)],
     ),
     (
         "invoke_accessibility_action(",
         &[
-            ("src/server.rs::click", NotGated),
-            ("src/server.rs::perform_element_action", NotGated),
+            ("src/server.rs::click_in_scope", Gated),
+            ("src/server.rs::perform_element_action", Gated),
         ],
     ),
     (
         "perform_action_on_connection(",
-        &[("src/atspi_tree.rs::perform_action_inner", NotGated)],
+        &[("src/atspi_tree.rs::perform_action_inner", Gated)],
     ),
     (
         "perform_action_inner(",
         &[
-            ("src/atspi_tree.rs::perform_action", NotGated),
-            ("src/atspi_tree.rs::perform_named_action", NotGated),
+            ("src/atspi_tree.rs::perform_action", Gated),
+            ("src/atspi_tree.rs::perform_named_action", Gated),
         ],
     ),
     (
         "set_element_value_on_connection(",
-        &[("src/atspi_tree.rs::set_element_value", NotGated)],
+        &[("src/atspi_tree.rs::set_element_value", Gated)],
     ),
     (
         "perform_element_action(",
-        &[("src/server.rs::perform_action", NotGated)],
+        &[("src/server.rs::perform_action", Gated)],
     ),
     // Helper programs
     (
@@ -240,10 +252,10 @@ const SINKS: &[Sink] = &[
         "\"xdotool\"",
         &[
             ("src/server.rs::run_xdotool_type_text", Gated),
-            ("src/server.rs::click", NotGated),
-            ("src/server.rs::scroll", NotGated),
-            ("src/server.rs::press_key", NotGated),
-            ("src/server.rs::run_xdotool_with_timeout_checked", NotGated),
+            ("src/server.rs::click_in_scope", Gated),
+            ("src/server.rs::scroll_in_scope", Gated),
+            ("src/server.rs::press_key_in_scope", Gated),
+            ("src/server.rs::run_xdotool", NotInput),
             ("src/server.rs::xdotool_available", NotInput),
             (
                 "src/diagnostics.rs::capability_map_with_portal_keyboard",
@@ -264,23 +276,60 @@ const SINKS: &[Sink] = &[
             ),
         ],
     ),
+    ("support.executable", &[("src/server.rs::ready", Gated)]),
     (
-        "support.executable",
+        "YdotoolCommand::ready(",
         &[
+            ("src/server.rs::run_ydotool_steps", Gated),
+            ("src/server.rs::run_ydotool_drag", Gated),
             ("src/server.rs::run_ydotool_type_text", Gated),
-            ("src/server.rs::run_ydotool", NotGated),
+        ],
+    ),
+    (
+        "ydotool.run(",
+        &[
+            ("src/server.rs::send_ydotool_steps", Gated),
+            ("src/server.rs::send_ydotool_drag", Gated),
+        ],
+    ),
+    (
+        "self.command(",
+        &[
+            ("src/server.rs::run", Gated),
+            ("src/server.rs::release", Cleanup),
+        ],
+    ),
+    (
+        "ydotool.command(",
+        &[("src/server.rs::run_ydotool_type_text", Gated)],
+    ),
+    (
+        "send_ydotool_",
+        &[
+            ("src/server.rs::run_ydotool_steps", Gated),
+            ("src/server.rs::run_ydotool_drag", Gated),
+        ],
+    ),
+    (
+        "run_input_program(",
+        &[
+            ("src/server.rs::run", Gated),
+            ("src/server.rs::run_ydotool_type_text", Gated),
+            ("src/server.rs::run_xdotool", Gated),
+            (
+                "src/server.rs::run_wtype_type_text_or_fallback_checked",
+                Gated,
+            ),
         ],
     ),
     (
         "run_ydotool",
         &[
             ("src/server.rs::type_text_inner", Gated),
-            ("src/server.rs::press_key", NotGated),
-            ("src/server.rs::click", NotGated),
-            ("src/server.rs::scroll", NotGated),
-            ("src/server.rs::drag", NotGated),
-            ("src/server.rs::run_ydotool_sequence", NotGated),
-            ("src/server.rs::run_ydotool_drag", NotGated),
+            ("src/server.rs::press_key_in_scope", Gated),
+            ("src/server.rs::click_in_scope", Gated),
+            ("src/server.rs::scroll_in_scope", Gated),
+            ("src/server.rs::drag_in_scope", Gated),
         ],
     ),
     (
@@ -288,25 +337,10 @@ const SINKS: &[Sink] = &[
         &[
             ("src/server.rs::type_text_inner", Gated),
             ("src/server.rs::run_xdotool_type_text", Gated),
-            ("src/server.rs::press_key", NotGated),
-            ("src/server.rs::click", NotGated),
-            ("src/server.rs::scroll", NotGated),
-            ("src/server.rs::run_xdotool", NotGated),
-            ("src/server.rs::run_xdotool_with_timeout", NotGated),
-            ("src/server.rs::run_xdotool_or_fallback", NotGated),
-            (
-                "src/server.rs::run_xdotool_or_fallback_with_timeout",
-                NotGated,
-            ),
-            (
-                "src/server.rs::run_xdotool_or_fallback_with_timeout_checked",
-                NotGated,
-            ),
-            ("src/server.rs::run_xdotool_pointer_or_fallback", NotGated),
-            (
-                "src/server.rs::run_xdotool_pointer_or_fallback_with_timeout",
-                NotGated,
-            ),
+            ("src/server.rs::press_key_in_scope", Gated),
+            ("src/server.rs::click_in_scope", Gated),
+            ("src/server.rs::scroll_in_scope", Gated),
+            ("src/server.rs::run_xdotool_or_fallback", Gated),
         ],
     ),
     // Names that no function here uses. A route that brings one lists it above.
@@ -344,7 +378,7 @@ fn raw_input_sinks_appear_only_where_listed() {
     let unlisted: Vec<_> = found.difference(&listed).collect();
     assert!(
         unlisted.is_empty(),
-        "input sinks or ungated helpers outside the listed functions; send the input through \
+        "input sinks or helpers outside the listed functions; send the input through \
          src/input_gate.rs and list the site here: {unlisted:#?}"
     );
     let stale: Vec<_> = listed.difference(&found).collect();
