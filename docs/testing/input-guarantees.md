@@ -53,6 +53,10 @@ The scenarios that cover the fork's literal-input guarantees are:
   keysym, and the text lands only in the target.
 - `gnome-cancel-focus-after-grant`: cancellation while that check is in
   progress sends no keysyms.
+- `cancel-refocus-paste`, `gnome-cancel-refocus-type`,
+  `gnome-cancel-refocus-key`, and `gnome-cancel-refocus-click`: a call
+  cancelled while it lists the windows for that check activates no window, and
+  the next call sends its key before the list is answered.
 - `release-delayed`: clipboard restoration waits for the paste chord's
   release task to end; here the task's 1-second key-release bound leaves
   Control's release unsent, and the fake portal's session close releases

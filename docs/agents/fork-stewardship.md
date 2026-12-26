@@ -70,10 +70,11 @@ The fork carries these runtime behavior changes:
   bounded. Another backend takes over only from one that proved it sent
   nothing. An AT-SPI change that was sent is awaited until its call is
   cancelled or reaches its deadline. The message then says that the change may
-  still be applied later, and nothing is retried. Window changes and screen
-  capture do not use the gate, and neither does input that a program started by
-  `run_shell` sends. `tests/input_sinks.rs` lists the functions that name a
-  known sink.
+  still be applied later, and nothing is retried. A call that stops while it
+  focuses its target window starts no further focus change. The window tools
+  and screen capture do not use the gate, and neither does input that a program
+  started by `run_shell` sends. `tests/input_sinks.rs` lists the functions that
+  name a known sink.
 - Closing stdin, SIGTERM, and SIGINT cancel every input call. The server then
   waits up to 15 seconds for cleanup, which releases keys and buttons before it
   restores the clipboard; a server test adds up the steps' bounds. After closed

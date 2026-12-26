@@ -978,7 +978,7 @@ impl ComputerUseLinux {
             });
         }
         if let Some(target) = window_target {
-            let focus = match self.focus_target_for_input(&target).await {
+            let focus = match self.focus_target_for_input(&scope, &target).await {
                 Ok(focus) => focus,
                 Err(message) => {
                     return Json(ActionOutput {
@@ -1451,7 +1451,7 @@ impl ComputerUseLinux {
             });
         }
         if let Some(target) = window_target {
-            let focus = match self.focus_target_for_input(&target).await {
+            let focus = match self.focus_target_for_input(&scope, &target).await {
                 Ok(focus) => focus,
                 Err(message) => {
                     return Json(ActionOutput {
@@ -1793,7 +1793,7 @@ impl ComputerUseLinux {
             Err(stopped) => return Json(action_result("press_key", Err(stopped.into()), received)),
         };
         let window_target = params.window_target();
-        let mut focus = match self.focus_target_for_input(&window_target).await {
+        let mut focus = match self.focus_target_for_input(&scope, &window_target).await {
             Ok(focus) => focus,
             Err(message) => return Json(action_result("press_key", Err(message), received)),
         };
@@ -1812,7 +1812,7 @@ impl ComputerUseLinux {
             };
             // A consent dialog can move focus, also when it was denied.
             if !cached && window_target.has_target() {
-                focus = match self.focus_target_for_input(&window_target).await {
+                focus = match self.focus_target_for_input(&scope, &window_target).await {
                     Ok(focus) => focus,
                     Err(message) => {
                         return Json(action_result("press_key", Err(message), received))
@@ -3332,7 +3332,7 @@ impl ComputerUseLinux {
         }
         let session = scope.run(self.ensure_portal_pointer_session()).await?;
         if let Some((target, focus)) = window {
-            if let Some(refocused) = self.focus_target_for_input(target).await? {
+            if let Some(refocused) = self.focus_target_for_input(scope, target).await? {
                 *focus = refocused;
             }
         }
@@ -3427,7 +3427,8 @@ impl ComputerUseLinux {
     ) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
         let window_target = params.window_target();
-        let focus = match self.focus_target_for_input(&window_target).await {
+        let scope = permit.scope();
+        let focus = match self.focus_target_for_input(&scope, &window_target).await {
             Ok(focus) => focus,
             Err(message) => {
                 return Json(ActionOutput {
@@ -3451,7 +3452,7 @@ impl ComputerUseLinux {
         {
             portal_attempted = true;
             let session = self.ensure_portal_keyboard_session();
-            let session = match permit.scope().run(session).await {
+            let session = match scope.run(session).await {
                 Ok(session) => session,
                 Err(stopped) => {
                     return Json(action_result_with_focus(
@@ -3466,7 +3467,7 @@ impl ComputerUseLinux {
                 Ok(Some(session)) => {
                     // A consent dialog can move focus; verify it again.
                     if window_target.has_target() {
-                        focus = match self.focus_target_for_input(&window_target).await {
+                        focus = match self.focus_target_for_input(&scope, &window_target).await {
                             Ok(focus) => focus,
                             Err(message) => {
                                 return Json(action_result_with_focus(
@@ -3518,7 +3519,7 @@ impl ComputerUseLinux {
         // A denied or failed portal request can leave its dialog's focus
         // change behind; verify the target before another route dispatches.
         if portal_attempted && window_target.has_target() {
-            focus = match self.focus_target_for_input(&window_target).await {
+            focus = match self.focus_target_for_input(&scope, &window_target).await {
                 Ok(focus) => focus,
                 Err(message) => {
                     return Json(action_result_with_focus(
@@ -3622,7 +3623,7 @@ impl ComputerUseLinux {
         };
         cleanup.lock().unwrap().session = Some(session.clone());
         let kde_focus = if window_target.has_target() {
-            match self.focus_target_for_input(window_target).await {
+            match self.focus_target_for_input(&scope, window_target).await {
                 Ok(focus) => focus,
                 Err(message) => {
                     return Json(ActionOutput {
@@ -3956,15 +3957,18 @@ impl ComputerUseLinux {
         Ok(None)
     }
 
+    /// Focus the window that the input is for. A call that stops meanwhile
+    /// starts no further focus change; one already requested may still happen.
     async fn focus_target_for_input(
         &self,
+        scope: &CallScope,
         target: &WindowTarget,
     ) -> std::result::Result<Option<WindowFocusResult>, String> {
         if !target.has_target() {
             return Ok(None);
         }
 
-        let focus = focus_window_target(target).await.map_err(|error| {
+        let focus = scope.run(focus_window_target(target)).await?.map_err(|error| {
             let error = format!("{error:#}");
             if let Some(hint) = window_permission_hint(&error) {
                 format!("Did not send input because the target window could not be focused: {error}. {hint}")
