@@ -14,7 +14,7 @@
 
 use std::{io, thread::sleep, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use evdev::{
     uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode,
     PropType, UinputAbsSetup,
@@ -138,15 +138,25 @@ impl<D: EventSink> AbsPointer<D> {
 
     /// Hold `button` while `held` runs. The button is released whatever comes
     /// of the press and of `held`; a release of a button that is up does
-    /// nothing.
+    /// nothing. When the release fails, the error says that the button may
+    /// still be down.
     fn while_pressed(
         &mut self,
         button: PointerButton,
         held: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         let result = self.button(button, 1).and_then(|()| held(self));
-        let released = self.button(button, 0);
-        result.and(released)
+        let Err(release_error) = self.button(button, 0) else {
+            return result;
+        };
+        Err(match result {
+            Ok(()) => anyhow!(
+                "a button may still be held down, because releasing it failed: {release_error:#}"
+            ),
+            Err(error) => anyhow!(
+                "{error:#}; a button may still be held down, because releasing it also failed: {release_error:#}"
+            ),
+        })
     }
 
     /// Move to `(x, y)` then press+release `button` `count` times. Blocks, and
@@ -322,6 +332,31 @@ mod tests {
         let (events, attempt) = run(Some(1), None, drag).await;
         assert!(matches!(attempt, Attempt::Failed(_)));
         assert_eq!(events, [(MOVE, 1), (LEFT, 1), (LEFT, 0)]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_says_that_the_button_may_still_be_held() {
+        const HELD: &str = "a button may still be held down";
+
+        // The first error stays in front.
+        let (events, attempt) = run(Some(2), Some(1), drag).await;
+        assert_eq!(events, [(MOVE, 1), (LEFT, 1), (LEFT, 0)]);
+        let Attempt::Failed(message) = attempt else {
+            panic!("a cancelled drag did not fail");
+        };
+        let first = message.find("partial").expect("the first error is missing");
+        assert!(first < message.find(HELD).expect("no warning"), "{message}");
+
+        // Only the release fails.
+        let (_, attempt) = run(Some(3), None, drag).await;
+        assert!(matches!(attempt, Attempt::Failed(message) if message.starts_with(HELD)));
+        let (events, attempt) = run(Some(2), None, double_click).await;
+        assert!(matches!(attempt, Attempt::Failed(message) if message.starts_with(HELD)));
+        assert_eq!(events, [(MOVE, 1), (LEFT, 1), (LEFT, 0)]);
+
+        // A failure whose release works carries no warning.
+        let (_, attempt) = run(Some(1), None, drag).await;
+        assert!(matches!(attempt, Attempt::Failed(message) if !message.contains(HELD)));
     }
 
     #[tokio::test]
