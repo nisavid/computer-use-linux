@@ -51,7 +51,9 @@ about one application, explicitly target that application in every
    change made before that check; the check and the restoring write are not
    atomic, and cleanup does not restore MIME data or history. Cancelling text,
    a drag, or a repeated click that is in progress stops it between steps and
-   releases what it pressed, so part of it may have landed. A cancelled
+   tries to release what it pressed, so part of it may have landed. A key chord
+   that has started through the desktop portal, including a KDE paste, usually
+   still sends its remaining keys. A cancelled
    accessibility change may still be applied later by an application that was
    not answering. An ambiguous result does not authorize replay.
 

@@ -83,7 +83,7 @@ The fork carries these runtime behavior changes:
   started by `run_shell` sends. `tests/input_sinks.rs` lists the functions that
   name a known sink.
 - Closing stdin, SIGTERM, and SIGINT cancel every input call. The server then
-  waits up to 15 seconds for cleanup, which releases keys and buttons before it
+  waits up to 15 seconds for cleanup, which tries to release keys and buttons before it
   restores the clipboard; a server test adds up the steps' bounds. After closed
   stdin, rmcp first takes up to 5 seconds to finish its responses. A first
   signal after closed stdin does not cut cleanup short. A second signal ends
