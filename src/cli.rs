@@ -1,3 +1,4 @@
+use crate::input_gate::{Attempt, InputCalls, Target};
 use crate::{abs_pointer, atspi_tree, diagnostics, gnome_extension, screenshot, server, windows};
 use anyhow::{Context, Result};
 
@@ -63,7 +64,14 @@ pub(crate) async fn run_from_env() -> Result<()> {
             let cap = screenshot::capture_screenshot_raw().await?;
             eprintln!("desktop logical size: {}x{}", cap.width, cap.height);
             let mut p = abs_pointer::AbsPointer::create(cap.width as i32, cap.height as i32)?;
-            let landing = p.click(x, y, abs_pointer::PointerButton::Left, 1)?;
+            let scope = InputCalls::default().begin(&Default::default());
+            let permit = scope.permit(scope.admit_action(), Target::Unnamed);
+            let dispatch = permit.commit().await?;
+            let landing = match p.click(x, y, abs_pointer::PointerButton::Left, 1, dispatch) {
+                Attempt::Sent(landing) => landing,
+                Attempt::Unsent(_) => anyhow::bail!("the uinput pointer refused the motion"),
+                Attempt::Failed(message) => anyhow::bail!(message),
+            };
             println!("{}", abs_test_report(landing, (cap.width, cap.height)));
             Ok(())
         }

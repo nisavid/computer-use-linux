@@ -178,6 +178,9 @@ class Service:
             result = GLib.Variant('(b)', (True,))
         elif method == 'SetTextContents':
             self.text = args[0]
+            if self.hold_actions:
+                self.pending_actions.append(invocation)
+                return
             result = GLib.Variant('(b)', (True,))
         elif method == 'GetExtents':
             result = GLib.Variant('((iiii))', ((10, 10, 100, 50),))
@@ -639,6 +642,39 @@ else:
                 assert observed_reads > previous_reads, 'the concurrent snapshot did not reach application B'
                 assert pending_actions == 1 and not action_returned_early, 'the delayed action reply was not still in flight'
                 assert not snapshot_returned_early, 'snapshot replacement returned before the in-flight element action completed'
+            elif case == 'unanswered-change':
+                # Application A never answers a change. Cancelling the call
+                # must free the input queue for application B.
+                nodes = {n.get('name'): n['index'] for n in state['accessibility_tree']}
+                connection.call_sync(apps[0]['name'], ROOT, 'org.example.ScopeFixture', 'HoldActions',
+                    GLib.Variant('(b)', (True,)), None, Gio.DBusCallFlags.NONE, 2000, None)
+                for done, (tool, arguments) in enumerate([
+                        ('perform_action', {'element_index': nodes['Fixture A button']}),
+                        ('click', {'element_index': nodes['Fixture A button']}),
+                        ('set_value', {'element_index': nodes['Fixture A entry'], 'value': 'late'})], 1):
+                    held = start_call(tool, arguments)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        reply = connection.call_sync(apps[0]['name'], ROOT, 'org.example.ScopeFixture',
+                            'ReadProtocolState', None, None, Gio.DBusCallFlags.NONE, 2000, None)
+                        if json.loads(reply.unpack()[0])['pending_actions'] == done:
+                            break
+                        poll_responses(.05)
+                    else:
+                        raise AssertionError(tool + ' did not reach the application')
+                    queued = start_call('perform_action', {'element_index': nodes['Fixture B button']})
+                    poll_responses(.3)
+                    assert held not in responses and queued not in responses, 'the change was not awaited'
+                    mcp.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/cancelled',
+                                                'params': {'requestId': held}}) + '\n')
+                    mcp.stdin.flush()
+                    deadline = time.monotonic() + 3
+                    while queued not in responses and time.monotonic() < deadline:
+                        poll_responses(.05)
+                    assert queued in responses, tool + ' kept the input queue after its cancellation'
+                    assert tool_output(queued)['ok'], responses[queued]
+                    assert read_app(apps[1])['activations'] == done, 'the queued action did not run once'
+                assert read_app(apps[0]) == {'activations': 2, 'text': 'late'}, 'a cancelled change was repeated'
             elif case == 'discovery-miss':
                 service.delay_next_registry_child = True
                 state = call('get_app_state', {'window_id': 1, 'include_screenshot': False})
@@ -810,7 +846,7 @@ def main():
     parser.add_argument('--case', default='all', choices=['all', 'unresolved-title', 'missing-pid',
         'unknown-owner', 'window-without-pid', 'scope-and-cache', 'failed-scope-cache', 'stale-owner',
         'owner-timeout', 'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target',
-        'discovery-miss', 'superseded-snapshot', 'snapshot-id'])
+        'discovery-miss', 'superseded-snapshot', 'snapshot-id', 'unanswered-change'])
     parser.add_argument('--private', action='store_true')
     parser.add_argument('--application', nargs=2, metavar=('ADDRESS', 'LABEL'))
     args = parser.parse_args()
@@ -825,7 +861,7 @@ def main():
         cases = ['unresolved-title', 'missing-pid', 'unknown-owner', 'window-without-pid',
                  'scope-and-cache', 'failed-scope-cache', 'stale-owner', 'owner-timeout',
                  'partial-coordinate-scroll', 'action-snapshot-serialization', 'screenshot-target',
-                 'discovery-miss', 'superseded-snapshot', 'snapshot-id'] if args.case == 'all' else [args.case]
+                 'discovery-miss', 'superseded-snapshot', 'snapshot-id', 'unanswered-change'] if args.case == 'all' else [args.case]
         for case in cases:
             subprocess.run(['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                             '--unshare-pid', '--unshare-net', '--unshare-ipc', '--die-with-parent',

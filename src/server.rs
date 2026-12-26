@@ -4,16 +4,17 @@ use crate::atspi_tree::{
     set_element_value, snapshot_accessibility_tree, AccessibilityAction, AccessibilityNode,
     AccessibleAppSummary, Bounds, FocusProbe, FocusedElementSummary, ValueSetInvocation,
 };
+use crate::command_runner::{output_with_timeout, run_command, CommandError, REAP_TIMEOUT};
 use crate::diagnostics::{doctor_report, setup_accessibility_report, DoctorReport, SetupReport};
 use crate::gnome_extension::{setup_window_targeting_report, WindowTargetingSetupReport};
 use crate::input_gate::{
-    CallScope, Permit, TEXT_INPUT_CANCELLED, TYPE_TEXT_MAX_CHARS, TYPE_TEXT_TIMEOUT,
+    Attempt, CallScope, Dispatch, InputCalls, Permit, Stopped, Target, TYPE_TEXT_MAX_CHARS,
 };
 use crate::remote_desktop::{
     click as portal_click, drag as portal_drag, keysyms_for_text, press_key_chord,
-    press_key_chord_if, scroll as portal_scroll, start_portal_keyboard_session,
-    start_portal_pointer_session, type_text_with_keysyms, PointerButton, PortalKey,
-    PortalKeyboardSession, PortalPointerSession, ScrollDirection,
+    scroll as portal_scroll, start_portal_keyboard_session, start_portal_pointer_session,
+    type_text_with_keysyms, ChordError, PointerButton, PortalKey, PortalKeyboardSession,
+    PortalPointerSession, ScrollDirection, CHORD_STOP_GRACE,
 };
 use crate::screenshot::{
     capture_screenshot_raw, prepare_screenshot_payload, RawScreenshotCapture, ScreenshotCapture,
@@ -22,7 +23,7 @@ use crate::screenshot::{
 use crate::terminal::{terminal_paste_shortcut, TerminalPasteShortcut};
 use crate::windowing::registry;
 use crate::windows::{
-    focus_window_target, focused_window, list_windows, resolve_window_target,
+    focus_window_target, focused_window, list_windows, refresh_window_focus, resolve_window_target,
     window_permission_hint, WindowFocusResult, WindowInfo, WindowTarget,
     GNOME_SHELL_EXTENSION_BACKEND, GNOME_SHELL_INTROSPECT_BACKEND, KWIN_BACKEND,
 };
@@ -41,27 +42,68 @@ use std::{
     env,
     ffi::OsString,
     future::Future,
+    io::Write as _,
     path::Path,
-    process::{Command, Output, Stdio},
+    pin::Pin,
+    process::{Command, Output},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, ReadBuf},
     process::Command as TokioCommand,
-    time::{sleep, timeout, timeout_at, Instant},
+    signal::unix::{signal, Signal, SignalKind},
+    time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use xkeysym::key as xkey;
 use zbus::{Connection as ZbusConnection, Proxy as ZbusProxy};
 
 const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPE_TEXT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Bound on lifting a key or button after an input program was killed.
+const INPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+/// The time before the call's deadline by which a typing program is killed. Its
+/// reap, the release of its keys, and the release program's reap follow, with a
+/// second to spare: at the deadline, a release that still runs is dropped.
+const TYPING_RELEASE_RESERVE: Duration = INPUT_RELEASE_TIMEOUT
+    .saturating_add(REAP_TIMEOUT.saturating_mul(2))
+    .saturating_add(Duration::from_secs(1));
+const EXIT_CLEANUP_MARGIN: Duration = Duration::from_secs(1);
+/// How long an exiting server waits for input calls to stop and clean up: the
+/// longer of the two longest cleanups, plus a margin.
+const EXIT_CLEANUP_TIMEOUT: Duration = {
+    // A chord is stopped, its keys are released, the longest text settles, and
+    // the clipboard is read and written.
+    let settle_ms =
+        (TYPE_TEXT_MAX_CHARS as u64 * 1_000).div_ceil(KDE_CLIPBOARD_RESTORE_CHARS_PER_SECOND);
+    let paste = CHORD_STOP_GRACE
+        .saturating_add(TYPE_TEXT_CLEANUP_TIMEOUT)
+        .saturating_add(Duration::from_millis(settle_ms))
+        .saturating_add(KDE_CLIPBOARD_DBUS_TIMEOUT.saturating_mul(2));
+    // A drag's program is killed, its button is released, and the drag's own
+    // release follows.
+    let drag = INPUT_RELEASE_TIMEOUT
+        .saturating_add(INPUT_COMMAND_TIMEOUT)
+        .saturating_add(REAP_TIMEOUT.saturating_mul(3));
+    let longest = if paste.as_millis() > drag.as_millis() {
+        paste
+    } else {
+        drag
+    };
+    longest.saturating_add(EXIT_CLEANUP_MARGIN)
+};
 const MAX_SCROLL_PAGES: f64 = 100.0;
 const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
-const KDE_PASTE_CANCELLED: &str = "Text input cancelled before paste dispatch.";
+/// Limit on the clipboard check between the last focus check and the paste keys.
+/// It is short because the focus can change in the meantime. Without an answer in
+/// this time, the paste is refused.
+const KDE_CLIPBOARD_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 /// The refusal for a `get_app_state` whose snapshot a newer request replaced.
 const SUPERSEDED_APP_STATE_MESSAGE: &str = "This get_app_state request was superseded by a newer get_app_state request; use that request's result and snapshot_id, or call get_app_state again.";
 const KDE_KLIPPER_SERVICE: &str = "org.kde.klipper";
@@ -158,6 +200,7 @@ pub struct ComputerUseLinux {
     abs_pointer: Arc<Mutex<Option<crate::abs_pointer::AbsPointer>>>,
     portal_session_init_lock: Arc<tokio::sync::Mutex<()>>,
     input_operation_lock: Arc<tokio::sync::Mutex<()>>,
+    input_calls: InputCalls,
     kde_clipboard_lock: Arc<tokio::sync::Mutex<()>>,
     /// Cached physical desktop size from the most recent full-frame capture;
     /// used for off-screen warnings and portal logical-coordinate mapping.
@@ -844,29 +887,44 @@ impl ComputerUseLinux {
         }
     }
 
-    /// Try a coordinate click through the absolute uinput pointer. Returns the
-    /// requested and emitted coordinates from that backend, or `None` to fall
-    /// through.
+    /// Try a coordinate click through the absolute uinput pointer. Another
+    /// backend may take over only if this one sent nothing.
     async fn try_abs_click(
         &self,
         x: i32,
         y: i32,
         button: Option<&str>,
         count: u32,
-    ) -> Option<crate::abs_pointer::PointerLanding> {
-        let btn = crate::abs_pointer::PointerButton::from_name(button)?;
-        if !self.ensure_abs_pointer().await {
-            return None;
-        }
-        let abs_pointer = Arc::clone(&self.abs_pointer);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = abs_pointer.lock().ok()?;
-            let pointer = guard.as_mut()?;
-            pointer.click(x, y, btn, count).ok()
+        permit: Permit,
+    ) -> Attempt<crate::abs_pointer::PointerLanding> {
+        let Some(button) = crate::abs_pointer::PointerButton::from_name(button) else {
+            return Attempt::Unsent(permit);
+        };
+        self.with_abs_pointer(permit, move |pointer, dispatch| {
+            pointer.click(x, y, button, count, dispatch)
         })
         .await
-        .ok()
-        .flatten()
+    }
+
+    async fn with_abs_pointer<T: Send + 'static>(
+        &self,
+        permit: Permit,
+        input: impl FnOnce(&mut crate::abs_pointer::AbsPointer, Dispatch) -> Attempt<T> + Send + 'static,
+    ) -> Attempt<T> {
+        if !self.ensure_abs_pointer().await {
+            return Attempt::Unsent(permit);
+        }
+        let dispatch = match permit.commit().await {
+            Ok(dispatch) => dispatch,
+            Err(stopped) => return Attempt::Failed(stopped.to_string()),
+        };
+        let abs_pointer = Arc::clone(&self.abs_pointer);
+        tokio::task::spawn_blocking(move || match abs_pointer.lock().as_deref_mut() {
+            Ok(Some(pointer)) => input(pointer, dispatch),
+            _ => Attempt::Unsent(dispatch.unsent()),
+        })
+        .await
+        .unwrap_or_else(|error| Attempt::Failed(format!("uinput pointer task failed: {error}")))
     }
 
     #[tool(
@@ -879,9 +937,26 @@ impl ComputerUseLinux {
             open_world_hint = true
         )
     )]
-    async fn click(&self, Parameters(mut params): Parameters<ClickParams>) -> Json<ActionOutput> {
+    async fn click(
+        &self,
+        Parameters(params): Parameters<ClickParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Json<ActionOutput> {
+        let scope = self.input_calls.begin(&context.ct);
+        let _cancel_on_drop = scope.cancel_on_drop();
+        self.click_in_scope(params, scope).await
+    }
+
+    async fn click_in_scope(
+        &self,
+        mut params: ClickParams,
+        scope: CallScope,
+    ) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
-        let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let input_guard = match self.lock_input(&scope).await {
+            Ok(guard) => guard,
+            Err(stopped) => return Json(action_result("click", Err(stopped.into()), received)),
+        };
         // Before the window is raised: a refused call changes nothing.
         if let Err(message) = self.check_element_snapshot(
             "click",
@@ -898,6 +973,8 @@ impl ComputerUseLinux {
         }
         let mut portal_target_point = None;
         let mut target_pid = params.pid;
+        let mut window = None;
+        let mut element = None;
         // Raise the target window first (if specified) so the click lands on the
         // intended app rather than whatever is stacked on top at that pixel.
         let window_target = params.window_target();
@@ -911,7 +988,7 @@ impl ComputerUseLinux {
             });
         }
         if let Some(target) = window_target {
-            let focus = match self.focus_target_for_input(&target).await {
+            let focus = match self.focus_target_for_input(&scope, &target).await {
                 Ok(focus) => focus,
                 Err(message) => {
                     return Json(ActionOutput {
@@ -979,6 +1056,7 @@ impl ComputerUseLinux {
                     .zip(params.y)
                     .and_then(|(x, y)| coordinate_map.portal_point(x, y));
             }
+            window = focus.map(|focus| (target, focus));
         }
         if params.x.zip(params.y).is_none() {
             if let Some(node) = self.cached_node_for(
@@ -995,6 +1073,7 @@ impl ComputerUseLinux {
                         received,
                     });
                 }
+                element = Some((node.object_ref, target_pid));
             }
         }
         let target = match self.resolve_click_target(&params) {
@@ -1015,13 +1094,16 @@ impl ComputerUseLinux {
             action_index,
         } = target
         {
+            let element = element.or_else(|| Some((object_ref.clone(), target_pid)));
+            let permit = scope.permit(scope.admit_action(), self.input_target(None, element));
             let invocation = if let Some(name) = action_name
                 .as_deref()
                 .filter(|name| !name.trim().is_empty())
             {
-                perform_named_action(&object_ref, name).await
+                perform_named_action(&object_ref, name, permit).await
             } else {
-                invoke_accessibility_action(&object_ref, Some(&action_index.to_string())).await
+                invoke_accessibility_action(&object_ref, Some(&action_index.to_string()), permit)
+                    .await
             };
             return match invocation {
                 Ok(invocation) => Json(ActionOutput {
@@ -1061,169 +1143,105 @@ impl ComputerUseLinux {
         let ClickTarget::Coordinates(x, y) = target else {
             unreachable!("click target must resolve to coordinates or an AT-SPI action");
         };
-        let button = mouse_button_code(params.button.as_deref());
-        let click_count = params.click_count.unwrap_or(1).clamp(1, 10).to_string();
+        let click_count = params.click_count.unwrap_or(1).clamp(1, 10);
         // Preferred backend: the uinput absolute pointer. Unlike ydotool's
         // relative-only device (faked `--absolute` via pin-to-corner + relative
         // move, which acceleration + fractional scaling distort) and unlike the
         // portal (per-monitor coordinate scaling + an approval dialog), the
         // absolute pointer uses screenshot-pixel coordinates directly and
         // reports the point it emitted after desktop-edge clamping.
-        if let Some(landing) = self
-            .try_abs_click(
-                x,
-                y,
-                params.button.as_deref(),
-                params.click_count.unwrap_or(1).clamp(1, 10),
-            )
+        let permit = scope.permit(
+            scope.admit_action(),
+            self.input_target(window.clone(), element.clone()),
+        );
+        let mut permit = match self
+            .try_abs_click(x, y, params.button.as_deref(), click_count, permit)
             .await
         {
-            return Json(with_notes(
-                ActionOutput {
-                    ok: true,
-                    implemented: true,
-                    action: "click".to_string(),
-                    message: "Action sent through the uinput absolute pointer.".to_string(),
-                    received,
-                },
-                abs_pointer_clamp_note(landing),
-            ));
-        }
+            Attempt::Sent(landing) => {
+                return Json(with_notes(
+                    ActionOutput {
+                        ok: true,
+                        implemented: true,
+                        action: "click".to_string(),
+                        message: "Action sent through the uinput absolute pointer.".to_string(),
+                        received,
+                    },
+                    abs_pointer_clamp_note(landing),
+                ));
+            }
+            Attempt::Unsent(permit) => permit,
+            Attempt::Failed(message) => {
+                return Json(action_result("click", Err(message), received));
+            }
+        };
         let off_screen_note = self.off_screen_note_for_point(x, y).await;
-        if let Some(session) = self.cached_portal_pointer_session() {
+        let session = match self.portal_pointer_for_input(&scope, &mut window).await {
+            Ok((session, refocused)) => {
+                if refocused {
+                    permit = permit.with_target(self.input_target(window, element));
+                }
+                session
+            }
+            Err(message) => return Json(action_result("click", Err(message), received)),
+        };
+        if let Some(session) = session {
             let Some((portal_x, portal_y)) =
                 portal_target_point.or_else(|| self.logical_portal_point(&session, x, y))
             else {
                 self.clear_portal_pointer_session(&session);
                 return Json(with_notes(
                     portal_coordinate_error("click", received),
-                    off_screen_note.clone(),
+                    off_screen_note,
                 ));
             };
-            match portal_click(
+            let result = portal_click(
                 &session,
                 portal_x,
                 portal_y,
                 PointerButton::from_name(params.button.as_deref()),
-                params.click_count.unwrap_or(1).clamp(1, 10),
+                click_count,
+                permit,
             )
-            .await
-            {
-                Ok(()) => {
-                    return Json(with_notes(
-                        ActionOutput {
-                            ok: true,
-                            implemented: true,
-                            action: "click".to_string(),
-                            message: "Action sent through the remote desktop portal.".to_string(),
-                            received,
-                        },
-                        off_screen_note.clone(),
-                    ));
-                }
-                Err(error) => {
-                    self.clear_portal_pointer_session(&session);
-                    return Json(with_notes(
-                        portal_action_error("click", error, received),
-                        off_screen_note.clone(),
-                    ));
-                }
-            }
-        } else if self.should_prefer_portal_pointer_backend().await {
-            match self.ensure_portal_pointer_session().await {
-                Ok(Some(session)) => {
-                    let Some((portal_x, portal_y)) =
-                        portal_target_point.or_else(|| self.logical_portal_point(&session, x, y))
-                    else {
-                        self.clear_portal_pointer_session(&session);
-                        return Json(with_notes(
-                            portal_coordinate_error("click", received),
-                            off_screen_note.clone(),
-                        ));
-                    };
-                    match portal_click(
-                        &session,
-                        portal_x,
-                        portal_y,
-                        PointerButton::from_name(params.button.as_deref()),
-                        params.click_count.unwrap_or(1).clamp(1, 10),
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            return Json(with_notes(
-                                ActionOutput {
-                                    ok: true,
-                                    implemented: true,
-                                    action: "click".to_string(),
-                                    message: "Action sent through the remote desktop portal."
-                                        .to_string(),
-                                    received,
-                                },
-                                off_screen_note.clone(),
-                            ));
-                        }
-                        Err(error) => {
-                            self.clear_portal_pointer_session(&session);
-                            return Json(with_notes(
-                                portal_action_error("click", error, received),
-                                off_screen_note.clone(),
-                            ));
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {}
-            }
+            .await;
+            return Json(with_notes(
+                self.portal_pointer_output("click", &session, result, received)
+                    .await,
+                off_screen_note,
+            ));
         }
+        let button = mouse_button_code(params.button.as_deref());
+        let commands = vec![
+            YdotoolStep::moving(absolute_mousemove_args(x, y)),
+            YdotoolStep::clicking(click_count, &button),
+        ];
         if self.should_prefer_xdotool_pointer() {
-            if let Some(xdotool_args) = xdotool_pointer_click_args(
-                x,
-                y,
-                params.click_count.unwrap_or(1).clamp(1, 10),
-                params.button.as_deref(),
+            if let (Some(xdotool_args), Some(release)) = (
+                xdotool_pointer_click_args(x, y, click_count, params.button.as_deref()),
+                xdotool_pointer_button_code(params.button.as_deref()),
             ) {
-                let ydotool_commands = vec![
-                    absolute_mousemove_args(x, y),
-                    vec![
-                        "click".to_string(),
-                        "--repeat".to_string(),
-                        click_count.clone(),
-                        button.clone(),
-                    ],
-                ];
+                let release = vec!["mouseup".to_string(), release.to_string()];
                 let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
-                    run_xdotool_pointer_or_fallback(Path::new("xdotool"), &xdotool_args, || async {
-                        run_ydotool_sequence(&ydotool_commands).await
-                    })
+                    run_xdotool_or_fallback(
+                        Path::new("xdotool"),
+                        &xdotool_args,
+                        &release,
+                        INPUT_COMMAND_TIMEOUT,
+                        permit,
+                        |permit| run_ydotool_steps(commands, permit),
+                    )
                     .await
                 })
                 .await;
                 let _input_guard = input_guard;
-                let used_xdotool = result
-                    .as_ref()
-                    .is_ok_and(|result| result.backend == KeyboardCommandBackend::Xdotool);
-                let mut output =
-                    action_result("click", result.map(|result| result.outputs), received);
-                if output.ok && used_xdotool {
-                    output.message = "Action sent through xdotool (X11 XTEST).".to_string();
-                }
-                return Json(with_notes(output, off_screen_note));
+                return Json(with_notes(
+                    input_command_output("click", result, received),
+                    off_screen_note,
+                ));
             }
         }
-        let commands = vec![
-            absolute_mousemove_args(x, y),
-            vec![
-                "click".to_string(),
-                "--repeat".to_string(),
-                click_count,
-                button,
-            ],
-        ];
-        let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
-            run_ydotool_sequence(&commands).await
-        })
-        .await;
+        let (input_guard, result) =
+            run_cancellation_safe_input(input_guard, run_ydotool_steps(commands, permit)).await;
         let _input_guard = input_guard;
         Json(with_notes(
             action_result("click", result, received),
@@ -1244,15 +1262,18 @@ impl ComputerUseLinux {
     async fn perform_action(
         &self,
         Parameters(params): Parameters<ActionParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Json<ActionOutput> {
+        let scope = self.input_calls.begin(&context.ct);
+        let _cancel_on_drop = scope.cancel_on_drop();
         let requested_action = requested_or_primary_action(params.action.as_deref());
-        self.perform_element_action(&params, Some(requested_action))
+        self.perform_element_action(&params, Some(requested_action), scope)
             .await
     }
 
     #[tool(
         name = "set_value",
-        description = "Set the value of a settable accessibility element selected by index, identifier, or semantic selector.",
+        description = "Set the value (maximum 65536 UTF-8 bytes) of a settable accessibility element selected by index, identifier, or semantic selector.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1263,9 +1284,28 @@ impl ComputerUseLinux {
     async fn set_value(
         &self,
         Parameters(params): Parameters<SetValueParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Json<ActionOutput> {
-        let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let scope = self.input_calls.begin(&context.ct);
+        let _cancel_on_drop = scope.cancel_on_drop();
+        self.set_value_in_scope(params, scope).await
+    }
+
+    async fn set_value_in_scope(
+        &self,
+        params: SetValueParams,
+        scope: CallScope,
+    ) -> Json<ActionOutput> {
+        // An oversized value is not echoed back.
+        let admission = match scope.admit_value(&params.value) {
+            Ok(admission) => admission,
+            Err(message) => return Json(action_result("set_value", Err(message), None)),
+        };
         let received = Some(serde_json::json!(params.clone()));
+        let _input_guard = match self.lock_input(&scope).await {
+            Ok(guard) => guard,
+            Err(stopped) => return Json(action_result("set_value", Err(stopped.into()), received)),
+        };
         // An element_identifier names the object itself, not a snapshot node.
         if let Err(message) = self.check_element_snapshot(
             "set_value",
@@ -1308,7 +1348,8 @@ impl ComputerUseLinux {
                 received,
             });
         }
-        match set_element_value(&object_ref, &params.value).await {
+        let target = self.input_target(None, Some((object_ref.clone(), None)));
+        match set_element_value(&object_ref, scope.permit(admission, target)).await {
             Ok(ValueSetInvocation::Numeric { value }) => Json(ActionOutput {
                 ok: true,
                 implemented: true,
@@ -1343,7 +1384,21 @@ impl ComputerUseLinux {
             open_world_hint = true
         )
     )]
-    async fn scroll(&self, Parameters(mut params): Parameters<ScrollParams>) -> Json<ActionOutput> {
+    async fn scroll(
+        &self,
+        Parameters(params): Parameters<ScrollParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Json<ActionOutput> {
+        let scope = self.input_calls.begin(&context.ct);
+        let _cancel_on_drop = scope.cancel_on_drop();
+        self.scroll_in_scope(params, scope).await
+    }
+
+    async fn scroll_in_scope(
+        &self,
+        mut params: ScrollParams,
+        scope: CallScope,
+    ) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
         let units = match scroll_units(params.pages) {
             Ok(units) => units,
@@ -1357,7 +1412,26 @@ impl ComputerUseLinux {
                 });
             }
         };
-        let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let direction = match params.direction.to_ascii_lowercase().as_str() {
+            "up" => ScrollDirection::Up,
+            "down" => ScrollDirection::Down,
+            "left" => ScrollDirection::Left,
+            "right" => ScrollDirection::Right,
+            _ => {
+                return Json(ActionOutput {
+                    ok: false,
+                    implemented: true,
+                    action: "scroll".to_string(),
+                    message: "Unsupported scroll direction; expected up, down, left, or right."
+                        .to_string(),
+                    received,
+                });
+            }
+        };
+        let input_guard = match self.lock_input(&scope).await {
+            Ok(guard) => guard,
+            Err(stopped) => return Json(action_result("scroll", Err(stopped.into()), received)),
+        };
         if let Err(message) = self.check_element_snapshot(
             "scroll",
             params.snapshot_id.as_deref(),
@@ -1373,6 +1447,8 @@ impl ComputerUseLinux {
         }
         let mut portal_target_point = None;
         let mut target_pid = params.pid;
+        let mut window = None;
+        let mut element = None;
         // Raise/focus the target window first (parity with click) so wheel
         // events land on the intended app.
         let window_target = params.window_target();
@@ -1386,7 +1462,7 @@ impl ComputerUseLinux {
             });
         }
         if let Some(target) = window_target {
-            let focus = match self.focus_target_for_input(&target).await {
+            let focus = match self.focus_target_for_input(&scope, &target).await {
                 Ok(focus) => focus,
                 Err(message) => {
                     return Json(ActionOutput {
@@ -1495,6 +1571,7 @@ impl ComputerUseLinux {
                     .zip(params.y)
                     .and_then(|(x, y)| coordinate_map.portal_point(x, y));
             }
+            window = focus.map(|focus| (target, focus));
         }
         if params.x.zip(params.y).is_none() {
             if let Some(node) = self.cached_node_for(
@@ -1511,6 +1588,7 @@ impl ComputerUseLinux {
                         received,
                     });
                 }
+                element = Some((node.object_ref, target_pid));
             }
         }
         let target_point =
@@ -1526,27 +1604,16 @@ impl ComputerUseLinux {
                     });
                 }
             };
-        let direction = match params.direction.to_ascii_lowercase().as_str() {
-            "up" => ScrollDirection::Up,
-            "down" => ScrollDirection::Down,
-            "left" => ScrollDirection::Left,
-            "right" => ScrollDirection::Right,
-            _ => {
-                return Json(ActionOutput {
-                    ok: false,
-                    implemented: true,
-                    action: "scroll".to_string(),
-                    message: "Unsupported scroll direction; expected up, down, left, or right."
-                        .to_string(),
-                    received,
-                });
-            }
-        };
         let off_screen_note = match target_point {
             Some((x, y)) => self.off_screen_note_for_point(x, y).await,
             None => None,
         };
-        if let Some(session) = self.cached_portal_pointer_session() {
+        let session = match self.portal_pointer_for_input(&scope, &mut window).await {
+            Ok((session, _)) => session,
+            Err(message) => return Json(action_result("scroll", Err(message), received)),
+        };
+        let permit = scope.permit(scope.admit_action(), self.input_target(window, element));
+        if let Some(session) = session {
             let mapped_target = match (portal_target_point, target_point) {
                 (Some(point), _) => Some(Some(point)),
                 (None, Some((x, y))) => self.logical_portal_point(&session, x, y).map(Some),
@@ -1556,71 +1623,16 @@ impl ComputerUseLinux {
                 self.clear_portal_pointer_session(&session);
                 return Json(with_notes(
                     portal_coordinate_error("scroll", received),
-                    off_screen_note.clone(),
+                    off_screen_note,
                 ));
             };
-            match portal_scroll(&session, portal_target_point, direction, units).await {
-                Ok(()) => {
-                    return Json(with_notes(
-                        ActionOutput {
-                            ok: true,
-                            implemented: true,
-                            action: "scroll".to_string(),
-                            message: "Action sent through the remote desktop portal.".to_string(),
-                            received,
-                        },
-                        off_screen_note.clone(),
-                    ));
-                }
-                Err(error) => {
-                    self.clear_portal_pointer_session(&session);
-                    return Json(with_notes(
-                        portal_action_error("scroll", error, received),
-                        off_screen_note.clone(),
-                    ));
-                }
-            }
-        } else if self.should_prefer_portal_pointer_backend().await {
-            match self.ensure_portal_pointer_session().await {
-                Ok(Some(session)) => {
-                    let mapped_target = match (portal_target_point, target_point) {
-                        (Some(point), _) => Some(Some(point)),
-                        (None, Some((x, y))) => self.logical_portal_point(&session, x, y).map(Some),
-                        (None, None) => Some(None),
-                    };
-                    let Some(portal_target_point) = mapped_target else {
-                        self.clear_portal_pointer_session(&session);
-                        return Json(with_notes(
-                            portal_coordinate_error("scroll", received),
-                            off_screen_note.clone(),
-                        ));
-                    };
-                    match portal_scroll(&session, portal_target_point, direction, units).await {
-                        Ok(()) => {
-                            return Json(with_notes(
-                                ActionOutput {
-                                    ok: true,
-                                    implemented: true,
-                                    action: "scroll".to_string(),
-                                    message: "Action sent through the remote desktop portal."
-                                        .to_string(),
-                                    received,
-                                },
-                                off_screen_note.clone(),
-                            ));
-                        }
-                        Err(error) => {
-                            self.clear_portal_pointer_session(&session);
-                            return Json(with_notes(
-                                portal_action_error("scroll", error, received),
-                                off_screen_note.clone(),
-                            ));
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {}
-            }
+            let result =
+                portal_scroll(&session, portal_target_point, direction, units, permit).await;
+            return Json(with_notes(
+                self.portal_pointer_output("scroll", &session, result, received)
+                    .await,
+                off_screen_note,
+            ));
         }
         let (dx, dy) = match direction {
             ScrollDirection::Up => (0, units),
@@ -1630,9 +1642,9 @@ impl ComputerUseLinux {
         };
         let mut sequence = Vec::new();
         if let Some((x, y)) = target_point {
-            sequence.push(absolute_mousemove_args(x, y));
+            sequence.push(YdotoolStep::moving(absolute_mousemove_args(x, y)));
         }
-        sequence.push(wheel_mousemove_args(dx, dy));
+        sequence.push(YdotoolStep::moving(wheel_mousemove_args(dx, dy)));
         // X11: ydotool's absolute move warps through (0, 0), so the pointer
         // re-enters the window. GTK 3 resets its XI2 scroll valuators on that
         // enter, and the one wheel event only re-baselines them (delta 0).
@@ -1642,30 +1654,30 @@ impl ComputerUseLinux {
             let repeat = u32::try_from(units.max(1)).unwrap_or(1);
             let xdotool_args = xdotool_pointer_scroll_args(target_point, repeat, direction);
             let command_timeout = xdotool_scroll_timeout(repeat, XDOTOOL_SCROLL_CLICK_DELAY_MS);
+            let release = vec![
+                "mouseup".to_string(),
+                xdotool_scroll_button(direction).to_string(),
+            ];
             let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
-                run_xdotool_pointer_or_fallback_with_timeout(
+                run_xdotool_or_fallback(
                     Path::new("xdotool"),
                     &xdotool_args,
+                    &release,
                     command_timeout,
-                    || async { run_ydotool_sequence(&sequence).await },
+                    permit,
+                    |permit| run_ydotool_steps(sequence, permit),
                 )
                 .await
             })
             .await;
             let _input_guard = input_guard;
-            let used_xdotool = result
-                .as_ref()
-                .is_ok_and(|result| result.backend == KeyboardCommandBackend::Xdotool);
-            let mut output = action_result("scroll", result.map(|result| result.outputs), received);
-            if output.ok && used_xdotool {
-                output.message = "Action sent through xdotool (X11 XTEST).".to_string();
-            }
-            return Json(with_notes(output, off_screen_note));
+            return Json(with_notes(
+                input_command_output("scroll", result, received),
+                off_screen_note,
+            ));
         }
-        let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
-            run_ydotool_sequence(&sequence).await
-        })
-        .await;
+        let (input_guard, result) =
+            run_cancellation_safe_input(input_guard, run_ydotool_steps(sequence, permit)).await;
         let _input_guard = input_guard;
         Json(with_notes(
             action_result("scroll", result, received),
@@ -1683,30 +1695,40 @@ impl ComputerUseLinux {
             open_world_hint = true
         )
     )]
-    async fn drag(&self, Parameters(params): Parameters<DragParams>) -> Json<ActionOutput> {
+    async fn drag(
+        &self,
+        Parameters(params): Parameters<DragParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Json<ActionOutput> {
+        let scope = self.input_calls.begin(&context.ct);
+        let _cancel_on_drop = scope.cancel_on_drop();
+        self.drag_in_scope(params, scope).await
+    }
+
+    async fn drag_in_scope(&self, params: DragParams, scope: CallScope) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params));
-        let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
+        let input_guard = match self.lock_input(&scope).await {
+            Ok(guard) => guard,
+            Err(stopped) => return Json(action_result("drag", Err(stopped.into()), received)),
+        };
+        let (start, end) = (
+            (params.start_x, params.start_y),
+            (params.end_x, params.end_y),
+        );
+        let permit = scope.permit(scope.admit_action(), Target::Unnamed);
         // Preferred backend: the uinput absolute pointer (accurate landing).
-        if self.ensure_abs_pointer().await {
-            let abs_pointer = Arc::clone(&self.abs_pointer);
-            let dragged = tokio::task::spawn_blocking(move || {
-                if let Ok(mut guard) = abs_pointer.lock() {
-                    guard.as_mut().map(|p| {
-                        p.drag(
-                            (params.start_x, params.start_y),
-                            (params.end_x, params.end_y),
-                            crate::abs_pointer::PointerButton::Left,
-                        )
-                        .is_ok()
-                    })
-                } else {
-                    None
-                }
+        let permit = match self
+            .with_abs_pointer(permit, move |pointer, dispatch| {
+                pointer.drag(
+                    start,
+                    end,
+                    crate::abs_pointer::PointerButton::Left,
+                    dispatch,
+                )
             })
             .await
-            .ok()
-            .flatten();
-            if dragged == Some(true) {
+        {
+            Attempt::Sent(()) => {
                 return Json(ActionOutput {
                     ok: true,
                     implemented: true,
@@ -1715,75 +1737,31 @@ impl ComputerUseLinux {
                     received,
                 });
             }
-        }
-        if let Some(session) = self.cached_portal_pointer_session() {
-            let Some((start_x, start_y)) =
-                self.logical_portal_point(&session, params.start_x, params.start_y)
-            else {
+            Attempt::Unsent(permit) => permit,
+            Attempt::Failed(message) => {
+                return Json(action_result("drag", Err(message), received));
+            }
+        };
+        let session = match self.portal_pointer_for_input(&scope, &mut None).await {
+            Ok((session, _)) => session,
+            Err(message) => return Json(action_result("drag", Err(message), received)),
+        };
+        if let Some(session) = session {
+            let (Some((start_x, start_y)), Some((end_x, end_y))) = (
+                self.logical_portal_point(&session, start.0, start.1),
+                self.logical_portal_point(&session, end.0, end.1),
+            ) else {
                 self.clear_portal_pointer_session(&session);
                 return Json(portal_coordinate_error("drag", received));
             };
-            let Some((end_x, end_y)) =
-                self.logical_portal_point(&session, params.end_x, params.end_y)
-            else {
-                self.clear_portal_pointer_session(&session);
-                return Json(portal_coordinate_error("drag", received));
-            };
-            match portal_drag(&session, start_x, start_y, end_x, end_y).await {
-                Ok(()) => {
-                    return Json(ActionOutput {
-                        ok: true,
-                        implemented: true,
-                        action: "drag".to_string(),
-                        message: "Action sent through the remote desktop portal.".to_string(),
-                        received,
-                    });
-                }
-                Err(error) => {
-                    self.clear_portal_pointer_session(&session);
-                    return Json(portal_action_error("drag", error, received));
-                }
-            }
-        } else if self.should_prefer_portal_pointer_backend().await {
-            match self.ensure_portal_pointer_session().await {
-                Ok(Some(session)) => {
-                    let Some((start_x, start_y)) =
-                        self.logical_portal_point(&session, params.start_x, params.start_y)
-                    else {
-                        self.clear_portal_pointer_session(&session);
-                        return Json(portal_coordinate_error("drag", received));
-                    };
-                    let Some((end_x, end_y)) =
-                        self.logical_portal_point(&session, params.end_x, params.end_y)
-                    else {
-                        self.clear_portal_pointer_session(&session);
-                        return Json(portal_coordinate_error("drag", received));
-                    };
-                    match portal_drag(&session, start_x, start_y, end_x, end_y).await {
-                        Ok(()) => {
-                            return Json(ActionOutput {
-                                ok: true,
-                                implemented: true,
-                                action: "drag".to_string(),
-                                message: "Action sent through the remote desktop portal."
-                                    .to_string(),
-                                received,
-                            });
-                        }
-                        Err(error) => {
-                            self.clear_portal_pointer_session(&session);
-                            return Json(portal_action_error("drag", error, received));
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {}
-            }
+            let result = portal_drag(&session, start_x, start_y, end_x, end_y, permit).await;
+            return Json(
+                self.portal_pointer_output("drag", &session, result, received)
+                    .await,
+            );
         }
-        let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
-            run_ydotool_drag(params.start_x, params.start_y, params.end_x, params.end_y).await
-        })
-        .await;
+        let (input_guard, result) =
+            run_cancellation_safe_input(input_guard, run_ydotool_drag(start, end, permit)).await;
         let _input_guard = input_guard;
         Json(action_result("drag", result, received))
     }
@@ -1801,22 +1779,22 @@ impl ComputerUseLinux {
     async fn press_key(
         &self,
         Parameters(params): Parameters<PressKeyParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Json<ActionOutput> {
+        let scope = self.input_calls.begin(&context.ct);
+        let _cancel_on_drop = scope.cancel_on_drop();
+        self.press_key_in_scope(params, scope).await
+    }
+
+    async fn press_key_in_scope(
+        &self,
+        params: PressKeyParams,
+        scope: CallScope,
     ) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
-        let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
-        let focus = match self.focus_target_for_input(&params.window_target()).await {
-            Ok(focus) => focus,
-            Err(message) => {
-                return Json(ActionOutput {
-                    ok: false,
-                    implemented: true,
-                    action: "press_key".to_string(),
-                    message,
-                    received,
-                });
-            }
-        };
-        let Some((chord_modifiers, chord_key)) = key_chord(&params.key) else {
+        let (Some((chord_modifiers, chord_key)), Some(key_events)) =
+            (key_chord(&params.key), key_sequence(&params.key))
+        else {
             return Json(ActionOutput {
                 ok: false,
                 implemented: true,
@@ -1824,100 +1802,125 @@ impl ComputerUseLinux {
                 message: "Unsupported key. Use names like Enter, Escape, Tab, ArrowLeft, Super, Ctrl+L, or a single US keyboard letter/digit.".to_string(),
                 received,
             });
+        };
+        let input_guard = match self.lock_input(&scope).await {
+            Ok(guard) => guard,
+            Err(stopped) => return Json(action_result("press_key", Err(stopped.into()), received)),
+        };
+        let window_target = params.window_target();
+        let mut focus = match self.focus_target_for_input(&scope, &window_target).await {
+            Ok(focus) => focus,
+            Err(message) => return Json(action_result("press_key", Err(message), received)),
         };
         if self.should_prefer_portal_keyboard_for_chords().await {
-            match self.ensure_portal_keyboard_session().await {
-                Ok(Some(session)) => {
-                    // KDE keeps physical keycodes: its keysym path is untested
-                    // here, and #191 was reported against mutter.
-                    let (modifiers, key) = portal_key_chord(&params.key)
-                        .filter(|_| !self.is_kde_wayland_session())
-                        .unwrap_or_else(|| {
-                            let modifiers = chord_modifiers
-                                .iter()
-                                .map(|m| PortalKey::Keycode(i32::from(*m)))
-                                .collect();
-                            (modifiers, PortalKey::Keycode(i32::from(chord_key)))
-                        });
-                    match press_key_chord(&session, &modifiers, key).await {
-                        Ok(()) => {
-                            let notes = self.input_landing_notes(focus.as_ref(), false).await;
-                            return Json(with_notes(
-                                successful_action_with_focus(
-                                    "press_key",
-                                    "Action sent through the remote desktop portal.",
-                                    received,
-                                    focus,
-                                ),
-                                notes,
-                            ));
-                        }
-                        Err(error) => {
-                            self.clear_portal_keyboard_session(&session);
-                            return Json(action_result_with_focus(
+            let cached = self.cached_portal_keyboard_session().is_some();
+            let session = match scope.run(self.ensure_portal_keyboard_session()).await {
+                Ok(session) => session.ok().flatten(),
+                Err(stopped) => {
+                    return Json(action_result_with_focus(
+                        "press_key",
+                        Err(stopped.into()),
+                        received,
+                        focus,
+                    ))
+                }
+            };
+            // A consent dialog can move focus, also when it was denied.
+            if !cached && window_target.has_target() {
+                focus = match self.focus_target_for_input(&scope, &window_target).await {
+                    Ok(focus) => focus,
+                    Err(message) => {
+                        return Json(action_result("press_key", Err(message), received))
+                    }
+                };
+            }
+            if let Some(session) = session {
+                // KDE keeps physical keycodes: its keysym path is untested
+                // here, and #191 was reported against mutter.
+                let (modifiers, key) = portal_key_chord(&params.key)
+                    .filter(|_| !self.is_kde_wayland_session())
+                    .unwrap_or_else(|| {
+                        let modifiers = chord_modifiers
+                            .iter()
+                            .map(|m| PortalKey::Keycode(i32::from(*m)))
+                            .collect();
+                        (modifiers, PortalKey::Keycode(i32::from(chord_key)))
+                    });
+                let permit = scope.permit(
+                    scope.admit_action(),
+                    self.input_target(window_and_focus(&window_target, focus.as_ref()), None),
+                );
+                return match press_key_chord(&session, &modifiers, key, permit, || {}).await {
+                    Ok(()) => {
+                        let notes = self.input_landing_notes(focus.as_ref(), false).await;
+                        Json(with_notes(
+                            successful_action_with_focus(
                                 "press_key",
-                                Err(format!("{error:#}")),
+                                "Action sent through the remote desktop portal.",
                                 received,
                                 focus,
-                            ));
-                        }
+                            ),
+                            notes,
+                        ))
                     }
-                }
-                Ok(None) => {}
-                Err(_) => {}
+                    Err(failure) => {
+                        // A stop says itself what was sent.
+                        let stopped = failure.error.is::<Stopped>();
+                        if !stopped {
+                            self.clear_portal_keyboard_session(&session);
+                        }
+                        let mut message = format!("{:#}", failure.error);
+                        if failure.committed && !stopped {
+                            message.push_str("; input may be partial, inspect before retrying");
+                        }
+                        let output =
+                            action_result_with_focus("press_key", Err(message), received, focus);
+                        let _ =
+                            timeout(TYPE_TEXT_CLEANUP_TIMEOUT, session.wait_for_input_idle()).await;
+                        Json(with_notes(
+                            output,
+                            session.release_warning().map(cleanup_warning),
+                        ))
+                    }
+                };
             }
         }
-        let Some(key_events) = key_sequence(&params.key) else {
-            return Json(ActionOutput {
-                ok: false,
-                implemented: true,
-                action: "press_key".to_string(),
-                message: "Unsupported key. Use names like Enter, Escape, Tab, ArrowLeft, Super, Ctrl+L, or a single US keyboard letter/digit.".to_string(),
-                received,
-            });
-        };
+        let permit = scope.permit(
+            scope.admit_action(),
+            self.input_target(window_and_focus(&window_target, focus.as_ref()), None),
+        );
+        let step = YdotoolStep::pressing(key_events, !chord_modifiers.is_empty());
         // X11: prefer xdotool/XTEST. ydotool's raw evdev scancodes get
         // re-mapped by the active XKB layout on X11, so named keys and chords
         // arrive as stray glyphs instead of real key events (issue #58).
-        if self.should_prefer_xdotool_keyboard() {
-            if let Some(spec) = xdotool_key_spec(&params.key) {
-                let xdotool_args = vec!["key".to_string(), "--clearmodifiers".to_string(), spec];
-                let ydotool_args =
-                    ydotool_key_args(key_events.clone(), !chord_modifiers.is_empty());
-                let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
-                    run_xdotool_or_fallback(Path::new("xdotool"), &xdotool_args, || {
-                        run_ydotool(&ydotool_args)
-                    })
-                    .await
-                })
-                .await;
-                let _input_guard = input_guard;
-                let used_xdotool = result
-                    .as_ref()
-                    .is_ok_and(|result| result.backend == KeyboardCommandBackend::Xdotool);
-                let mut output = action_result_with_focus(
-                    "press_key",
-                    result.map(|result| vec![result.output]),
-                    received,
-                    focus.clone(),
-                );
-                if used_xdotool {
-                    output.message = "Action sent through xdotool (X11 XTEST).".to_string();
-                }
-                if output.ok && focus.is_some() {
-                    let notes = self.input_landing_notes(focus.as_ref(), false).await;
-                    output = with_notes(output, notes);
-                }
-                return Json(output);
-            }
-        }
-        let args = ydotool_key_args(key_events, !chord_modifiers.is_empty());
+        let xdotool_spec = self
+            .should_prefer_xdotool_keyboard()
+            .then(|| xdotool_key_spec(&params.key))
+            .flatten();
         let (input_guard, result) = run_cancellation_safe_input(input_guard, async move {
-            run_ydotool(&args).await.map(|output| vec![output])
+            let Some(spec) = xdotool_spec else {
+                return run_ydotool_steps(vec![step], permit)
+                    .await
+                    .map(InputCommandResult::ydotool);
+            };
+            let release = vec!["keyup".to_string(), spec.clone()];
+            let args = vec!["key".to_string(), "--clearmodifiers".to_string(), spec];
+            run_xdotool_or_fallback(
+                Path::new("xdotool"),
+                &args,
+                &release,
+                INPUT_COMMAND_TIMEOUT,
+                permit,
+                |permit| run_ydotool_steps(vec![step], permit),
+            )
+            .await
         })
         .await;
         let _input_guard = input_guard;
-        let mut output = action_result_with_focus("press_key", result, received, focus.clone());
+        let mut output = with_focus_context(
+            input_command_output("press_key", result, received),
+            focus.clone(),
+        );
         if output.ok && focus.is_some() {
             let notes = self.input_landing_notes(focus.as_ref(), false).await;
             output = with_notes(output, notes);
@@ -1944,7 +1947,7 @@ impl ComputerUseLinux {
 
     #[tool(
         name = "type_text",
-        description = "Type literal text (maximum 1000 Unicode characters / 4000 UTF-8 bytes), optionally after focusing a target. Execution has a 60-second deadline plus bounded cleanup. Failures may leave a typed prefix; inspect before retrying.",
+        description = "Type literal text (maximum 1000 Unicode characters / 4000 UTF-8 bytes), optionally after focusing a target. The call has a 60-second deadline, including the wait for earlier input, plus bounded cleanup. Failures may leave a typed prefix; inspect before retrying.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1957,7 +1960,7 @@ impl ComputerUseLinux {
         Parameters(params): Parameters<TypeTextParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Json<ActionOutput> {
-        let scope = CallScope::new(&context.ct);
+        let scope = self.input_calls.begin(&context.ct);
         let _cancel_on_drop = scope.cancel_on_drop();
         self.type_text_in_scope(params, scope).await
     }
@@ -2015,7 +2018,7 @@ impl ComputerUseLinux {
     // can't be env!("CARGO_PKG_VERSION"); the MCP safety check (CI) fails the
     // build if it drifts from the Cargo version.
     version = "0.7.10",
-    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If diagnostics report windowing.can_list_windows=false on GNOME, call setup_window_targeting to install the optional GNOME Shell extension backend, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend can capture size-bounded screenshots through GNOME Shell or XDG Desktop Portal, read AT-SPI trees with action/value metadata, invoke native AT-SPI actions, set AT-SPI values or editable text, list/focus compositor windows through registered Linux window backends when the session permits it, attach best-effort terminal tty/process metadata to terminal windows, send coordinate or element-targeted click/scroll/drag input through the Wayland remote desktop portal when available, and send literal type_text through KDE clipboard integration with a semantic paste shortcut on Plasma Wayland, through portal keysyms on other Wayland sessions, through xdotool on X11, or through wtype on compatible Wayland desktops. When none of these is available, type_text refuses without sending input; raw ydotool typing is layout-dependent and runs only when COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1 is set. A successful type_text result describes dispatch; read the application value back before claiming insertion. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. Pass that result's snapshot_id with the index or selector to click, scroll, perform_action, or set_value: each committed get_app_state snapshot replaces the cached one, and a call whose snapshot_id does not name the cached snapshot is refused before any input. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus — treat that warning as the input not landing. Screenshot, click, and input results warn when the target window or coordinate is partially or fully off-screen; use move_window/resize_window (GNOME Shell extension backend) to bring a window fully on-screen before retrying. scroll accepts the same window targeting and relative coordinates as click. get_app_state returns a compact readiness block by default; pass verbose=true for the full diagnostics dump. An explicit get_app_state scope that does not resolve returns an accessibility error instead of an unrelated tree, and an unresolved or hidden window target refuses capture; element actions require the scope of the most recently committed get_app_state snapshot to have resolved and the element's current AT-SPI owner to be verified. A get_app_state commits its snapshot, including a failed scope, when it finishes, unless a get_app_state that started later has already committed; the earlier one is then refused and returns no element indices or snapshot_id. A result whose accessibility tree read failed carries no snapshot_id. An element_index or selector passed without snapshot_id resolves against the most recently committed snapshot: after a newer get_app_state commits, an index from an older result resolves to whichever element has that index in the newer snapshot, and the owner check passes against the newer scope; only a click or scroll that names a target whose pid does not own that element catches the mismatch. An element_identifier names the AT-SPI object itself and is not checked against snapshot_id. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, or read budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 2000 and 64), not by lowering max_nodes. Electron apps expose no AT-SPI tree unless launched with --force-renderer-accessibility."
+    instructions = "Begin every turn that uses Computer Use by calling get_app_state. If diagnostics report disabled GNOME accessibility, call setup_accessibility before asking the user to retry. Use list_windows/focused_window before targeted keyboard input. If diagnostics report windowing.can_list_windows=false on GNOME, call setup_window_targeting to install the optional GNOME Shell extension backend, then ask the user to log out and back in if the setup report says a shell reload is required. This Linux backend can capture size-bounded screenshots through GNOME Shell or XDG Desktop Portal, read AT-SPI trees with action/value metadata, invoke native AT-SPI actions, set AT-SPI values or editable text, list/focus compositor windows through registered Linux window backends when the session permits it, attach best-effort terminal tty/process metadata to terminal windows, send coordinate or element-targeted click/scroll/drag input through the Wayland remote desktop portal when available, and send literal type_text through KDE clipboard integration with a semantic paste shortcut on Plasma Wayland, through portal keysyms on other Wayland sessions, through xdotool on X11, or through wtype on compatible Wayland desktops. When none of these is available, type_text refuses without sending input; raw ydotool typing is layout-dependent and runs only when COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1 is set. A successful type_text result describes dispatch; read the application value back before claiming insertion. Each input call has 60 seconds from its start, including the wait for earlier input and for consent; when an error says that input may be partial, inspect the target before retrying. Screenshot results include width/height for the returned image plus coordinate_width/coordinate_height and scale for desktop coordinate conversion; request more detail with max_width, max_height, max_bytes, format=jpeg, quality, or a smaller target/crop instead of relying on unbounded screenshots. Tools with readOnlyHint=false may mutate local desktop or application state; hosts should require approval for actions that can submit, delete, send, purchase, or overwrite data. For element-targeted actions, prefer element_index from the latest get_app_state result; click, perform_action, and set_value can also use semantic role/name/text/states selectors when the target is unique. Pass that result's snapshot_id with the index or selector to click, scroll, perform_action, or set_value: each committed get_app_state snapshot replaces the cached one, and a call whose snapshot_id does not name the cached snapshot is refused before any input. type_text and press_key accept optional window_id, pid, app_id, wm_class, title, tty, terminal_pid, terminal_command, or terminal_cwd selectors and refuse targeted input if focus cannot be verified. After targeted keyboard input, results append focused-element feedback from AT-SPI (role, name, editable) and warn when no editable element holds focus — treat that warning as the input not landing. Screenshot, click, and input results warn when the target window or coordinate is partially or fully off-screen; use move_window/resize_window (GNOME Shell extension backend) to bring a window fully on-screen before retrying. scroll accepts the same window targeting and relative coordinates as click. get_app_state returns a compact readiness block by default; pass verbose=true for the full diagnostics dump. An explicit get_app_state scope that does not resolve returns an accessibility error instead of an unrelated tree, and an unresolved or hidden window target refuses capture; element actions require the scope of the most recently committed get_app_state snapshot to have resolved and the element's current AT-SPI owner to be verified. A get_app_state commits its snapshot, including a failed scope, when it finishes, unless a get_app_state that started later has already committed; the earlier one is then refused and returns no element indices or snapshot_id. A result whose accessibility tree read failed carries no snapshot_id. An element_index or selector passed without snapshot_id resolves against the most recently committed snapshot: after a newer get_app_state commits, an index from an older result resolves to whichever element has that index in the newer snapshot, and the owner check passes against the newer scope; only a click or scroll that names a target whose pid does not own that element catches the mismatch. An element_identifier names the AT-SPI object itself and is not checked against snapshot_id. Scope get_app_state with app_name_or_bundle_identifier or a window target (window_id, pid, app_id, wm_class, title); without one it returns the whole desktop AT-SPI tree, reports tree_scoped=false, and warns in message, which can flood context. accessibility_tree_truncated=true means the node, depth, or read budget stopped traversal with unread elements left; recover by scoping to a narrower app or window target and raising max_nodes or max_depth (hard caps 2000 and 64), not by lowering max_nodes. Electron apps expose no AT-SPI tree unless launched with --force-renderer-accessibility."
 )]
 impl ServerHandler for ComputerUseLinux {}
 
@@ -2293,13 +2296,110 @@ async fn execute_shell(params: RunShellParams) -> RunShellOutput {
     }
 }
 
+/// Serve until the client closes stdin or a signal ends the process.
+///
+/// Both first cancel the live input calls and let them release keys and restore
+/// the clipboard. A signal then ends the process as it would without a handler.
 pub async fn serve_mcp() -> Result<()> {
-    ComputerUseLinux::default()
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
+    let server = ComputerUseLinux::default();
+    let calls = server.input_calls.clone();
+    let mut signals = ExitSignals::new()?;
+    let (stdin, stdout) = rmcp::transport::stdio();
+    let stdin = StopAtEof {
+        reader: stdin,
+        stop: calls.stop_token(),
+    };
+    let served = tokio::select! {
+        served = async {
+            server.serve((stdin, stdout)).await?.waiting().await?;
+            Ok(())
+        } => Ok(served),
+        signal = signals.next() => Err(signal),
+    };
+    calls.stop_token().cancel();
+    let (served, mut signal) = match served {
+        Ok(served) => (served, None),
+        Err(signal) => (Ok(()), Some(signal)),
+    };
+    // Clients often follow a closed stdin with SIGTERM. That first signal still
+    // leaves the cleanup its time; a second one ends it.
+    let mut cleanup = std::pin::pin!(calls.wait_idle(EXIT_CLEANUP_TIMEOUT));
+    loop {
+        tokio::select! {
+            _ = &mut cleanup => break,
+            next = signals.next() => match signal {
+                None => signal = Some(next),
+                Some(_) => break,
+            }
+        }
+    }
+    crate::command_runner::stop_helpers();
+    if KDE_CLIPBOARD_BORROWED.load(Ordering::SeqCst) {
+        report_unrestored_clipboard();
+    }
+    let Some(signal) = signal else {
+        return served;
+    };
+    die_by_signal(signal)
+}
+
+/// Cancels the live input calls as soon as the client closes stdin. rmcp alone
+/// would let them run on for up to 5 seconds.
+struct StopAtEof<R> {
+    reader: R,
+    stop: CancellationToken,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for StopAtEof<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let filled = buffer.filled().len();
+        let polled = Pin::new(&mut self.reader).poll_read(context, buffer);
+        let ended = match &polled {
+            Poll::Pending => false,
+            Poll::Ready(Ok(())) => buffer.filled().len() == filled && buffer.remaining() > 0,
+            Poll::Ready(Err(_)) => true,
+        };
+        if ended {
+            self.stop.cancel();
+        }
+        polled
+    }
+}
+
+struct ExitSignals {
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl ExitSignals {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            terminate: signal(SignalKind::terminate()).context("failed to watch SIGTERM")?,
+            interrupt: signal(SignalKind::interrupt()).context("failed to watch SIGINT")?,
+        })
+    }
+
+    async fn next(&mut self) -> SignalKind {
+        tokio::select! {
+            _ = self.terminate.recv() => SignalKind::terminate(),
+            _ = self.interrupt.recv() => SignalKind::interrupt(),
+        }
+    }
+}
+
+/// End the process by `signal`'s default action, so that its parent sees the
+/// same exit status as from a server without a handler. Returning instead would
+/// wait for the blocked stdin read.
+fn die_by_signal(signal: SignalKind) -> ! {
+    unsafe {
+        libc::signal(signal.as_raw_value(), libc::SIG_DFL);
+        libc::raise(signal.as_raw_value());
+    }
+    std::process::exit(128 + signal.as_raw_value());
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -2869,6 +2969,7 @@ struct SetValueParams {
     text: Option<String>,
     #[serde(default)]
     states: Vec<String>,
+    /// At most 65536 UTF-8 bytes.
     value: String,
 }
 
@@ -3198,10 +3299,99 @@ impl ComputerUseLinux {
         }
     }
 
+    /// Wait for other input to finish, within the call's deadline. A call that
+    /// is cancelled or expires while it waits changes nothing.
+    async fn lock_input(
+        &self,
+        scope: &CallScope,
+    ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, Stopped> {
+        scope
+            .run(Arc::clone(&self.input_operation_lock).lock_owned())
+            .await
+    }
+
+    /// What a permit checks again at commit: that the window the call focused
+    /// still has the focus it needs, and that the element's owner is unchanged.
+    fn input_target(
+        &self,
+        window: Option<(WindowTarget, WindowFocusResult)>,
+        element: Option<(String, Option<u32>)>,
+    ) -> Target {
+        if window.is_none() && element.is_none() {
+            return Target::Unnamed;
+        }
+        let server = self.clone();
+        Target::checked(move || {
+            let (server, window, element) = (server.clone(), window.clone(), element.clone());
+            async move {
+                if let Some((object_ref, pid)) = element {
+                    server.check_object_ref_target(&object_ref, pid).await?;
+                }
+                match window {
+                    Some((target, focus)) => check_focus_kept(&target, &focus).await,
+                    None => Ok(()),
+                }
+            }
+        })
+    }
+
+    /// The portal pointer session when that backend is to send this call's
+    /// input. Starting one can show a consent dialog, so `window` is then
+    /// focused again, and the second value is true.
+    async fn portal_pointer_for_input(
+        &self,
+        scope: &CallScope,
+        window: &mut Option<(WindowTarget, WindowFocusResult)>,
+    ) -> std::result::Result<(Option<PortalPointerSession>, bool), String> {
+        if let Some(session) = self.cached_portal_pointer_session() {
+            return Ok((Some(session), false));
+        }
+        if !self.should_prefer_portal_pointer_backend().await {
+            return Ok((None, false));
+        }
+        let session = scope.run(self.ensure_portal_pointer_session()).await?;
+        if let Some((target, focus)) = window {
+            if let Some(refocused) = self.focus_target_for_input(scope, target).await? {
+                *focus = refocused;
+            }
+        }
+        Ok((session.ok().flatten(), true))
+    }
+
+    async fn portal_pointer_output(
+        &self,
+        action: &str,
+        session: &PortalPointerSession,
+        result: Result<()>,
+        received: Option<serde_json::Value>,
+    ) -> ActionOutput {
+        let output = match result {
+            Ok(()) => {
+                return ActionOutput {
+                    ok: true,
+                    implemented: true,
+                    action: action.to_string(),
+                    message: "Action sent through the remote desktop portal.".to_string(),
+                    received,
+                }
+            }
+            // The session itself is fine, or its release guard has closed it.
+            Err(error) if error.is::<Stopped>() => {
+                action_result(action, Err(error.to_string()), received)
+            }
+            Err(error) => {
+                self.clear_portal_pointer_session(session);
+                portal_action_error(action, error, received)
+            }
+        };
+        let _ = timeout(TYPE_TEXT_CLEANUP_TIMEOUT, session.wait_for_input_idle()).await;
+        with_notes(output, session.release_warning().map(cleanup_warning))
+    }
+
     async fn type_text_in_scope(
         &self,
         params: TypeTextParams,
-        mut scope: CallScope,
+        scope: CallScope,
     ) -> Json<ActionOutput> {
         let admission = match scope.admit_text(&params.text) {
             Ok(admission) => admission,
@@ -3218,21 +3408,36 @@ impl ComputerUseLinux {
                 received: Some(serde_json::json!(params)),
             });
         }
-        let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
-        let deadline = scope.start_deadline(TYPE_TEXT_TIMEOUT);
-        let permit = scope.permit(admission);
+        let input_guard = match self.lock_input(&scope).await {
+            Ok(guard) => guard,
+            Err(stopped) => {
+                return Json(action_result(
+                    "type_text",
+                    Err(stopped.into()),
+                    Some(serde_json::json!(params)),
+                ))
+            }
+        };
+        let deadline = scope.deadline();
+        let permit = scope.permit(admission, Target::Unnamed);
         let server = self.clone();
         let cleanup = Arc::new(Mutex::new(TypingCleanup::default()));
         let operation_cleanup = Arc::clone(&cleanup);
+        let progress = Arc::clone(&cleanup);
         let (_input_guard, result) = run_bounded_typing_input(
             input_guard,
             deadline,
+            move || progress.lock().unwrap().paste_started(),
             async move {
                 Ok(server
-                    .type_text_inner(params, deadline, operation_cleanup, permit)
+                    .type_text_inner(params, operation_cleanup, permit)
                     .await)
             },
-            finish_typing_cleanup(cleanup),
+            async move {
+                let result = finish_typing_cleanup(cleanup).await;
+                drop(scope);
+                result
+            },
         )
         .await;
         typing_output(result)
@@ -3241,13 +3446,13 @@ impl ComputerUseLinux {
     async fn type_text_inner(
         &self,
         params: TypeTextParams,
-        deadline: Instant,
         cleanup: Arc<Mutex<TypingCleanup>>,
-        permit: Permit,
+        mut permit: Permit,
     ) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
         let window_target = params.window_target();
-        let focus = match self.focus_target_for_input(&window_target).await {
+        let scope = permit.scope();
+        let focus = match self.focus_target_for_input(&scope, &window_target).await {
             Ok(focus) => focus,
             Err(message) => {
                 return Json(ActionOutput {
@@ -3261,90 +3466,84 @@ impl ComputerUseLinux {
         };
         if self.should_prefer_kde_clipboard_text_backend() {
             return self
-                .type_text_through_kde_clipboard(
-                    &params.text,
-                    &window_target,
-                    focus,
-                    received,
-                    &cleanup,
-                    permit,
-                )
+                .type_text_through_kde_clipboard(&window_target, focus, received, &cleanup, permit)
                 .await;
         }
         let mut focus = focus;
         let mut portal_attempted = false;
-        if self.should_prefer_portal_keyboard_backend().await {
-            if let Ok(keysyms) = keysyms_for_text(&params.text) {
-                portal_attempted = true;
-                match self.ensure_portal_keyboard_session().await {
-                    Ok(Some(session)) => {
-                        if permit.is_cancelled() {
+        if self.should_prefer_portal_keyboard_backend().await
+            && keysyms_for_text(&params.text).is_ok()
+        {
+            portal_attempted = true;
+            let session = self.ensure_portal_keyboard_session();
+            let session = match scope.run(session).await {
+                Ok(session) => session,
+                Err(stopped) => {
+                    return Json(action_result_with_focus(
+                        "type_text",
+                        Err(stopped.into()),
+                        received,
+                        focus,
+                    ))
+                }
+            };
+            match session {
+                Ok(Some(session)) => {
+                    // A consent dialog can move focus; verify it again.
+                    if window_target.has_target() {
+                        focus = match self.focus_target_for_input(&scope, &window_target).await {
+                            Ok(focus) => focus,
+                            Err(message) => {
+                                return Json(action_result_with_focus(
+                                    "type_text",
+                                    Err(message),
+                                    received,
+                                    focus,
+                                ));
+                            }
+                        };
+                    }
+                    cleanup.lock().unwrap().session = Some(session.clone());
+                    // The focus check and the helper's lock and owner waits
+                    // can all wait; the helper observes cancellation after
+                    // them, before the first keysym is sent.
+                    permit = permit.with_target(
+                        self.input_target(window_and_focus(&window_target, focus.as_ref()), None),
+                    );
+                    match type_text_with_keysyms(&session, permit).await {
+                        Ok(()) => {
+                            let notes = self.input_landing_notes(focus.as_ref(), true).await;
+                            return Json(with_notes(
+                                successful_action_with_focus(
+                                    "type_text",
+                                    "Action sent through the remote desktop portal.",
+                                    received,
+                                    focus,
+                                ),
+                                notes,
+                            ));
+                        }
+                        Err(error) => {
+                            if !error.is::<Stopped>() {
+                                self.clear_portal_keyboard_session(&session);
+                            }
                             return Json(action_result_with_focus(
                                 "type_text",
-                                Err(TEXT_INPUT_CANCELLED.to_string()),
+                                Err(format!("{error:#}")),
                                 received,
                                 focus,
                             ));
                         }
-                        // A consent dialog can move focus; verify it again.
-                        if window_target.has_target() {
-                            focus = match self.focus_target_for_input(&window_target).await {
-                                Ok(focus) => focus,
-                                Err(message) => {
-                                    return Json(action_result_with_focus(
-                                        "type_text",
-                                        Err(message),
-                                        received,
-                                        focus,
-                                    ));
-                                }
-                            };
-                        }
-                        cleanup.lock().unwrap().session = Some(session.clone());
-                        // The focus check and the helper's lock and owner waits
-                        // can all wait; the helper observes cancellation after
-                        // them, before the first keysym is sent.
-                        match type_text_with_keysyms(&session, &keysyms, permit).await {
-                            Ok(false) => {
-                                return Json(action_result_with_focus(
-                                    "type_text",
-                                    Err(TEXT_INPUT_CANCELLED.to_string()),
-                                    received,
-                                    focus,
-                                ));
-                            }
-                            Ok(true) => {
-                                let notes = self.input_landing_notes(focus.as_ref(), true).await;
-                                return Json(with_notes(
-                                    successful_action_with_focus(
-                                        "type_text",
-                                        "Action sent through the remote desktop portal.",
-                                        received,
-                                        focus,
-                                    ),
-                                    notes,
-                                ));
-                            }
-                            Err(error) => {
-                                self.clear_portal_keyboard_session(&session);
-                                return Json(action_result_with_focus(
-                                    "type_text",
-                                    Err(format!("{error:#}")),
-                                    received,
-                                    focus,
-                                ));
-                            }
-                        }
                     }
-                    Ok(None) => {}
-                    Err(_) => {}
                 }
+                Ok(None) => {}
+                Err(_) => {}
             }
         }
         // A denied or failed portal request can leave its dialog's focus
         // change behind; verify the target before another route dispatches.
         if portal_attempted && window_target.has_target() {
-            focus = match self.focus_target_for_input(&window_target).await {
+            focus = match self.focus_target_for_input(&scope, &window_target).await {
                 Ok(focus) => focus,
                 Err(message) => {
                     return Json(action_result_with_focus(
@@ -3356,23 +3555,17 @@ impl ComputerUseLinux {
                 }
             };
         }
+        permit = permit
+            .with_target(self.input_target(window_and_focus(&window_target, focus.as_ref()), None));
         // X11: xdotool type resolves keysyms against the live XKB layout.
         // ydotool's raw scancodes get re-mapped by X11 and mangle symbols and
         // digits (`_` → `%`, `1` → `+`) even on a plain US layout (issue #58).
         if self.should_prefer_xdotool_keyboard() {
-            let result = run_xdotool_type_text(&params.text, deadline, permit).await;
-            let used_xdotool = result
-                .as_ref()
-                .is_ok_and(|result| result.backend == KeyboardCommandBackend::Xdotool);
-            let mut output = action_result_with_focus(
-                "type_text",
-                result.map(|result| vec![result.output]),
-                received,
+            let result = run_xdotool_type_text(Path::new("xdotool"), permit).await;
+            let mut output = with_focus_context(
+                input_command_output("type_text", result, received),
                 focus.clone(),
             );
-            if used_xdotool {
-                output.message = "Action sent through xdotool (X11 XTEST).".to_string();
-            }
             if output.ok && focus.is_some() {
                 let notes = self.input_landing_notes(focus.as_ref(), true).await;
                 output = with_notes(output, notes);
@@ -3380,34 +3573,15 @@ impl ComputerUseLinux {
             return Json(output);
         }
         if self.should_prefer_wtype_keyboard() {
-            let text = params.text.clone();
-            let result = async {
-                if permit.is_cancelled() {
-                    return Err(TEXT_INPUT_CANCELLED.to_string());
-                }
-                run_wtype_type_text_or_fallback_checked(
-                    Path::new("wtype"),
-                    &text,
-                    deadline,
-                    permit,
-                    || async { Err(literal_fallback_refused("wtype became unavailable")) },
-                )
-                .await
-            }
-            .await;
-            let used_wtype = result
-                .as_ref()
-                .is_ok_and(|result| result.backend == KeyboardCommandBackend::Wtype);
-            let mut output = action_result_with_focus(
-                "type_text",
-                result.map(|result| vec![result.output]),
-                received,
+            let result =
+                run_wtype_type_text_or_fallback_checked(Path::new("wtype"), permit, |_| async {
+                    Err(literal_fallback_refused("wtype became unavailable"))
+                })
+                .await;
+            let mut output = with_focus_context(
+                input_command_output("type_text", result, received),
                 focus.clone(),
             );
-            if used_wtype {
-                output.message =
-                    "Action sent through wtype (Wayland virtual-keyboard protocol).".to_string();
-            }
             if output.ok && focus.is_some() {
                 let notes = self.input_landing_notes(focus.as_ref(), true).await;
                 output = with_notes(output, notes);
@@ -3424,13 +3598,9 @@ impl ComputerUseLinux {
                 focus,
             ));
         }
-        let text = params.text.clone();
-        let result = async {
-            run_ydotool_type_text(&text, deadline, permit)
-                .await
-                .map(|output| vec![output])
-        }
-        .await;
+        let result = run_ydotool_type_text(permit)
+            .await
+            .map(|output| vec![output]);
         let mut output = action_result_with_focus("type_text", result, received, focus.clone());
         if output.ok && focus.is_some() {
             let notes = self.input_landing_notes(focus.as_ref(), true).await;
@@ -3445,26 +3615,22 @@ impl ComputerUseLinux {
     /// replay the text.
     async fn type_text_through_kde_clipboard(
         &self,
-        text: &str,
         window_target: &WindowTarget,
         focus: Option<WindowFocusResult>,
         received: Option<serde_json::Value>,
         cleanup: &Arc<Mutex<TypingCleanup>>,
         permit: Permit,
     ) -> Json<ActionOutput> {
-        let session = if permit.is_cancelled() {
-            Err(KdeClipboardPasteError::cancelled())
-        } else {
-            match self.ensure_portal_keyboard_session().await {
-                _ if permit.is_cancelled() => Err(KdeClipboardPasteError::cancelled()),
-                Ok(Some(session)) => Ok(session),
-                Ok(None) => Err(KdeClipboardPasteError::before_text_input(
-                    "the remote desktop portal keyboard is unavailable".to_string(),
-                )),
-                Err(error) => Err(KdeClipboardPasteError::before_text_input(format!(
-                    "{error:#}"
-                ))),
-            }
+        let scope = permit.scope();
+        let session = match scope.run(self.ensure_portal_keyboard_session()).await {
+            Err(stopped) => Err(stopped.into()),
+            Ok(Ok(Some(session))) => Ok(session),
+            Ok(Ok(None)) => Err(KdeClipboardPasteError::before_text_input(
+                "the remote desktop portal keyboard is unavailable".to_string(),
+            )),
+            Ok(Err(error)) => Err(KdeClipboardPasteError::before_text_input(format!(
+                "{error:#}"
+            ))),
         };
         let session = match session {
             Ok(session) => session,
@@ -3479,7 +3645,7 @@ impl ComputerUseLinux {
         };
         cleanup.lock().unwrap().session = Some(session.clone());
         let kde_focus = if window_target.has_target() {
-            match self.focus_target_for_input(window_target).await {
+            match self.focus_target_for_input(&scope, window_target).await {
                 Ok(focus) => focus,
                 Err(message) => {
                     return Json(ActionOutput {
@@ -3496,11 +3662,17 @@ impl ComputerUseLinux {
         };
         let paste_shortcut = kde_clipboard_paste_shortcut(window_target, kde_focus.as_ref()).await;
         let _clipboard_guard = self.kde_clipboard_lock.lock().await;
-        match run_kde_clipboard_paste_text(&session, text, paste_shortcut, cleanup, permit).await {
-            Ok(message) => {
-                let notes = self.input_landing_notes(kde_focus.as_ref(), true).await;
+        let permit = permit.with_target(
+            self.input_target(window_and_focus(window_target, kde_focus.as_ref()), None),
+        );
+        match run_kde_clipboard_paste_text(&session, paste_shortcut, cleanup, permit).await {
+            Ok(()) => {
+                // A stop skips the notes, so that cleanup starts at once.
+                let notes = self.input_landing_notes(kde_focus.as_ref(), true);
+                let notes = scope.run(notes).await.unwrap_or_default();
+                let message = "Paste shortcut sent through KDE clipboard integration.";
                 Json(with_notes(
-                    successful_action_with_focus("type_text", &message, received, kde_focus),
+                    successful_action_with_focus("type_text", message, received, kde_focus),
                     notes,
                 ))
             }
@@ -3807,15 +3979,18 @@ impl ComputerUseLinux {
         Ok(None)
     }
 
+    /// Focus the window that the input is for. A call that stops meanwhile
+    /// starts no further focus change; one already requested may still happen.
     async fn focus_target_for_input(
         &self,
+        scope: &CallScope,
         target: &WindowTarget,
     ) -> std::result::Result<Option<WindowFocusResult>, String> {
         if !target.has_target() {
             return Ok(None);
         }
 
-        let focus = focus_window_target(target).await.map_err(|error| {
+        let focus = scope.run(focus_window_target(target)).await?.map_err(|error| {
             let error = format!("{error:#}");
             if let Some(hint) = window_permission_hint(&error) {
                 format!("Did not send input because the target window could not be focused: {error}. {hint}")
@@ -4362,9 +4537,19 @@ impl ComputerUseLinux {
         &self,
         params: &ActionParams,
         requested_action: Option<&str>,
+        scope: CallScope,
     ) -> Json<ActionOutput> {
-        let _input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
         let received = Some(serde_json::json!(params.clone()));
+        let _input_guard = match self.lock_input(&scope).await {
+            Ok(guard) => guard,
+            Err(stopped) => {
+                return Json(action_result(
+                    "perform_action",
+                    Err(stopped.into()),
+                    received,
+                ))
+            }
+        };
         // An element_identifier names the object itself, not a snapshot node.
         if let Err(message) = self.check_element_snapshot(
             "perform_action",
@@ -4407,7 +4592,9 @@ impl ComputerUseLinux {
                 received,
             });
         }
-        match invoke_accessibility_action(&object_ref, requested_action).await {
+        let target = self.input_target(None, Some((object_ref.clone(), None)));
+        let permit = scope.permit(scope.admit_action(), target);
+        match invoke_accessibility_action(&object_ref, requested_action, permit).await {
             Ok(invocation) => Json(ActionOutput {
                 ok: invocation.ok,
                 implemented: true,
@@ -5377,6 +5564,10 @@ fn with_notes(mut output: ActionOutput, notes: impl IntoIterator<Item = String>)
     output
 }
 
+fn cleanup_warning(warning: impl std::fmt::Display) -> String {
+    format!("Warning: {warning}; inspect the target before retrying.")
+}
+
 fn abs_pointer_clamp_note(landing: crate::abs_pointer::PointerLanding) -> Option<String> {
     (landing.requested != landing.emitted).then(|| {
         format!(
@@ -5384,6 +5575,30 @@ fn abs_pointer_clamp_note(landing: crate::abs_pointer::PointerLanding) -> Option
             landing.requested.0, landing.requested.1, landing.emitted.0, landing.emitted.1
         )
     })
+}
+
+/// The window a call focused, for its permit to check again.
+fn window_and_focus(
+    target: &WindowTarget,
+    focus: Option<&WindowFocusResult>,
+) -> Option<(WindowTarget, WindowFocusResult)> {
+    focus.map(|focus| (target.clone(), focus.clone()))
+}
+
+/// Check that the focus which was verified for `target` still satisfies it.
+async fn check_focus_kept(
+    target: &WindowTarget,
+    focus: &WindowFocusResult,
+) -> std::result::Result<(), String> {
+    let kept = refresh_window_focus(focus, |focus| focus_satisfies_target(focus, target)).await;
+    if focus_satisfies_target(&kept, target) {
+        return Ok(());
+    }
+    Err(format!(
+        "The target window lost focus before dispatch: requested window_id {}, focused window_id {:?}.",
+        kept.requested_window.window_id,
+        kept.focused_window.as_ref().map(|window| window.window_id)
+    ))
 }
 
 fn focus_satisfies_target(focus: &WindowFocusResult, target: &WindowTarget) -> bool {
@@ -5473,19 +5688,24 @@ fn xdotool_pointer_button_code(button: Option<&str>) -> Option<&'static str> {
 /// while matching the pacing used by `xdotool type`.
 const XDOTOOL_SCROLL_CLICK_DELAY_MS: u64 = 12;
 
-/// X11 wheel buttons: 4 up, 5 down, 6 left, 7 right. `repeat` is the notch
-/// count, the same number ydotool would pass to `mousemove --wheel`.
+/// X11 wheel buttons: 4 up, 5 down, 6 left, 7 right.
+fn xdotool_scroll_button(direction: ScrollDirection) -> &'static str {
+    match direction {
+        ScrollDirection::Up => "4",
+        ScrollDirection::Down => "5",
+        ScrollDirection::Left => "6",
+        ScrollDirection::Right => "7",
+    }
+}
+
+/// `repeat` is the notch count, the same number ydotool would pass to
+/// `mousemove --wheel`.
 fn xdotool_pointer_scroll_args(
     point: Option<(i32, i32)>,
     repeat: u32,
     direction: ScrollDirection,
 ) -> Vec<String> {
-    let button = match direction {
-        ScrollDirection::Up => "4",
-        ScrollDirection::Down => "5",
-        ScrollDirection::Left => "6",
-        ScrollDirection::Right => "7",
-    };
+    let button = xdotool_scroll_button(direction);
     let mut args = Vec::new();
     if let Some((x, y)) = point {
         args.extend([
@@ -5514,55 +5734,6 @@ fn xdotool_scroll_timeout(repeat: u32, delay_ms: u64) -> Duration {
     ))
 }
 
-#[derive(Debug)]
-struct PointerCommandResult {
-    outputs: Vec<Output>,
-    backend: KeyboardCommandBackend,
-}
-
-async fn run_xdotool_pointer_or_fallback<F, Fut>(
-    program: &Path,
-    args: &[String],
-    fallback: F,
-) -> std::result::Result<PointerCommandResult, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = std::result::Result<Vec<Output>, String>>,
-{
-    match run_xdotool(program, args).await {
-        XdotoolAttempt::Unavailable => fallback().await.map(|outputs| PointerCommandResult {
-            outputs,
-            backend: KeyboardCommandBackend::Ydotool,
-        }),
-        XdotoolAttempt::Finished(result) => result.map(|output| PointerCommandResult {
-            outputs: vec![output],
-            backend: KeyboardCommandBackend::Xdotool,
-        }),
-    }
-}
-
-async fn run_xdotool_pointer_or_fallback_with_timeout<F, Fut>(
-    program: &Path,
-    args: &[String],
-    command_timeout: Duration,
-    fallback: F,
-) -> std::result::Result<PointerCommandResult, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = std::result::Result<Vec<Output>, String>>,
-{
-    match run_xdotool_with_timeout(program, args, command_timeout).await {
-        XdotoolAttempt::Unavailable => fallback().await.map(|outputs| PointerCommandResult {
-            outputs,
-            backend: KeyboardCommandBackend::Ydotool,
-        }),
-        XdotoolAttempt::Finished(result) => result.map(|output| PointerCommandResult {
-            outputs: vec![output],
-            backend: KeyboardCommandBackend::Xdotool,
-        }),
-    }
-}
-
 fn wheel_mousemove_args(dx: i32, dy: i32) -> Vec<String> {
     vec![
         "mousemove".to_string(),
@@ -5573,54 +5744,120 @@ fn wheel_mousemove_args(dx: i32, dy: i32) -> Vec<String> {
     ]
 }
 
-async fn run_ydotool_sequence(
-    commands: &[Vec<String>],
-) -> std::result::Result<Vec<Output>, String> {
-    let mut outputs = Vec::new();
-    for (index, args) in commands.iter().enumerate() {
-        outputs.push(run_ydotool(args).await?);
-        if index + 1 < commands.len() {
-            sleep(Duration::from_millis(35)).await;
+/// One ydotool command, and the one that lifts what it may leave pressed if it
+/// is killed midway.
+struct YdotoolStep {
+    args: Vec<String>,
+    release: Option<Vec<String>>,
+}
+
+impl YdotoolStep {
+    fn moving(args: Vec<String>) -> Self {
+        Self {
+            args,
+            release: None,
         }
+    }
+
+    /// `button` is a press-and-release code such as `0xC0`.
+    fn clicking(count: u32, button: &str) -> Self {
+        Self {
+            args: vec![
+                "click".to_string(),
+                "--repeat".to_string(),
+                count.to_string(),
+                button.to_string(),
+            ],
+            release: Some(vec!["click".to_string(), button.replacen("0xC", "0x8", 1)]),
+        }
+    }
+
+    fn pressing(key_events: Vec<String>, has_modifiers: bool) -> Self {
+        let releases = key_events
+            .iter()
+            .filter(|event| event.ends_with(":0"))
+            .cloned();
+        let release = std::iter::once("key".to_string()).chain(releases).collect();
+        Self {
+            args: ydotool_key_args(key_events, has_modifiers),
+            release: Some(release),
+        }
+    }
+}
+
+async fn run_ydotool_steps(
+    steps: Vec<YdotoolStep>,
+    permit: Permit,
+) -> std::result::Result<Vec<Output>, String> {
+    let ydotool = YdotoolCommand::ready().await?;
+    send_ydotool_steps(&ydotool, steps, permit).await
+}
+
+async fn send_ydotool_steps(
+    ydotool: &YdotoolCommand,
+    steps: Vec<YdotoolStep>,
+    permit: Permit,
+) -> std::result::Result<Vec<Output>, String> {
+    let dispatch = permit.commit().await?;
+    let mut outputs = Vec::new();
+    for step in steps {
+        if !outputs.is_empty() {
+            sleep(Duration::from_millis(35)).await;
+            dispatch.checkpoint()?;
+        }
+        outputs.push(ydotool.run(&step.args, step.release, &dispatch).await?);
     }
     Ok(outputs)
 }
 
 async fn run_ydotool_drag(
-    start_x: i32,
-    start_y: i32,
-    end_x: i32,
-    end_y: i32,
+    start: (i32, i32),
+    end: (i32, i32),
+    permit: Permit,
 ) -> std::result::Result<Vec<Output>, String> {
-    let mut outputs = vec![run_ydotool(&absolute_mousemove_args(start_x, start_y)).await?];
-    sleep(Duration::from_millis(35)).await;
+    let ydotool = YdotoolCommand::ready().await?;
+    send_ydotool_drag(&ydotool, start, end, permit).await
+}
 
-    let mut first_error = match run_ydotool(&["click".to_string(), "0x40".to_string()]).await {
-        Ok(output) => {
-            outputs.push(output);
-            None
-        }
-        Err(error) => Some(error),
-    };
+async fn send_ydotool_drag(
+    ydotool: &YdotoolCommand,
+    start: (i32, i32),
+    end: (i32, i32),
+    permit: Permit,
+) -> std::result::Result<Vec<Output>, String> {
+    let dispatch = permit.commit().await?;
+    let mut outputs = vec![
+        ydotool
+            .run(&absolute_mousemove_args(start.0, start.1), None, &dispatch)
+            .await?,
+    ];
     sleep(Duration::from_millis(35)).await;
+    dispatch.checkpoint()?;
 
-    if first_error.is_none() {
-        match run_ydotool(&absolute_mousemove_args(end_x, end_y)).await {
-            Ok(output) => outputs.push(output),
-            Err(error) => first_error = Some(error),
-        }
+    let held = async {
+        let press = ["click".to_string(), "0x40".to_string()];
+        outputs.push(ydotool.run(&press, None, &dispatch).await?);
         sleep(Duration::from_millis(35)).await;
+        dispatch.checkpoint()?;
+        let motion = absolute_mousemove_args(end.0, end.1);
+        outputs.push(ydotool.run(&motion, None, &dispatch).await?);
+        Ok::<_, String>(())
     }
+    .await;
+    sleep(Duration::from_millis(35)).await;
 
-    let release = run_ydotool(&["click".to_string(), "0x80".to_string()]).await;
-    match (first_error, release) {
-        (None, Ok(output)) => {
+    // Whatever happened to the press, and also after a cancellation.
+    let release = ydotool
+        .release(&["click".to_string(), "0x80".to_string()])
+        .await;
+    match (held, release) {
+        (Ok(()), Ok(output)) => {
             outputs.push(output);
             Ok(outputs)
         }
-        (Some(error), Ok(_)) => Err(error),
-        (None, Err(error)) => Err(error),
-        (Some(error), Err(release_error)) => Err(format!(
+        (Err(error), Ok(_)) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Err(error), Err(release_error)) => Err(format!(
             "{error}; ydotool button release also failed: {release_error}"
         )),
     }
@@ -5636,21 +5873,6 @@ fn typing_error(message: String) -> ActionOutput {
     }
 }
 
-fn typing_command_timeout(
-    deadline: Instant,
-    preferred: Duration,
-) -> std::result::Result<Duration, String> {
-    // Reserve command_runner's one-second reap and bounded busy-file retries.
-    deadline
-        .saturating_duration_since(Instant::now())
-        .checked_sub(Duration::from_secs(2))
-        .filter(|remaining| !remaining.is_zero())
-        .map(|remaining| remaining.min(preferred))
-        .ok_or_else(|| {
-            "typing deadline reached; input may be partial, inspect before retrying".to_string()
-        })
-}
-
 #[derive(Default)]
 struct TypingCleanup {
     session: Option<PortalKeyboardSession>,
@@ -5661,11 +5883,57 @@ struct TypingCleanup {
 struct KdeClipboardRestore {
     prepared: String,
     previous: String,
+    chord: PasteChord,
+}
+
+/// The application reads the clipboard some time after the paste chord, so the
+/// previous text must not come back too early.
+enum PasteChord {
+    Unsent,
+    /// Some of its keys may have been sent.
+    Sent,
+    Released(Instant),
+}
+
+impl TypingCleanup {
+    /// Whether a paste chord has started. The deadline must not cut it then: its
+    /// keys have their own time limits.
+    fn paste_started(&self) -> bool {
+        let restore = self.clipboard.as_ref();
+        restore.is_some_and(|restore| !matches!(restore.chord, PasteChord::Unsent))
+    }
+}
+
+/// Set while the clipboard may hold text that `type_text` put there.
+static KDE_CLIPBOARD_BORROWED: AtomicBool = AtomicBool::new(false);
+
+fn report_unrestored_clipboard() {
+    // The client may have closed stderr, and `eprintln!` would then panic.
+    let _ = writeln!(
+        std::io::stderr(),
+        "[computer-use-linux] The previous KDE clipboard contents were not restored."
+    );
 }
 
 async fn finish_typing_cleanup(
     cleanup: Arc<Mutex<TypingCleanup>>,
 ) -> std::result::Result<(), String> {
+    finish_typing_cleanup_with(cleanup, |restore| async move {
+        restore_kde_clipboard_text(&restore.prepared, &restore.previous).await
+    })
+    .await
+}
+
+/// Release the keys, let a paste settle, and restore the clipboard once. Every
+/// end of a call comes through here: a result, an error, the deadline, a
+/// cancellation, and a server exit.
+async fn finish_typing_cleanup_with<Fut>(
+    cleanup: Arc<Mutex<TypingCleanup>>,
+    restore_clipboard: impl FnOnce(KdeClipboardRestore) -> Fut,
+) -> std::result::Result<(), String>
+where
+    Fut: Future<Output = std::result::Result<(), String>>,
+{
     let TypingCleanup { session, clipboard } = std::mem::take(&mut *cleanup.lock().unwrap());
     let mut errors = Vec::new();
     if let Some(session) = session {
@@ -5675,16 +5943,26 @@ async fn finish_typing_cleanup(
             .is_err()
         {
             session.invalidate_and_close();
-            errors.push("portal release cleanup timed out");
+            errors.push("portal release cleanup timed out".to_string());
         }
+        errors.extend(session.release_warning().map(str::to_string));
     }
     if let Some(restore) = clipboard {
-        if restore_kde_clipboard_text_in_cleanup(&restore.prepared, &restore.previous)
-            .await
-            .is_err()
-        {
-            errors.push("previous KDE clipboard contents could not be restored");
+        let released = match restore.chord {
+            PasteChord::Unsent => None,
+            PasteChord::Sent => Some(Instant::now()),
+            PasteChord::Released(at) => Some(at),
+        };
+        if let Some(released) = released {
+            sleep_until(released + kde_clipboard_restore_delay(&restore.prepared)).await;
         }
+        if let Err(error) = restore_clipboard(restore).await {
+            report_unrestored_clipboard();
+            errors.push(format!(
+                "previous KDE clipboard contents could not be restored: {error}"
+            ));
+        }
+        KDE_CLIPBOARD_BORROWED.store(false, Ordering::SeqCst);
     }
     if errors.is_empty() {
         Ok(())
@@ -5710,10 +5988,7 @@ fn typing_output(
                 .unwrap_or_else(|message| Json(typing_error(message)));
             Json(with_notes(
                 output,
-                outcome
-                    .cleanup
-                    .err()
-                    .map(|error| format!("Warning: {error}; inspect the target before retrying.")),
+                outcome.cleanup.err().map(cleanup_warning),
             ))
         }
         Err(message) => Json(typing_error(message)),
@@ -5721,9 +5996,12 @@ fn typing_output(
 }
 
 /// Retain serialization through cleanup even if the caller drops the future.
+/// At the deadline the operation is dropped, unless `must_finish` says that it
+/// is past the point where it may be cut.
 async fn run_bounded_typing_input<T, F, C>(
     guard: tokio::sync::OwnedMutexGuard<()>,
     deadline: Instant,
+    must_finish: impl FnOnce() -> bool + Send + 'static,
     operation: F,
     cleanup: C,
 ) -> (
@@ -5736,9 +6014,16 @@ where
     C: Future<Output = std::result::Result<(), String>> + Send + 'static,
 {
     run_cancellation_safe_input(guard, async move {
-        let operation = timeout_at(deadline, operation).await.unwrap_or_else(|_| {
-            Err("type_text exceeded its 60-second execution deadline; input may be partial, inspect before retrying".to_string())
-        });
+        // The block drops the operation, and with it any held keys, before cleanup.
+        let operation = async {
+            let mut operation = std::pin::pin!(operation);
+            match timeout_at(deadline, &mut operation).await {
+                Ok(result) => result,
+                Err(_) if must_finish() => operation.await,
+                Err(_) => Err("type_text exceeded its 60-second execution deadline; input may be partial, inspect before retrying".to_string()),
+            }
+        }
+        .await;
         Ok(TypingOutcome {
             operation,
             cleanup: cleanup.await,
@@ -5766,76 +6051,148 @@ where
     }
 }
 
-async fn run_ydotool(args: &[String]) -> std::result::Result<Output, String> {
-    let support = ydotool::ensure_supported_async().await?;
-    let socket = ydotool::socket_path_for_command()?;
-    let mut command = TokioCommand::new(&support.executable);
-    command.args(args);
-    command.env("YDOTOOL_SOCKET", socket);
-    let output =
-        crate::command_runner::output_with_timeout(command, "run ydotool", INPUT_COMMAND_TIMEOUT)
-            .await
-            .map_err(|error| format!("{error:#}"))?;
-    if output.status.success() {
-        if let Some(error) = ydotool::cli_error(&output.stderr) {
-            Err(error)
-        } else {
-            Ok(output)
+/// Run one input program for a committed dispatch. It is killed when the call
+/// stops or its time is up. That can leave a key or button down, so `release`
+/// is then run too, and its failure is added to the error.
+async fn run_input_program(
+    command: TokioCommand,
+    action: &str,
+    preferred_timeout: Duration,
+    input: Option<Vec<u8>>,
+    release: Option<TokioCommand>,
+    dispatch: &Dispatch,
+) -> std::result::Result<Output, CommandError> {
+    let result = run_command(
+        command,
+        action,
+        dispatch.cap(preferred_timeout),
+        input,
+        || dispatch.check_step().map_err(std::io::Error::other),
+        dispatch.cancelled(),
+    )
+    .await;
+    if !matches!(result, Err(CommandError::NotStarted(_))) {
+        dispatch.step_ran();
+    }
+    match (result, release) {
+        (Err(CommandError::Unfinished(error)), Some(release)) => {
+            let error = match release_input(release).await {
+                Ok(()) => error,
+                Err(release_error) => anyhow::anyhow!(
+                    "{error:#}; a key or button may still be held down, because releasing it also failed: {release_error}"
+                ),
+            };
+            Err(CommandError::Unfinished(error))
         }
-    } else {
-        Err(ydotool_output_error(output))
+        (result, _) => result,
     }
 }
 
-async fn run_ydotool_type_text(
-    text: &str,
-    deadline: Instant,
-    permit: Permit,
-) -> std::result::Result<Output, String> {
-    if permit.is_cancelled() {
-        return Err(TEXT_INPUT_CANCELLED.to_string());
+async fn release_input(command: TokioCommand) -> std::result::Result<(), String> {
+    let action = "release keys or buttons";
+    let output = output_with_timeout(command, action, INPUT_RELEASE_TIMEOUT)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    // ydotool can report an error and still exit with success.
+    let reported = ydotool::cli_error(&output.stderr);
+    if !output.status.success() {
+        return Err(command_output_error("the release command", output));
     }
-    let support = ydotool::ensure_supported_async().await;
-    if permit.is_cancelled() {
-        return Err(TEXT_INPUT_CANCELLED.to_string());
+    reported.map_or(Ok(()), Err)
+}
+
+/// A supported ydotool and its daemon's socket.
+struct YdotoolCommand {
+    executable: std::path::PathBuf,
+    socket: std::path::PathBuf,
+}
+
+impl YdotoolCommand {
+    async fn ready() -> std::result::Result<Self, String> {
+        let support = ydotool::ensure_supported_async().await?;
+        Ok(Self {
+            executable: support.executable,
+            socket: ydotool::socket_path_for_command()?,
+        })
     }
-    let support = support?;
-    let socket = ydotool::socket_path_for_command()?;
-    let mut command = TokioCommand::new(&support.executable);
-    command.args(["type", "--file", "-"]);
-    command.env("YDOTOOL_SOCKET", socket);
-    let command_timeout = typing_command_timeout(deadline, ydotool_type_timeout(text))?;
-    let Some(dispatch) = permit.commit() else {
-        return Err(format!(
-            "failed to run ydotool type: {TEXT_INPUT_CANCELLED}"
-        ));
-    };
-    let output = crate::command_runner::output_with_stdin_checked(
-        command,
+
+    fn command<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> TokioCommand {
+        let mut command = TokioCommand::new(&self.executable);
+        command.args(args).env("YDOTOOL_SOCKET", &self.socket);
+        command
+    }
+
+    async fn run(
+        &self,
+        args: &[String],
+        release: Option<Vec<String>>,
+        dispatch: &Dispatch,
+    ) -> std::result::Result<Output, String> {
+        let release = release.map(|args| self.command(&args));
+        run_input_program(
+            self.command(args),
+            "run ydotool",
+            INPUT_COMMAND_TIMEOUT,
+            None,
+            release,
+            dispatch,
+        )
+        .await
+        .map_err(|error| command_error_message("run ydotool", error))
+        .and_then(ydotool_success)
+    }
+
+    /// Lift a button that an earlier command pressed. Needs no permit.
+    async fn release(&self, args: &[String]) -> std::result::Result<Output, String> {
+        output_with_timeout(self.command(args), "run ydotool", INPUT_COMMAND_TIMEOUT)
+            .await
+            .map_err(|error| format!("{error:#}"))
+            .and_then(ydotool_success)
+    }
+}
+
+fn ydotool_success(output: Output) -> std::result::Result<Output, String> {
+    if !output.status.success() {
+        return Err(ydotool_output_error(output));
+    }
+    match ydotool::cli_error(&output.stderr) {
+        Some(error) => Err(error),
+        None => Ok(output),
+    }
+}
+
+fn command_error_message(action: &str, error: CommandError) -> String {
+    match error {
+        CommandError::NotStarted(error) => format!("failed to {action}: {error}"),
+        CommandError::Unfinished(error) => {
+            format!("{error:#}; input may be partial, inspect before retrying")
+        }
+    }
+}
+
+async fn run_ydotool_type_text(permit: Permit) -> std::result::Result<Output, String> {
+    permit.check()?;
+    let ydotool = YdotoolCommand::ready().await;
+    permit.check()?;
+    let ydotool = ydotool?;
+    let dispatch = permit.reserve(TYPING_RELEASE_RESERVE).commit().await?;
+    // `ydotool type` presses only the main key block, evdev codes 1 to 57.
+    let release = ["key", "-d", "1"]
+        .map(str::to_string)
+        .into_iter()
+        .chain((1..=57).map(|code| format!("{code}:0")))
+        .collect::<Vec<_>>();
+    run_input_program(
+        ydotool.command(&["type", "--file", "-"]),
         "run ydotool type",
-        command_timeout,
-        text.as_bytes().to_vec(),
-        || {
-            if dispatch.is_cancelled() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    TEXT_INPUT_CANCELLED,
-                ));
-            }
-            Ok(())
-        },
+        ydotool_type_timeout(dispatch.text()),
+        Some(dispatch.text().as_bytes().to_vec()),
+        Some(ydotool.command(&release)),
+        &dispatch,
     )
     .await
-    .map_err(|error| format!("{error:#}"))?;
-    if output.status.success() {
-        if let Some(error) = ydotool::cli_error(&output.stderr) {
-            Err(error)
-        } else {
-            Ok(output)
-        }
-    } else {
-        Err(ydotool_output_error(output))
-    }
+    .map_err(|error| command_error_message("run ydotool type", error))
+    .and_then(ydotool_success)
 }
 
 fn ydotool_type_timeout(text: &str) -> Duration {
@@ -5863,14 +6220,16 @@ struct KdeClipboardPasteError {
     clear_portal_keyboard_session: bool,
 }
 
-impl KdeClipboardPasteError {
-    fn cancelled() -> Self {
+impl From<Stopped> for KdeClipboardPasteError {
+    fn from(stopped: Stopped) -> Self {
         Self {
-            message: KDE_PASTE_CANCELLED.to_string(),
+            message: stopped.to_string(),
             clear_portal_keyboard_session: false,
         }
     }
+}
 
+impl KdeClipboardPasteError {
     fn before_text_input(message: String) -> Self {
         Self {
             message: literal_fallback_refused(&format!(
@@ -5904,72 +6263,67 @@ fn literal_fallback_refused(reason: &str) -> String {
     )
 }
 
+/// Typing cleanup restores the clipboard, also when this is dropped midway.
 async fn run_kde_clipboard_paste_text(
     session: &PortalKeyboardSession,
-    text: &str,
     paste_shortcut: KdeClipboardPasteShortcut,
     cleanup: &Arc<Mutex<TypingCleanup>>,
     permit: Permit,
-) -> std::result::Result<String, KdeClipboardPasteError> {
-    if permit.is_cancelled() {
-        return Err(KdeClipboardPasteError::cancelled());
-    }
-    let previous = kde_clipboard_contents().await;
-    if permit.is_cancelled() {
-        return Err(KdeClipboardPasteError::cancelled());
-    }
+) -> std::result::Result<(), KdeClipboardPasteError> {
+    let previous = permit.scope().run(kde_clipboard_contents()).await?;
     let previous = previous.map_err(KdeClipboardPasteError::before_text_input)?;
+    let text = permit.text().to_string();
+    KDE_CLIPBOARD_BORROWED.store(true, Ordering::SeqCst);
     cleanup.lock().unwrap().clipboard = Some(KdeClipboardRestore {
-        prepared: text.to_string(),
-        previous: previous.clone(),
+        prepared: text.clone(),
+        previous,
+        chord: PasteChord::Unsent,
     });
-    // Keep ownership of a write that can take effect before its reply arrives;
-    // typing cleanup restores it conditionally.
-    let write_result = kde_set_clipboard_contents(text).await;
-    if permit.is_cancelled() {
-        return Err(KdeClipboardPasteError::cancelled());
-    }
+    // Wait for a write that can take effect before its reply arrives, so that
+    // the restore follows it.
+    let write_result = kde_set_clipboard_contents(&text).await;
+    permit.check()?;
     write_result.map_err(KdeClipboardPasteError::ambiguous_write)?;
 
-    let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
-    let mut committed = false;
-    let chord = press_key_chord_if(session, modifiers, key, || {
-        committed = permit.commit().is_some();
-        committed
-    })
-    .await;
-    let paste_result = match chord {
-        Ok(false) => return Err(KdeClipboardPasteError::cancelled()),
-        Ok(true) => Ok(()),
-        Err(error) => Err(kde_chord_error_message(&format!("{error:#}"), committed)),
+    let chord = |state| {
+        if let Some(restore) = &mut cleanup.lock().unwrap().clipboard {
+            restore.chord = state;
+        }
     };
+    // Start only with the settling time left before the deadline. A started
+    // chord is not cut by it, so on a slow portal the paste can settle later.
+    let permit = permit
+        .reserve(kde_clipboard_restore_delay(&text) + TYPE_TEXT_CLEANUP_TIMEOUT)
+        .with_last_check(move || check_kde_clipboard_kept(text.clone()));
+    let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
+    let on_commit = || chord(PasteChord::Sent);
+    match press_key_chord(session, modifiers, key, permit, on_commit).await {
+        Ok(()) => {
+            chord(PasteChord::Released(Instant::now()));
+            Ok(())
+        }
+        Err(ChordError { error, committed }) => Err(match error.downcast::<Stopped>() {
+            Ok(stopped) => stopped.into(),
+            Err(error) => KdeClipboardPasteError::portal_chord_error(kde_chord_error_message(
+                &format!("{error:#}"),
+                committed,
+            )),
+        }),
+    }
+}
 
-    // Restoring while the chord is still held could paste the restored text.
-    // On a timeout here, typing cleanup waits again; if that also times out, it
-    // invalidates the session and restores without waiting for it to close.
-    if timeout(TYPE_TEXT_CLEANUP_TIMEOUT, session.wait_for_input_idle())
+/// Check that Klipper still holds the text to paste: the user can copy something
+/// else while the target is checked. A copy made after this check, or one that
+/// Klipper may not report (such as a password manager's), can be pasted instead.
+async fn check_kde_clipboard_kept(prepared: String) -> std::result::Result<(), String> {
+    let contents = timeout(KDE_CLIPBOARD_CHECK_TIMEOUT, kde_clipboard_contents())
         .await
-        .is_err()
-    {
-        return match paste_result {
-            Ok(()) => Ok("Paste shortcut sent through KDE clipboard integration.".to_string()),
-            Err(error) => Err(KdeClipboardPasteError::portal_chord_error(error)),
-        };
-    }
-    sleep(kde_clipboard_restore_delay(text)).await;
-    let restore_result = restore_kde_clipboard_text(text, &previous).await;
-    if restore_result.is_ok() {
-        cleanup.lock().unwrap().clipboard = None;
-    }
-
-    match (paste_result, restore_result) {
-        (Ok(_), Ok(_)) => Ok("Paste shortcut sent through KDE clipboard integration.".to_string()),
-        (Err(error), Ok(_)) => Err(KdeClipboardPasteError::portal_chord_error(error)),
-        (Ok(_), Err(restore_error)) => Ok(format!(
-            "Paste shortcut sent through KDE clipboard integration. Warning: previous KDE clipboard contents could not be restored: {restore_error}"
-        )),
-        (Err(error), Err(restore_error)) => Err(KdeClipboardPasteError::portal_chord_error(
-            format!("{error}; previous KDE clipboard contents could not be restored: {restore_error}"),
+        .unwrap_or_else(|_| Err("Klipper did not answer in time".to_string()));
+    match contents {
+        Ok(current) if current == prepared => Ok(()),
+        Ok(_) => Err("The clipboard changed before the paste.".to_string()),
+        Err(error) => Err(format!(
+            "The clipboard could not be checked before the paste: {error}."
         )),
     }
 }
@@ -5986,35 +6340,17 @@ fn kde_chord_error_message(error: &str, committed: bool) -> String {
     }
 }
 
-/// Klipper has no compare-and-set method. Preserve a change already visible
-/// at restoration; the read and the following write are not atomic.
+/// The read and the write each have their own bound, so a slow read cannot spend
+/// the write's. A read that times out restores nothing: without it, an external
+/// copy could be overwritten. Klipper has no compare-and-set method. Preserve a
+/// change already visible at restoration; the read and the following write are
+/// not atomic.
 async fn restore_kde_clipboard_text(
     prepared: &str,
     previous: &str,
 ) -> std::result::Result<(), String> {
     if kde_clipboard_contents().await? == prepared {
         kde_set_clipboard_contents(previous).await?;
-    }
-    Ok(())
-}
-
-/// Cleanup bounds the Klipper read and the restoring write separately, so a
-/// slow read cannot spend the write's own bound. A read that times out
-/// restores nothing: without it, an external copy could be overwritten.
-async fn restore_kde_clipboard_text_in_cleanup(
-    prepared: &str,
-    previous: &str,
-) -> std::result::Result<(), String> {
-    let current = timeout(TYPE_TEXT_CLEANUP_TIMEOUT, kde_clipboard_contents())
-        .await
-        .map_err(|_| "Klipper read timed out".to_string())??;
-    if current == prepared {
-        timeout(
-            TYPE_TEXT_CLEANUP_TIMEOUT,
-            kde_set_clipboard_contents(previous),
-        )
-        .await
-        .map_err(|_| "Klipper write timed out".to_string())??;
     }
     Ok(())
 }
@@ -6119,44 +6455,29 @@ fn kde_clipboard_paste_chord(
 }
 
 async fn kde_clipboard_contents() -> std::result::Result<String, String> {
-    let connection = kde_clipboard_connection().await?;
-    let proxy = kde_clipboard_proxy(&connection).await?;
-    let output: String = kde_clipboard_dbus_operation(
-        "getClipboardContents",
-        proxy.call("getClipboardContents", &()),
-    )
-    .await?;
-    Ok(output)
+    kde_clipboard_dbus_operation("getClipboardContents", async {
+        let connection = ZbusConnection::session().await?;
+        let proxy = kde_clipboard_proxy(&connection).await?;
+        proxy.call("getClipboardContents", &()).await
+    })
+    .await
 }
 
 async fn kde_set_clipboard_contents(text: &str) -> std::result::Result<(), String> {
-    let connection = kde_clipboard_connection().await?;
-    let proxy = kde_clipboard_proxy(&connection).await?;
-    let _: () = kde_clipboard_dbus_operation(
-        "setClipboardContents",
-        proxy.call("setClipboardContents", &(text)),
-    )
-    .await?;
-    Ok(())
+    kde_clipboard_dbus_operation("setClipboardContents", async {
+        let connection = ZbusConnection::session().await?;
+        let proxy = kde_clipboard_proxy(&connection).await?;
+        proxy.call("setClipboardContents", &(text)).await
+    })
+    .await
 }
 
-async fn kde_clipboard_connection() -> std::result::Result<ZbusConnection, String> {
-    ZbusConnection::session()
-        .await
-        .map_err(|error| format!("failed to connect to session bus for KDE clipboard: {error}"))
-}
-
-async fn kde_clipboard_proxy(
-    connection: &ZbusConnection,
-) -> std::result::Result<ZbusProxy<'_>, String> {
-    kde_clipboard_dbus_operation(
-        "proxy creation",
-        ZbusProxy::new(
-            connection,
-            KDE_KLIPPER_SERVICE,
-            KDE_KLIPPER_PATH,
-            KDE_KLIPPER_INTERFACE,
-        ),
+async fn kde_clipboard_proxy(connection: &ZbusConnection) -> zbus::Result<ZbusProxy<'_>> {
+    ZbusProxy::new(
+        connection,
+        KDE_KLIPPER_SERVICE,
+        KDE_KLIPPER_PATH,
+        KDE_KLIPPER_INTERFACE,
     )
     .await
 }
@@ -6203,162 +6524,152 @@ enum KeyboardCommandBackend {
     Ydotool,
 }
 
-struct KeyboardCommandResult {
-    output: Output,
+#[derive(Debug)]
+struct InputCommandResult {
+    outputs: Vec<Output>,
     backend: KeyboardCommandBackend,
 }
 
-enum XdotoolAttempt {
-    Unavailable,
-    Finished(std::result::Result<Output, String>),
+impl InputCommandResult {
+    fn ydotool(outputs: Vec<Output>) -> Self {
+        Self {
+            outputs,
+            backend: KeyboardCommandBackend::Ydotool,
+        }
+    }
 }
 
-async fn run_xdotool(program: &Path, args: &[String]) -> XdotoolAttempt {
-    run_xdotool_with_timeout(program, args, INPUT_COMMAND_TIMEOUT).await
+fn input_command_output(
+    action: &str,
+    result: std::result::Result<InputCommandResult, String>,
+    received: Option<serde_json::Value>,
+) -> ActionOutput {
+    let message = match result.as_ref().map(|result| result.backend) {
+        Ok(KeyboardCommandBackend::Xdotool) => Some("Action sent through xdotool (X11 XTEST)."),
+        Ok(KeyboardCommandBackend::Wtype) => {
+            Some("Action sent through wtype (Wayland virtual-keyboard protocol).")
+        }
+        _ => None,
+    };
+    let mut output = action_result(action, result.map(|result| result.outputs), received);
+    if let Some(message) = message {
+        output.message = message.to_string();
+    }
+    output
 }
 
-async fn run_xdotool_with_timeout(
+/// Run xdotool. Another backend may take over only if xdotool never started.
+async fn run_xdotool(
     program: &Path,
     args: &[String],
+    release: &[String],
     command_timeout: Duration,
-) -> XdotoolAttempt {
-    run_xdotool_with_timeout_checked(program, args, command_timeout, &|| false).await
-}
-
-async fn run_xdotool_with_timeout_checked(
-    program: &Path,
-    args: &[String],
-    command_timeout: Duration,
-    is_cancelled: &impl Fn() -> bool,
-) -> XdotoolAttempt {
-    let mut command = TokioCommand::new(program);
-    command.args(args);
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    command.kill_on_drop(true);
-    command.process_group(0);
-
-    // A busy-file spawn error is transient, not "xdotool is unavailable"; do
-    // not let it route input to the ydotool fallback.
-    match crate::command_runner::spawn_retrying_busy_checked(&mut command, || {
-        if is_cancelled() {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                TEXT_INPUT_CANCELLED,
-            ))
-        } else {
-            Ok(())
-        }
-    })
-    .await
-    {
-        Ok(child) => XdotoolAttempt::Finished(
-            match crate::command_runner::output_child(child, "run xdotool", command_timeout)
-                .await
-                .map_err(|error| format!("{error:#}"))
-            {
-                Ok(output) if output.status.success() => Ok(output),
-                Ok(output) => Err(command_output_error("xdotool", output)),
-                Err(error) => Err(error),
-            },
-        ),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::Interrupted
-                && error.raw_os_error().is_none() =>
-        {
-            XdotoolAttempt::Finished(Err(TEXT_INPUT_CANCELLED.to_string()))
-        }
-        Err(_) => XdotoolAttempt::Unavailable,
+    permit: Permit,
+) -> Attempt<Output> {
+    let dispatch = match permit.commit().await {
+        Ok(dispatch) => dispatch,
+        Err(stopped) => return Attempt::Failed(stopped.to_string()),
+    };
+    let command = |args: &[String]| {
+        let mut command = TokioCommand::new(program);
+        command.args(args);
+        command
+    };
+    let result = run_input_program(
+        command(args),
+        "run xdotool",
+        command_timeout,
+        None,
+        (!release.is_empty()).then(|| command(release)),
+        &dispatch,
+    )
+    .await;
+    match result {
+        Ok(output) if output.status.success() => Attempt::Sent(output),
+        Ok(output) => Attempt::Failed(command_output_error("xdotool", output)),
+        Err(CommandError::NotStarted(_)) => match dispatch.check_step() {
+            Ok(()) => Attempt::Unsent(dispatch.unsent()),
+            Err(stopped) => Attempt::Failed(stopped.to_string()),
+        },
+        Err(error) => Attempt::Failed(command_error_message("run xdotool", error)),
     }
 }
 
 async fn run_xdotool_or_fallback<F, Fut>(
     program: &Path,
     args: &[String],
-    fallback: F,
-) -> std::result::Result<KeyboardCommandResult, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = std::result::Result<Output, String>>,
-{
-    run_xdotool_or_fallback_with_timeout(program, args, INPUT_COMMAND_TIMEOUT, fallback).await
-}
-
-async fn run_xdotool_or_fallback_with_timeout<F, Fut>(
-    program: &Path,
-    args: &[String],
+    release: &[String],
     command_timeout: Duration,
+    permit: Permit,
     fallback: F,
-) -> std::result::Result<KeyboardCommandResult, String>
+) -> std::result::Result<InputCommandResult, String>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = std::result::Result<Output, String>>,
+    F: FnOnce(Permit) -> Fut,
+    Fut: Future<Output = std::result::Result<Vec<Output>, String>>,
 {
-    run_xdotool_or_fallback_with_timeout_checked(
-        program,
-        args,
-        command_timeout,
-        &|| false,
-        fallback,
-    )
-    .await
-}
-
-async fn run_xdotool_or_fallback_with_timeout_checked<F, Fut>(
-    program: &Path,
-    args: &[String],
-    command_timeout: Duration,
-    is_cancelled: &impl Fn() -> bool,
-    fallback: F,
-) -> std::result::Result<KeyboardCommandResult, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = std::result::Result<Output, String>>,
-{
-    match run_xdotool_with_timeout_checked(program, args, command_timeout, is_cancelled).await {
-        XdotoolAttempt::Unavailable => fallback().await.map(|output| KeyboardCommandResult {
-            output,
-            backend: KeyboardCommandBackend::Ydotool,
-        }),
-        XdotoolAttempt::Finished(result) => result.map(|output| KeyboardCommandResult {
-            output,
+    match run_xdotool(program, args, release, command_timeout, permit).await {
+        Attempt::Sent(output) => Ok(InputCommandResult {
+            outputs: vec![output],
             backend: KeyboardCommandBackend::Xdotool,
         }),
+        Attempt::Unsent(permit) => fallback(permit).await.map(InputCommandResult::ydotool),
+        Attempt::Failed(message) => Err(message),
     }
 }
 
 async fn run_xdotool_type_text(
-    text: &str,
-    deadline: Instant,
+    program: &Path,
     permit: Permit,
-) -> std::result::Result<KeyboardCommandResult, String> {
+) -> std::result::Result<InputCommandResult, String> {
     let delay_ms = xdotool_type_delay_ms();
+    let text = permit.text();
     let args = xdotool_type_args_with_delay(text, delay_ms);
-    let command_timeout = typing_command_timeout(deadline, xdotool_type_timeout(text, delay_ms))?;
-    let Some(dispatch) = permit.commit() else {
-        return Err(TEXT_INPUT_CANCELLED.to_string());
-    };
-    run_xdotool_or_fallback_with_timeout_checked(
-        Path::new("xdotool"),
+    let release = xdotool_text_release_args(text);
+    let command_timeout = xdotool_type_timeout(text, delay_ms);
+    run_xdotool_or_fallback(
+        program,
         &args,
+        &release,
         command_timeout,
-        &|| dispatch.is_cancelled(),
-        || async { Err(literal_fallback_refused("xdotool is unavailable")) },
+        permit.reserve(TYPING_RELEASE_RESERVE),
+        |_| async { Err(literal_fallback_refused("xdotool is unavailable")) },
     )
     .await
 }
 
+/// Lift every key that `xdotool type` may have held for `text`: which one it
+/// was cannot be known. Lifting a key that is up does nothing.
+fn xdotool_text_release_args(text: &str) -> Vec<String> {
+    let keys = text
+        .chars()
+        .filter_map(|character| match character {
+            '\n' | '\r' => Some("Return".to_string()),
+            '\t' => Some("Tab".to_string()),
+            character if character.is_control() => None,
+            character => Some(format!("U{:04X}", u32::from(character))),
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    // Without the default 12 ms delay per key, which could outlast the bound.
+    ["keyup", "--delay", "0"]
+        .map(str::to_string)
+        .into_iter()
+        .chain(keys)
+        .collect()
+}
+
 async fn run_wtype_type_text_or_fallback_checked<F, Fut>(
     program: &Path,
-    text: &str,
-    deadline: Instant,
     permit: Permit,
     fallback: F,
-) -> std::result::Result<KeyboardCommandResult, String>
+) -> std::result::Result<InputCommandResult, String>
 where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = std::result::Result<Output, String>>,
+    F: FnOnce(Permit) -> Fut,
+    Fut: Future<Output = std::result::Result<Vec<Output>, String>>,
 {
+    permit.check()?;
     let available = if program.components().count() > 1 {
         std::fs::metadata(program)
             .map(|meta| meta.is_file())
@@ -6367,41 +6678,28 @@ where
         program.to_str().is_some_and(which_in_path)
     };
     if !available {
-        return fallback().await.map(|output| KeyboardCommandResult {
-            output,
-            backend: KeyboardCommandBackend::Ydotool,
-        });
+        return fallback(permit).await.map(InputCommandResult::ydotool);
     }
 
     let mut command = TokioCommand::new(program);
     command.arg("-");
-    let command_timeout = typing_command_timeout(deadline, ydotool_type_timeout(text))?;
-    let Some(dispatch) = permit.commit() else {
-        return Err(format!("failed to run wtype: {TEXT_INPUT_CANCELLED}"));
-    };
-    let output = crate::command_runner::output_with_stdin_checked(
+    let dispatch = permit.reserve(TYPING_RELEASE_RESERVE).commit().await?;
+    // The compositor drops a killed wtype's virtual keyboard with its keys.
+    let output = run_input_program(
         command,
         "run wtype",
-        command_timeout,
-        text.as_bytes().to_vec(),
-        || {
-            if dispatch.is_cancelled() {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    TEXT_INPUT_CANCELLED,
-                ))
-            } else {
-                Ok(())
-            }
-        },
+        ydotool_type_timeout(dispatch.text()),
+        Some(dispatch.text().as_bytes().to_vec()),
+        None,
+        &dispatch,
     )
     .await
-    .map_err(|error| format!("{error:#}"))?;
+    .map_err(|error| command_error_message("run wtype", error))?;
     if !output.status.success() {
         return Err(command_output_error("wtype", output));
     }
-    Ok(KeyboardCommandResult {
-        output,
+    Ok(InputCommandResult {
+        outputs: vec![output],
         backend: KeyboardCommandBackend::Wtype,
     })
 }
@@ -6864,15 +7162,14 @@ fn looks_like_desktop_app(name: &str, command: &str) -> bool {
 mod tests {
     use super::*;
     use crate::atspi_tree::{AccessibilityAction, Bounds};
+    use crate::input_gate::{testing, INPUT_CALL_TIMEOUT, INPUT_CANCELLED};
     use crate::windows::{WindowBounds, GNOME_SHELL_EXTENSION_BACKEND};
     use std::os::unix::fs::PermissionsExt;
 
     // The typing tests below predate `input_gate`. These adapters keep their
     // calls as written while a real permit reaches the code under test.
     fn validate_type_text(text: &str) -> std::result::Result<(), String> {
-        CallScope::new(&Default::default())
-            .admit_text(text)
-            .map(|_| ())
+        testing::scope().admit_text(text).map(|_| ())
     }
 
     impl ComputerUseLinux {
@@ -6882,66 +7179,586 @@ mod tests {
             is_cancelled: impl Fn() -> bool,
         ) -> Json<ActionOutput> {
             assert!(!is_cancelled(), "this adapter only starts live calls");
-            self.type_text_in_scope(params, CallScope::new(&Default::default()))
-                .await
+            self.type_text_in_scope(params, testing::scope()).await
         }
     }
 
     async fn run_wtype_type_text_or_fallback_checked<F, Fut>(
         program: &Path,
         text: &str,
-        deadline: Instant,
         is_cancelled: &impl Fn() -> bool,
         fallback: F,
-    ) -> std::result::Result<KeyboardCommandResult, String>
+    ) -> std::result::Result<InputCommandResult, String>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = std::result::Result<Output, String>>,
     {
-        crate::input_gate::testing::with_permit(text, is_cancelled, |permit| {
-            super::run_wtype_type_text_or_fallback_checked(
-                program, text, deadline, permit, fallback,
+        testing::with_permit(text, is_cancelled, |permit| {
+            super::run_wtype_type_text_or_fallback_checked(program, permit, |_| async {
+                fallback().await.map(|output| vec![output])
+            })
+        })
+        .await
+    }
+
+    async fn run_xdotool_or_fallback<Fut>(
+        program: &Path,
+        args: &[String],
+        is_cancelled: &impl Fn() -> bool,
+        fallback: impl FnOnce() -> Fut,
+    ) -> std::result::Result<InputCommandResult, String>
+    where
+        Fut: Future<Output = std::result::Result<Output, String>>,
+    {
+        testing::with_permit("", is_cancelled, |permit| {
+            super::run_xdotool_or_fallback(
+                program,
+                args,
+                &[],
+                INPUT_COMMAND_TIMEOUT,
+                permit,
+                |_| async { fallback().await.map(|output| vec![output]) },
             )
         })
         .await
     }
 
+    /// A program that records its arguments, one call per line, and then
+    /// sleeps if its first argument is in `hangs`.
+    struct FakeInputProgram {
+        dir: std::path::PathBuf,
+        program: std::path::PathBuf,
+    }
+
+    impl FakeInputProgram {
+        fn new(hangs: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "cul-fake-input-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let program = dir.join("program");
+            std::fs::write(
+                &program,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> \"${{0%/*}}/calls\"\ncase \"$*\" in {hangs}) exec sleep 60;; esac\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self { dir, program }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn ydotool(&self) -> YdotoolCommand {
+            YdotoolCommand {
+                executable: self.program.clone(),
+                socket: self.dir.join("no-socket"),
+            }
+        }
+    }
+
+    impl Drop for FakeInputProgram {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Cancels `scope` once the program has recorded `calls` calls.
+    async fn cancel_after(program: &FakeInputProgram, calls: usize, scope: &CallScope) {
+        while program.calls().len() < calls {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(scope.cancel_on_drop());
+    }
+
+    fn action_permit(scope: &CallScope) -> Permit {
+        scope.permit(scope.admit_action(), Target::Unnamed)
+    }
+
     #[tokio::test]
-    async fn wtype_cancelled_at_commit_reports_the_command_and_runs_nothing() {
+    async fn a_killed_xdotool_is_followed_by_its_release_and_no_fallback() {
+        let xdotool = FakeInputProgram::new("key*");
+        let scope = testing::scope();
+        let (args, release) = (
+            ["key".to_string(), "ctrl+l".to_string()],
+            ["up".to_string(), "ctrl+l".to_string()],
+        );
+        let send = super::run_xdotool_or_fallback(
+            &xdotool.program,
+            &args,
+            &release,
+            INPUT_COMMAND_TIMEOUT,
+            action_permit(&scope),
+            |_| async { panic!("a started xdotool must not be repeated") },
+        );
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(send, cancel_after(&xdotool, 1, &scope))
+        })
+        .await
+        .expect("cancellation must end the program");
+        assert_may_be_partial(result.unwrap_err());
+        assert_eq!(xdotool.calls(), ["key ctrl+l", "up ctrl+l"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_is_reported_with_the_interruption() {
+        // The release exits with an error, reports one but exits with success,
+        // or hangs.
+        for release_script in [
+            "echo no device >&2; exit 3",
+            "echo unknown command >&2",
+            "exec sleep 60",
+        ] {
+            let program = FakeInputProgram::new("key*");
+            let script = std::fs::read_to_string(&program.program).unwrap();
+            let script = script.replace("esac", &format!("up*) {release_script};; esac"));
+            std::fs::write(&program.program, script).unwrap();
+            let scope = testing::scope();
+            let dispatch = action_permit(&scope).commit().await.unwrap();
+            let ydotool = program.ydotool();
+            let press = ["key".to_string()];
+            let run = ydotool.run(&press, Some(vec!["up".to_string()]), &dispatch);
+            let (result, ()) = tokio::join!(run, cancel_after(&program, 1, &scope));
+            let message = result.unwrap_err();
+            assert!(message.contains("cancelled"), "{message}");
+            assert!(message.contains("may still be held down"), "{message}");
+            assert_may_be_partial(message);
+            assert_eq!(program.calls(), ["key", "up"]);
+        }
+    }
+
+    fn assert_may_be_partial(message: String) {
+        assert!(
+            message.contains("input may be partial, inspect"),
+            "{message}"
+        );
+        assert!(!message.contains("No input was sent"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_killed_or_late_input_program_reports_possible_partial_input() {
+        // Cancelled, and out of time.
+        let wtype = FakeInputProgram::new("-");
+        let scope = testing::scope();
+        let permit = scope.permit(scope.admit_text("text").unwrap(), Target::Unnamed);
+        let send =
+            super::run_wtype_type_text_or_fallback_checked(&wtype.program, permit, |_| async {
+                panic!("a started wtype must not be repeated")
+            });
+        let (result, ()) = tokio::join!(send, cancel_after(&wtype, 1, &scope));
+        assert_may_be_partial(result.unwrap_err());
+
+        let xdotool = FakeInputProgram::new("key*");
+        let result = super::run_xdotool_or_fallback(
+            &xdotool.program,
+            &["key".to_string()],
+            &[],
+            Duration::from_millis(200),
+            testing::permit(),
+            |_| async { panic!("a started xdotool must not be repeated") },
+        )
+        .await;
+        assert_may_be_partial(result.unwrap_err());
+    }
+
+    #[tokio::test]
+    async fn a_late_target_check_leaves_time_to_release_the_keys() {
+        // Typing and its release both hang, so each is killed.
+        let xdotool = FakeInputProgram::new("*");
+        let mut scope = testing::scope();
+        testing::expire_in(&mut scope, Duration::from_millis(6_800));
+        let deadline = scope.deadline();
+        let target = Target::checked(|| async {
+            sleep(Duration::from_millis(2_400)).await;
+            Ok(())
+        });
+        let permit = scope.permit(scope.admit_text("a").unwrap(), target);
+        let program = xdotool.program.clone();
+        let input = Arc::new(tokio::sync::Mutex::new(()));
+        let (_, result) = run_bounded_typing_input(
+            input.lock_owned().await,
+            deadline,
+            || false,
+            async move { run_xdotool_type_text(&program, permit).await },
+            async { Ok(()) },
+        )
+        .await;
+        let message = result.unwrap().operation.err().unwrap();
+        assert!(
+            message.contains("a key or button may still be held down"),
+            "{message}"
+        );
+        assert_may_be_partial(message);
+        assert_eq!(
+            xdotool.calls(),
+            [
+                "type --clearmodifiers --delay 12 -- a",
+                "keyup --delay 0 U0061"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_later_step_reports_possible_partial_input() {
+        let ydotool = FakeInputProgram::new("none");
+        let scope = testing::scope();
+        let dispatch = action_permit(&scope).commit().await.unwrap();
+        let step = ["click".to_string()];
+        let command = ydotool.ydotool();
+        command.run(&step, None, &dispatch).await.unwrap();
+        drop(scope.cancel_on_drop());
+        assert_may_be_partial(command.run(&step, None, &dispatch).await.unwrap_err());
+        assert_eq!(ydotool.calls(), ["click"]);
+    }
+
+    fn paste_cleanup(
+        text: &str,
+        session: Option<PortalKeyboardSession>,
+        chord: PasteChord,
+    ) -> Arc<Mutex<TypingCleanup>> {
+        Arc::new(Mutex::new(TypingCleanup {
+            session,
+            clipboard: Some(KdeClipboardRestore {
+                prepared: text.to_string(),
+                previous: "before".to_string(),
+                chord,
+            }),
+        }))
+    }
+
+    /// How long the cleanup takes until it restores the clipboard.
+    async fn restored_after(cleanup: Arc<Mutex<TypingCleanup>>) -> Duration {
+        let started = Instant::now();
+        let mut restored = None;
+        let _ = finish_typing_cleanup_with(cleanup, |restore| {
+            assert_eq!(restore.previous, "before");
+            restored = Some(started.elapsed());
+            async { Ok(()) }
+        })
+        .await;
+        restored.expect("the clipboard was not restored")
+    }
+
+    #[tokio::test]
+    async fn the_clipboard_comes_back_only_after_a_sent_paste_settled() {
+        let settle = kde_clipboard_restore_delay("x");
+        let head_start = Duration::from_millis(700);
+        // Counted from the release, not from the start of the cleanup.
+        let released = PasteChord::Released(Instant::now() - head_start);
+        let long = "x".repeat(TYPE_TEXT_MAX_CHARS);
+        let restored = tokio::join!(
+            restored_after(paste_cleanup("x", None, PasteChord::Unsent)),
+            restored_after(paste_cleanup("x", None, PasteChord::Sent)),
+            restored_after(paste_cleanup("x", None, released)),
+            restored_after(paste_cleanup(&long, None, PasteChord::Sent)),
+        );
+        for (actual, expected) in [
+            (restored.0, Duration::ZERO),
+            (restored.1, settle),
+            (restored.2, settle - head_start),
+            (restored.3, Duration::from_secs(4)),
+        ] {
+            let slack = Duration::from_millis(500);
+            let expected = expected.saturating_sub(Duration::from_millis(1))..expected + slack;
+            assert!(expected.contains(&actual), "{actual:?} not in {expected:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sent_paste_settles_even_when_its_key_release_times_out() {
+        let (_fixture, session) = crate::remote_desktop::owner_tests::busy_keyboard().await;
+        let cleanup = paste_cleanup("x", Some(session.clone()), PasteChord::Sent);
+        let restored = restored_after(cleanup).await;
+        assert!(restored >= TYPE_TEXT_CLEANUP_TIMEOUT + kde_clipboard_restore_delay("x"));
+        assert!(!session.is_valid());
+    }
+
+    #[tokio::test]
+    async fn a_failed_restore_is_tried_once_and_reported() {
+        let mut attempts = 0;
+        let cleanup = paste_cleanup("x", None, PasteChord::Unsent);
+        let error = finish_typing_cleanup_with(cleanup, |_| {
+            attempts += 1;
+            async { Err("Klipper is gone".to_string()) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(error.contains("could not be restored: Klipper is gone"));
+    }
+
+    #[test]
+    fn the_exit_wait_covers_the_longest_cleanup() {
+        let longest_text = "x".repeat(TYPE_TEXT_MAX_CHARS);
+        // A chord is stopped, its keys are released, the paste settles, and the
+        // clipboard is read and written.
+        let paste = CHORD_STOP_GRACE
+            + TYPE_TEXT_CLEANUP_TIMEOUT
+            + kde_clipboard_restore_delay(&longest_text)
+            + KDE_CLIPBOARD_DBUS_TIMEOUT * 2;
+        // A drag's program is killed, its button is released, and the drag's
+        // own release follows.
+        let drag = INPUT_RELEASE_TIMEOUT + INPUT_COMMAND_TIMEOUT + REAP_TIMEOUT * 3;
+        assert!(paste.max(drag) + EXIT_CLEANUP_MARGIN <= EXIT_CLEANUP_TIMEOUT);
+        // The guides state this number.
+        assert_eq!(EXIT_CLEANUP_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_ydotool_drag_releases_the_button_and_stops() {
+        // Cancelled while the press runs, and while the motion runs.
+        for (hangs, sent) in [("'click 0x40'", 2), ("*' 9 9'", 3)] {
+            let ydotool = FakeInputProgram::new(hangs);
+            let scope = testing::scope();
+            let command = ydotool.ydotool();
+            let send = send_ydotool_drag(&command, (1, 1), (9, 9), action_permit(&scope));
+            let (result, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(send, cancel_after(&ydotool, sent, &scope))
+            })
+            .await
+            .expect("cancellation must end the drag");
+            assert_may_be_partial(result.unwrap_err());
+            let calls = ydotool.calls();
+            assert_eq!(calls.len(), sent + 1, "{calls:?}");
+            assert_eq!(calls.last().unwrap(), "click 0x80");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_ydotool_click_lifts_the_button_and_a_later_step_never_runs() {
+        let steps = || {
+            vec![
+                YdotoolStep::moving(absolute_mousemove_args(9, 9)),
+                YdotoolStep::clicking(2, "0xC1"),
+            ]
+        };
+        let ydotool = FakeInputProgram::new("click*0xC1");
+        let scope = testing::scope();
+        let command = ydotool.ydotool();
+        let send = send_ydotool_steps(&command, steps(), action_permit(&scope));
+        let (result, ()) = tokio::join!(send, cancel_after(&ydotool, 2, &scope));
+        assert_may_be_partial(result.unwrap_err());
+        assert_eq!(
+            ydotool.calls(),
+            [
+                "mousemove --absolute -- 9 9",
+                "click --repeat 2 0xC1",
+                "click 0x81"
+            ]
+        );
+
+        let ydotool = FakeInputProgram::new("mousemove*");
+        let scope = testing::scope();
+        let command = ydotool.ydotool();
+        let send = send_ydotool_steps(&command, steps(), action_permit(&scope));
+        let (result, ()) = tokio::join!(send, cancel_after(&ydotool, 1, &scope));
+        assert_may_be_partial(result.unwrap_err());
+        assert_eq!(ydotool.calls(), ["mousemove --absolute -- 9 9"]);
+    }
+
+    #[test]
+    fn releases_name_every_key_that_may_be_down() {
+        let step = YdotoolStep::pressing(key_sequence("Ctrl+L").unwrap(), true);
+        assert_eq!(step.release.unwrap(), ["key", "38:0", "29:0"]);
+        assert_eq!(
+            xdotool_text_release_args("a\tbé\na🦀"),
+            ["keyup", "--delay", "0", "Return", "Tab", "U0061", "U0062", "U00E9", "U1F980"]
+        );
+        assert!(xdotool_text_release_args("").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_stopped_while_queued_changes_nothing() {
+        let server = ComputerUseLinux::default();
+        let _guard = server.input_operation_lock.lock().await;
+        let mut expired = testing::scope();
+        testing::expire(&mut expired);
+        let cancelled = testing::scope();
+        for (scope, expected) in [
+            (cancelled, INPUT_CANCELLED),
+            (
+                expired,
+                "The call reached, or came too close to, its 60-second deadline before dispatch",
+            ),
+        ] {
+            let (press, scroll, click, drag, value, action, text) = {
+                let server = &server;
+                let scope = &scope;
+                // Focusing this window would report another error.
+                let pid = 4294967295u32;
+                // Seven calls in one frame would overflow a test thread's stack.
+                let calls =
+                    async move {
+                        let of = |json: serde_json::Value| json;
+                        tokio::join!(
+Box::pin(server.press_key_in_scope(
+                            serde_json::from_value(of(serde_json::json!({"key":"a","pid":pid})))
+                                .unwrap(),
+                            scope.clone()
+                        )),
+Box::pin(server.scroll_in_scope(
+                            serde_json::from_value(of(
+                                serde_json::json!({"direction":"up","pid":pid})
+                            ))
+                            .unwrap(),
+                            scope.clone()
+                        )),
+Box::pin(server.click_in_scope(
+                            serde_json::from_value(of(serde_json::json!({"x":1,"y":1,"pid":pid})))
+                                .unwrap(),
+                            scope.clone()
+                        )),
+Box::pin(server.drag_in_scope(
+                            serde_json::from_value(of(
+                                serde_json::json!({"start_x":1,"start_y":1,"end_x":2,"end_y":2})
+                            ))
+                            .unwrap(),
+                            scope.clone()
+                        )),
+Box::pin(server.set_value_in_scope(
+                            serde_json::from_value(of(
+                                serde_json::json!({"element_index":0,"value":"v"})
+                            ))
+                            .unwrap(),
+                            scope.clone()
+                        )),
+Box::pin(async {
+                            let params =
+                                serde_json::from_value(of(serde_json::json!({"element_index":0})))
+                                    .unwrap();
+                            server
+                                .perform_element_action(&params, None, scope.clone())
+                                .await
+                        }),
+Box::pin(server.type_text_in_scope(
+                            serde_json::from_value(of(serde_json::json!({"text":"a","pid":pid})))
+                                .unwrap(),
+                            scope.clone()
+                        )),
+                    )
+                    };
+                let cancel = async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    drop(scope.cancel_on_drop());
+                };
+                timeout(Duration::from_secs(5), async {
+                    tokio::join!(calls, cancel).0
+                })
+                .await
+                .expect("a stopped call must leave the queue")
+            };
+            for Json(output) in [press, scroll, click, drag, value, action, text] {
+                assert!(!output.ok);
+                assert!(
+                    output.message.starts_with(expected),
+                    "{}: {}",
+                    output.action,
+                    output.message
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_input_is_refused_before_the_queue() {
+        let server = ComputerUseLinux::default();
+        let _guard = server.input_operation_lock.lock().await;
+        let Json(output) = timeout(
+            Duration::from_secs(1),
+            server.press_key_in_scope(
+                serde_json::from_value(serde_json::json!({"key":"NotAKey","pid":1})).unwrap(),
+                testing::scope(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!output.ok);
+        assert!(
+            output.message.contains("Unsupported key"),
+            "{}",
+            output.message
+        );
+
+        let value = "x".repeat(crate::input_gate::SET_VALUE_MAX_BYTES + 1);
+        let Json(output) = timeout(
+            Duration::from_secs(1),
+            server.set_value_in_scope(
+                serde_json::from_value(serde_json::json!({"element_index":0,"value":value}))
+                    .unwrap(),
+                testing::scope(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(!output.ok);
+        assert!(
+            output.received.is_none(),
+            "an oversized value is not echoed"
+        );
+        assert!(output.message.contains("65536-byte limit"));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_stdin_stops_the_calls_but_a_message_does_not() {
+        use tokio::io::AsyncReadExt;
+        let stop = CancellationToken::new();
+        let mut reader = StopAtEof {
+            reader: &b"message"[..],
+            stop: stop.clone(),
+        };
+        let mut buffer = [0; 7];
+        reader.read_exact(&mut buffer).await.unwrap();
+        assert!(!stop.is_cancelled());
+        assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
+        assert!(stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn wtype_cancelled_at_commit_runs_nothing() {
         // Never executed: /bin/false would report an exit status instead.
         let error = run_wtype_type_text_or_fallback_checked(
             Path::new("/bin/false"),
             "text",
-            Instant::now() + TYPE_TEXT_TIMEOUT,
             &|| true,
             || async { panic!("unexpected fallback") },
         )
         .await
         .err()
         .unwrap();
-        assert_eq!(
-            error,
-            "failed to run wtype: Text input cancelled before dispatch."
-        );
+        assert_eq!(error, INPUT_CANCELLED);
     }
 
     #[tokio::test]
-    async fn xdotool_text_reports_a_spent_deadline_before_cancellation() {
-        // Both cases return before the xdotool command is built.
-        for (deadline, expected) in [
-            (Instant::now(), "typing deadline reached"),
-            (Instant::now() + TYPE_TEXT_TIMEOUT, TEXT_INPUT_CANCELLED),
-        ] {
-            let error = crate::input_gate::testing::with_permit(
-                "text",
-                || true,
-                |permit| run_xdotool_type_text("text", deadline, permit),
+    async fn typing_with_too_little_time_or_cancelled_runs_nothing() {
+        let program = FakeInputProgram::new("none");
+        let mut late = testing::scope();
+        testing::expire_in(&mut late, TYPING_RELEASE_RESERVE);
+        let cancelled = testing::scope();
+        drop(cancelled.cancel_on_drop());
+        let spent = "The call reached, or came too close to, its 60-second deadline before dispatch. No input was sent.";
+        for (scope, expected) in [(late, spent), (cancelled, INPUT_CANCELLED)] {
+            let permit = || scope.permit(scope.admit_text("text").unwrap(), Target::Unnamed);
+            let xdotool = run_xdotool_type_text(&program.program, permit()).await;
+            let wtype = super::run_wtype_type_text_or_fallback_checked(
+                &program.program,
+                permit(),
+                |_| async { panic!("unexpected fallback") },
             )
-            .await
-            .err()
-            .unwrap();
-            assert!(error.starts_with(expected), "{error}");
+            .await;
+            assert_eq!(xdotool.err().unwrap(), expected);
+            assert_eq!(wtype.err().unwrap(), expected);
         }
+        assert!(program.calls().is_empty());
     }
 
     #[test]
@@ -8511,10 +9328,17 @@ mod tests {
 
     #[tokio::test]
     async fn pointer_xdotool_spawn_failure_uses_ydotool_fallback() {
-        let result = run_xdotool_pointer_or_fallback(
+        let result = super::run_xdotool_or_fallback(
             Path::new("/definitely/missing/xdotool"),
             &[],
-            || async { Ok::<_, String>(Vec::new()) },
+            &[],
+            INPUT_COMMAND_TIMEOUT,
+            testing::permit(),
+            |permit| async move {
+                // The same permit can still commit on the fallback route.
+                permit.commit().await?;
+                Ok(Vec::new())
+            },
         )
         .await
         .expect("spawn failure should use fallback");
@@ -8524,10 +9348,11 @@ mod tests {
 
     #[tokio::test]
     async fn pointer_xdotool_nonzero_exit_does_not_use_ydotool_fallback() {
-        let result = run_xdotool_pointer_or_fallback(
+        let result = run_xdotool_or_fallback(
             Path::new("/bin/sh"),
             &["-c".to_string(), "exit 9".to_string()],
-            || async { Err::<Vec<Output>, _>("fallback called".to_string()) },
+            &|| false,
+            || async { Err("fallback called".to_string()) },
         )
         .await;
 
@@ -8877,13 +9702,14 @@ mod tests {
             format!("touch '{}'; exit 9", xdotool_marker.display()),
         ];
 
-        let result = run_xdotool_or_fallback(Path::new("/bin/sh"), &xdotool_args, || async {
-            TokioCommand::new(&ydotool)
-                .output()
-                .await
-                .map_err(|error| error.to_string())
-        })
-        .await;
+        let result =
+            run_xdotool_or_fallback(Path::new("/bin/sh"), &xdotool_args, &|| false, || async {
+                TokioCommand::new(&ydotool)
+                    .output()
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+            .await;
 
         assert!(result.is_err());
         assert!(xdotool_marker.exists(), "fake xdotool did not execute");
@@ -8899,6 +9725,7 @@ mod tests {
         let result = run_xdotool_or_fallback(
             Path::new("/definitely/missing/xdotool"),
             &xdotool_type_args_with_delay("text", XDOTOOL_TYPE_DELAY_MS),
+            &|| false,
             || async {
                 TokioCommand::new("sh")
                     .args(["-c", "exit 0"])
@@ -8911,7 +9738,7 @@ mod tests {
         .expect("spawn failure should use fallback");
 
         assert_eq!(result.backend, KeyboardCommandBackend::Ydotool);
-        assert!(result.output.status.success());
+        assert!(result.outputs[0].status.success());
     }
 
     #[test]
@@ -8954,12 +9781,11 @@ mod tests {
             let cancelled = Cell::new(false);
             let operation = async {
                 if cancelled.get() {
-                    return Err(TEXT_INPUT_CANCELLED.to_string());
+                    return Err(INPUT_CANCELLED.to_string());
                 }
                 run_wtype_type_text_or_fallback_checked(
                     &program,
                     "inert text",
-                    Instant::now() + TYPE_TEXT_TIMEOUT,
                     &|| cancelled.get(),
                     || async { panic!("unexpected fallback") },
                 )
@@ -8971,7 +9797,7 @@ mod tests {
             drop(writer);
             let result = operation.await;
             if cancel_on_backoff {
-                assert!(result.err().unwrap().contains(TEXT_INPUT_CANCELLED));
+                assert!(result.err().unwrap().contains(INPUT_CANCELLED));
                 assert!(!marker.exists(), "wtype marker proves a late launch");
             } else {
                 assert!(result.is_ok(), "uncancelled wtype retry failed");
@@ -9011,15 +9837,11 @@ mod tests {
             let cancelled = Cell::new(false);
             let operation = async {
                 if cancelled.get() {
-                    return Err(TEXT_INPUT_CANCELLED.to_string());
+                    return Err(INPUT_CANCELLED.to_string());
                 }
-                run_xdotool_or_fallback_with_timeout_checked(
-                    &program,
-                    &[],
-                    Duration::from_secs(1),
-                    &|| cancelled.get(),
-                    || async { panic!("unexpected fallback") },
-                )
+                run_xdotool_or_fallback(&program, &[], &|| cancelled.get(), || async {
+                    panic!("unexpected fallback")
+                })
                 .await
             };
             tokio::pin!(operation);
@@ -9028,7 +9850,7 @@ mod tests {
             drop(writer);
             let result = operation.await;
             if cancel_on_backoff {
-                assert_eq!(result.err().unwrap(), TEXT_INPUT_CANCELLED);
+                assert_eq!(result.err().unwrap(), INPUT_CANCELLED);
                 assert!(!marker.exists(), "xdotool marker proves a late launch");
             } else {
                 assert!(result.is_ok(), "uncancelled xdotool retry failed");
@@ -9057,13 +9879,9 @@ mod tests {
             .expect("make fake wtype executable");
         let text = "Zwölf Yaks aßen Öl über München";
 
-        let result = run_wtype_type_text_or_fallback_checked(
-            &wtype,
-            text,
-            Instant::now() + TYPE_TEXT_TIMEOUT,
-            &|| false,
-            || async { panic!("available wtype must not fall back") },
-        )
+        let result = run_wtype_type_text_or_fallback_checked(&wtype, text, &|| false, || async {
+            panic!("available wtype must not fall back")
+        })
         .await
         .expect("wtype should succeed");
 
@@ -9077,7 +9895,6 @@ mod tests {
         let result = run_wtype_type_text_or_fallback_checked(
             Path::new("/definitely/missing/wtype"),
             "text",
-            Instant::now() + TYPE_TEXT_TIMEOUT,
             &|| false,
             || async {
                 TokioCommand::new("sh")
@@ -9107,19 +9924,13 @@ mod tests {
         std::fs::set_permissions(&wtype, std::fs::Permissions::from_mode(0o700))
             .expect("make fake wtype executable");
 
-        let result = run_wtype_type_text_or_fallback_checked(
-            &wtype,
-            "text",
-            Instant::now() + TYPE_TEXT_TIMEOUT,
-            &|| false,
-            || async {
-                std::fs::write(&fallback_marker, "ran").unwrap();
-                TokioCommand::new("true")
-                    .output()
-                    .await
-                    .map_err(|error| error.to_string())
-            },
-        )
+        let result = run_wtype_type_text_or_fallback_checked(&wtype, "text", &|| false, || async {
+            std::fs::write(&fallback_marker, "ran").unwrap();
+            TokioCommand::new("true")
+                .output()
+                .await
+                .map_err(|error| error.to_string())
+        })
         .await;
 
         assert!(result.is_err());
@@ -9151,7 +9962,9 @@ mod tests {
         std::fs::set_permissions(&xdotool, std::fs::Permissions::from_mode(0o700))
             .expect("make fake xdotool executable");
 
-        let task = tokio::spawn(async move { run_xdotool(&xdotool, &[]).await });
+        let task = tokio::spawn(async move {
+            run_xdotool(&xdotool, &[], &[], INPUT_COMMAND_TIMEOUT, testing::permit()).await
+        });
         let mut pid = None;
         for _ in 0..200 {
             if let Ok(value) = std::fs::read_to_string(&pid_path) {
@@ -9193,11 +10006,6 @@ mod tests {
         assert!(validate_type_text(&p.text).is_err());
         let schema = serde_json::to_value(schemars::schema_for!(TypeTextParams)).unwrap();
         assert_eq!(schema["properties"]["text"]["maxLength"], 1000);
-        assert!(typing_command_timeout(Instant::now(), Duration::MAX).is_err());
-        assert!(
-            typing_command_timeout(Instant::now() + TYPE_TEXT_TIMEOUT, Duration::MAX).unwrap()
-                <= Duration::from_secs(58)
-        );
     }
 
     #[tokio::test]
@@ -9239,6 +10047,7 @@ mod tests {
         let task = tokio::spawn(run_bounded_typing_input(
             guard,
             Instant::now() + Duration::from_millis(50),
+            || false,
             async move {
                 let _ = start_tx.send(());
                 std::future::pending::<std::result::Result<(), String>>().await
@@ -9268,7 +10077,8 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (guard, result) = run_bounded_typing_input(
             guard,
-            Instant::now() + TYPE_TEXT_TIMEOUT,
+            Instant::now() + INPUT_CALL_TIMEOUT,
+            || false,
             async { Ok::<_, String>("literal é🦀") },
             async move {
                 tx.send(()).unwrap();
@@ -9299,7 +10109,8 @@ mod tests {
             };
             let (guard, result) = run_bounded_typing_input(
                 guard,
-                Instant::now() + TYPE_TEXT_TIMEOUT,
+                Instant::now() + INPUT_CALL_TIMEOUT,
+                || false,
                 async move { Ok(Json(original)) },
                 async { Err("clipboard restore failed".to_string()) },
             )
@@ -9329,7 +10140,8 @@ mod tests {
             let guard = Arc::clone(&lock).lock_owned().await;
             let (_, result) = run_bounded_typing_input(
                 guard,
-                Instant::now() + TYPE_TEXT_TIMEOUT,
+                Instant::now() + INPUT_CALL_TIMEOUT,
+                || false,
                 async { Err::<Json<ActionOutput>, _>("backend failed".to_string()) },
                 async move {
                     if cleanup_fails {
@@ -9352,12 +10164,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_deadline_does_not_cut_a_started_paste() {
+        for (chord, started) in [
+            (PasteChord::Unsent, false),
+            (PasteChord::Sent, true),
+            (PasteChord::Released(Instant::now()), true),
+        ] {
+            let progress = paste_cleanup("x", None, chord);
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let (_, result) = run_bounded_typing_input(
+                Arc::clone(&lock).lock_owned().await,
+                Instant::now(),
+                move || progress.lock().unwrap().paste_started(),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(())
+                },
+                async { Ok(()) },
+            )
+            .await;
+            assert_eq!(result.unwrap().operation.is_ok(), started);
+        }
+    }
+
+    #[tokio::test]
     async fn typing_timeout_preserves_timeout_and_cleanup_warning() {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let guard = Arc::clone(&lock).lock_owned().await;
         let (guard, result) = run_bounded_typing_input(
             guard,
             Instant::now(),
+            || false,
             std::future::pending::<std::result::Result<Json<ActionOutput>, String>>(),
             async { Err("portal release timed out".to_string()) },
         )
@@ -9464,8 +10301,8 @@ mod tests {
     async fn command_wait_drains_output_before_exit() {
         let mut command = tokio::process::Command::new("sh");
         command.args(["-c", "yes noisy | head -c 200000 >&2; exit 7"]);
-        command.stdout(Stdio::piped());
-        command.stderr(Stdio::piped());
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
 
         let output = crate::command_runner::output_with_timeout(
             command,
@@ -10329,28 +11166,40 @@ mod snapshot_handle_tests {
             let backend = backend.clone();
             async move {
                 let params: ClickParams = serde_json::from_value(arguments).unwrap();
-                backend.click(Parameters(params)).await.0
+                backend
+                    .click_in_scope(params, crate::input_gate::testing::scope())
+                    .await
+                    .0
             }
         };
         let scroll = |arguments: serde_json::Value| {
             let backend = backend.clone();
             async move {
                 let params: ScrollParams = serde_json::from_value(arguments).unwrap();
-                backend.scroll(Parameters(params)).await.0
+                backend
+                    .scroll_in_scope(params, crate::input_gate::testing::scope())
+                    .await
+                    .0
             }
         };
         let set_value = |arguments: serde_json::Value| {
             let backend = backend.clone();
             async move {
                 let params: SetValueParams = serde_json::from_value(arguments).unwrap();
-                backend.set_value(Parameters(params)).await.0
+                backend
+                    .set_value_in_scope(params, crate::input_gate::testing::scope())
+                    .await
+                    .0
             }
         };
         let perform_action = |arguments: serde_json::Value| {
             let backend = backend.clone();
             async move {
                 let params: ActionParams = serde_json::from_value(arguments).unwrap();
-                backend.perform_element_action(&params, None).await.0
+                backend
+                    .perform_element_action(&params, None, crate::input_gate::testing::scope())
+                    .await
+                    .0
             }
         };
 

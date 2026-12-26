@@ -38,6 +38,29 @@ creates a fresh evidence directory.
   obtains a new session.
 - `empty-text` types empty text while fake Klipper ignores empty writes, so
   a paste chord would insert the previous clipboard.
+- `start-hangs` cancels the call while its portal `Start` is never answered,
+  with Escape queued behind it. `start-hangs-eof` closes stdin instead.
+- `exit-eof`, `exit-sigterm`, and `exit-eof-sigterm` end the server right after
+  the paste chord. `exit-eof-late-sigterm` slows the restoration and sends
+  SIGTERM at least 5.3 seconds after closing stdin, when only cleanup is still
+  running. `exit-second-signal` sends SIGTERM twice, the first while the portal
+  withholds the reply to the V press. The server then releases the keys about a
+  second later, before its own 3-second limit on the reply. That release shows
+  that it handled the first signal, and only then does the fixture send the
+  second, because two pending SIGTERMs would count as one. In
+  `exit-eof-sigterm`, `exit-eof-late-sigterm`, and `exit-second-signal`, fake
+  Klipper holds a reply that the cleanup waits for until the last signal was
+  sent, so that the cleanup cannot end first.
+  `exit-restore-fails` fails the clipboard read that precedes restoration. It and
+  `exit-second-signal` also run with the suffix `-closed-stderr`, where the
+  server's stderr is a pipe whose read end is closed.
+- `key-reply-withheld` never answers the press of a `press_key` call and closes
+  stdin while the call waits.
+- `late-refused` answers `Start` so late that a paste could not settle before
+  the 60-second deadline. `late-sent` answers it a little earlier and delays
+  each key reply by 2.7 seconds. The first reply then arrives after the latest
+  time at which a paste may start, and the deadline passes while both keys are
+  held. These two take over a minute each.
 
 Use a fresh private evidence directory. Set `CANDIDATE_BINARY` to the
 absolute path of the admitted build to check. The command below assumes a
@@ -67,7 +90,7 @@ elif test -d /lib64; then
   set -- --ro-bind /lib64 /lib64
 fi
 
-timeout --kill-after=3s 50s /usr/bin/bwrap \
+timeout --kill-after=3s 100s /usr/bin/bwrap \
   --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --unshare-ipc \
   --die-with-parent --new-session --clearenv \
   --ro-bind /usr /usr --symlink usr/bin /bin \
@@ -149,6 +172,31 @@ For `empty-text`, exit `0` requires a successful result containing
 keyboard notifications, and an unchanged field before the follow-up Escape.
 Exit `1` with `empty_text_reached_input_route` names the events that the
 request caused.
+
+For `late-sent`, exit `0` requires the whole chord, a successful result, and the
+synthetic paste. Exit `1` with `started_paste_cut` lists the keys and the result
+of a paste that was cut after its first key.
+
+For the control, `cancel-dispatched`, `paste-reply-timeout`, `late-sent`, and
+the exit cases that restore the clipboard, exit `0` also requires exactly one
+restoration, at least 1.5 seconds after the last key release. Exit `1` with
+`clipboard_restored_before_paste_settled` lists the times. `late-refused` is a
+refusal case: it requires no keys and an immediate restoration.
+
+The exit cases require one released chord, the synthetic paste, the expected
+exit status, and no clipboard text on stderr. `exit-second-signal` also requires
+the key release within 2.5 seconds of the V press. It and `exit-restore-fails`
+require the prepared text to stay on the clipboard and one stderr line that says
+so. The latter also requires a single restore attempt. The
+`-closed-stderr` variants require the same, apart from the line itself.
+
+For `key-reply-withheld`, exit `0` requires the key's release, exit status 0,
+and a response that says once that input may be partial. Exit `1` with
+`stopped_key_omitted_partial_input` prints the message.
+
+For `start-hangs`, exit `0` requires the queued Escape to succeed while `Start`
+is still unanswered; exit `1` with
+`unanswered_portal_start_kept_the_input_queue` means that it did not.
 
 In every case, exit `1` with `paste_chord_not_layout_independent` means the
 uncancelled control sent a chord that does not paste under the remapped

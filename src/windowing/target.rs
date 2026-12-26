@@ -27,6 +27,13 @@ pub async fn focus_window_target(target: &WindowTarget) -> Result<WindowFocusRes
     registry::activate_window(&requested_window).await?;
 
     let focused_window = wait_for_focused_window(&requested_window).await;
+    Ok(focus_result(requested_window, focused_window))
+}
+
+fn focus_result(
+    requested_window: WindowInfo,
+    focused_window: Option<WindowInfo>,
+) -> WindowFocusResult {
     let exact_window_focused = focused_window
         .as_ref()
         .is_some_and(|window| window.window_id == requested_window.window_id);
@@ -34,7 +41,7 @@ pub async fn focus_window_target(target: &WindowTarget) -> Result<WindowFocusRes
         .as_ref()
         .is_some_and(|window| same_optional_string(&window.app_id, &requested_window.app_id));
 
-    Ok(WindowFocusResult {
+    WindowFocusResult {
         backend: requested_window.backend.clone(),
         requested_window,
         focused_window,
@@ -42,7 +49,43 @@ pub async fn focus_window_target(target: &WindowTarget) -> Result<WindowFocusRes
         app_focused,
         note: "Computer Use activated the requested window through the available window backend, then verified focus through a fresh window query."
             .to_string(),
+    }
+}
+
+/// Query the focus again without activating anything, until `satisfied` accepts
+/// it or the verification timeout passes. A failed query reports no focus.
+pub(crate) async fn refresh_window_focus(
+    focus: &WindowFocusResult,
+    satisfied: impl Fn(&WindowFocusResult) -> bool,
+) -> WindowFocusResult {
+    let requested = &focus.requested_window;
+    refresh_window_focus_with(requested, FOCUS_VERIFY_TIMEOUT, satisfied, || {
+        registry::focused_window_for_backend(&requested.backend)
     })
+    .await
+}
+
+async fn refresh_window_focus_with<F, Fut>(
+    requested: &WindowInfo,
+    verify_timeout: Duration,
+    satisfied: impl Fn(&WindowFocusResult) -> bool,
+    mut query: F,
+) -> WindowFocusResult
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Option<WindowInfo>>>,
+{
+    let deadline = Instant::now() + verify_timeout;
+    loop {
+        let focused = timeout_at(deadline, query()).await;
+        let focused = focused.ok().and_then(Result::ok).flatten();
+        let focus = focus_result(requested.clone(), focused);
+        let now = Instant::now();
+        if satisfied(&focus) || now >= deadline {
+            return focus;
+        }
+        sleep_until((now + FOCUS_VERIFY_DELAY).min(deadline)).await;
+    }
 }
 
 pub(crate) fn ensure_backend_can_focus_target(
@@ -401,10 +444,9 @@ mod tests {
         assert!(FOCUS_VERIFY_TIMEOUT >= Duration::from_secs(1));
     }
 
-    #[tokio::test]
-    async fn slow_focus_query_cannot_exceed_verification_deadline() {
-        let requested_window = WindowInfo {
-            window_id: 1,
+    fn window(window_id: u64) -> WindowInfo {
+        WindowInfo {
+            window_id,
             title: None,
             app_id: None,
             wm_class: None,
@@ -416,7 +458,37 @@ mod tests {
             client_type: None,
             backend: "test".to_string(),
             terminal: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn refreshed_focus_waits_for_the_window_and_reports_its_loss() {
+        let exact = |focus: &WindowFocusResult| focus.exact_window_focused;
+        // (what each query finds, whether the window counts as focused)
+        for (answers, expected) in [
+            (vec![Some(2), Some(1)], true),
+            (vec![Some(2)], false),
+            (vec![None], false),
+        ] {
+            let mut answers = answers.into_iter().cycle();
+            let focus =
+                refresh_window_focus_with(&window(1), Duration::from_millis(120), exact, || {
+                    let answer = answers.next().unwrap();
+                    async move {
+                        // None stands for a query that fails.
+                        answer
+                            .map(|id| Some(window(id)))
+                            .ok_or_else(|| anyhow::anyhow!("fixture query error"))
+                    }
+                })
+                .await;
+            assert_eq!(focus.exact_window_focused, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_focus_query_cannot_exceed_verification_deadline() {
+        let requested_window = window(1);
         let started = Instant::now();
 
         let focused =

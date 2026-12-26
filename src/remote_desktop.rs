@@ -1,9 +1,14 @@
-use crate::{command_runner, diagnostics::hydrate_session_bus_env, input_gate::Permit};
+use crate::{
+    command_runner,
+    diagnostics::hydrate_session_bus_env,
+    input_gate::{CallScope, Permit},
+};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
+    future::Future,
     io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -33,6 +38,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a chord may go on after its call was stopped, before its keys are
+/// released. It takes well under this unless the portal does not answer.
+pub(crate) const CHORD_STOP_GRACE: Duration = Duration::from_secs(1);
 
 const DEVICE_KEYBOARD: u32 = 1;
 const DEVICE_POINTER: u32 = 2;
@@ -168,6 +176,8 @@ pub struct PortalPointerSession {
     desktop_layout: Option<Vec<LogicalMonitor>>,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
+    /// Set when the portal confirmed neither a release nor the close after it.
+    unreleased: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -176,6 +186,8 @@ pub struct PortalKeyboardSession {
     session_handle: OwnedObjectPath,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
+    /// Set when the portal confirmed neither a release nor the close after it.
+    unreleased: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -205,12 +217,17 @@ pub enum PortalKey {
     Keycode(i32),
 }
 
+const UNRELEASED_WARNING: &str = "a key or button may still be held down, because the remote desktop portal confirmed neither its release nor the end of its session";
+
 struct PointerReleaseGuard {
     connection: PortalConnection,
     session_handle: OwnedObjectPath,
     button: Option<i32>,
     input_guard: Option<OwnedMutexGuard<()>>,
     valid: Arc<AtomicBool>,
+    unreleased: Arc<AtomicBool>,
+    /// Keeps the server from exiting before the release.
+    scope: CallScope,
 }
 
 struct KeyboardReleaseGuard {
@@ -219,6 +236,9 @@ struct KeyboardReleaseGuard {
     pressed: Vec<PortalKey>,
     input_guard: Option<OwnedMutexGuard<()>>,
     valid: Arc<AtomicBool>,
+    unreleased: Arc<AtomicBool>,
+    /// Keeps the server from exiting before the release.
+    scope: CallScope,
 }
 
 struct PortalSessionCleanup {
@@ -296,6 +316,7 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
         desktop_layout,
         input_lock: portal_input_lock(),
         valid: Arc::new(AtomicBool::new(true)),
+        unreleased: Arc::default(),
     })
 }
 
@@ -329,6 +350,7 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
         session_handle,
         input_lock: portal_input_lock(),
         valid: Arc::new(AtomicBool::new(true)),
+        unreleased: Arc::default(),
     })
 }
 
@@ -633,21 +655,24 @@ pub fn keysyms_for_text(text: &str) -> Result<Vec<i32>> {
         .collect()
 }
 
-pub async fn click(
+pub(crate) async fn click(
     session: &PortalPointerSession,
     x: i32,
     y: i32,
     button: PointerButton,
     click_count: u32,
+    permit: Permit,
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_current_layout().await?;
     let proxy = remote_desktop_proxy(&session.connection).await?;
-    let mut release_guard = PointerReleaseGuard::new(session, input_guard);
     let (stream_id, x, y) = session.map_absolute_point(x, y)?;
+    let dispatch = permit.commit().await?;
+    let mut release_guard = PointerReleaseGuard::new(session, input_guard, dispatch.scope());
     notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
     for _ in 0..click_count.max(1) {
         session.ensure_valid()?;
+        dispatch.checkpoint()?;
         release_guard.arm(button.evdev_code());
         notify_pointer_button(
             &proxy,
@@ -669,11 +694,12 @@ pub async fn click(
     Ok(())
 }
 
-pub async fn scroll(
+pub(crate) async fn scroll(
     session: &PortalPointerSession,
     target_point: Option<(i32, i32)>,
     direction: ScrollDirection,
     steps: i32,
+    permit: Permit,
 ) -> Result<()> {
     let _input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     if target_point.is_some() {
@@ -682,9 +708,13 @@ pub async fn scroll(
         session.ensure_valid()?;
     }
     let proxy = remote_desktop_proxy(&session.connection).await?;
-    if let Some((x, y)) = target_point {
-        let (stream_id, x, y) = session.map_absolute_point(x, y)?;
+    let target_point = target_point
+        .map(|(x, y)| session.map_absolute_point(x, y))
+        .transpose()?;
+    let dispatch = permit.commit().await?;
+    if let Some((stream_id, x, y)) = target_point {
         notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
+        dispatch.checkpoint()?;
     }
 
     let (axis, steps) = portal_scroll_axis_steps(direction, steps, portal_scroll_polarity());
@@ -773,19 +803,32 @@ pub(crate) fn portal_scroll_axis_steps(
     (axis, signed)
 }
 
-pub async fn drag(
+pub(crate) async fn drag(
     session: &PortalPointerSession,
     start_x: i32,
     start_y: i32,
     end_x: i32,
     end_y: i32,
+    permit: Permit,
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_current_layout().await?;
+    let start = session.map_absolute_point(start_x, start_y)?;
+    let end = session.map_absolute_point(end_x, end_y)?;
+    drag_between(session, input_guard, start, end, permit).await
+}
+
+/// Drag between two mapped points: a stream and a position in it.
+async fn drag_between(
+    session: &PortalPointerSession,
+    input_guard: OwnedMutexGuard<()>,
+    (start_stream, start_x, start_y): (u32, f64, f64),
+    (end_stream, end_x, end_y): (u32, f64, f64),
+    permit: Permit,
+) -> Result<()> {
     let proxy = remote_desktop_proxy(&session.connection).await?;
-    let mut release_guard = PointerReleaseGuard::new(session, input_guard);
-    let (start_stream, start_x, start_y) = session.map_absolute_point(start_x, start_y)?;
-    let (end_stream, end_x, end_y) = session.map_absolute_point(end_x, end_y)?;
+    let dispatch = permit.commit().await?;
+    let mut release_guard = PointerReleaseGuard::new(session, input_guard, dispatch.scope());
     notify_pointer_motion_absolute(
         &proxy,
         &session.session_handle,
@@ -794,6 +837,7 @@ pub async fn drag(
         start_y,
     )
     .await?;
+    dispatch.checkpoint()?;
     release_guard.arm(BTN_LEFT);
     notify_pointer_button(
         &proxy,
@@ -804,6 +848,8 @@ pub async fn drag(
     .await?;
     tokio::time::sleep(Duration::from_millis(35)).await;
     session.ensure_valid()?;
+    // Stopping here drops the armed guard, which releases the button.
+    dispatch.checkpoint()?;
     notify_pointer_motion_absolute(&proxy, &session.session_handle, end_stream, end_x, end_y)
         .await?;
     tokio::time::sleep(Duration::from_millis(35)).await;
@@ -818,91 +864,126 @@ pub async fn drag(
     Ok(())
 }
 
-/// Returns false when the caller declines dispatch after portal preparation.
-/// The permit commits once, after the input-lock wait and the portal-owner
-/// check and before the first key press, so cancellation that arrives
-/// during those waits is still observed.
+/// Type the permit's text. The permit commits after the input-lock wait and the
+/// portal-owner check. Between characters, when no key is held, the call can
+/// still stop.
 pub(crate) async fn type_text_with_keysyms(
     session: &PortalKeyboardSession,
-    keysyms: &[i32],
     permit: Permit,
-) -> Result<bool> {
+) -> Result<()> {
+    let keysyms = keysyms_for_text(permit.text())?;
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
     let proxy = remote_desktop_proxy(&session.connection).await?;
-    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard);
-    let mut permit = Some(permit);
-    for keysym in keysyms {
-        session.ensure_valid()?;
-        // Commit once, after validation and before arming the first release.
-        if permit
-            .take()
-            .is_some_and(|permit| permit.commit().is_none())
-        {
-            return Ok(false);
+    session.ensure_valid()?;
+    let dispatch = permit.commit().await?;
+    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, dispatch.scope());
+    for (index, keysym) in keysyms.into_iter().enumerate() {
+        if index > 0 {
+            session.ensure_valid()?;
+            dispatch.checkpoint()?;
         }
-        release_guard.push(PortalKey::Keysym(*keysym));
-        notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_PRESSED).await?;
+        release_guard.push(PortalKey::Keysym(keysym));
+        notify_keyboard_keysym(&proxy, &session.session_handle, keysym, KEY_PRESSED).await?;
         tokio::time::sleep(Duration::from_millis(5)).await;
-        notify_keyboard_keysym(&proxy, &session.session_handle, *keysym, KEY_RELEASED).await?;
+        notify_keyboard_keysym(&proxy, &session.session_handle, keysym, KEY_RELEASED).await?;
         release_guard.pop();
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    Ok(true)
+    Ok(())
+}
+
+/// A key chord that did not complete.
+#[derive(Debug)]
+pub(crate) struct ChordError {
+    pub(crate) error: anyhow::Error,
+    /// Whether the permit had committed, so that some keys may have landed.
+    pub(crate) committed: bool,
 }
 
 /// Press `key` while holding `modifiers`. Keysyms are resolved by the
 /// compositor against the live keymap, so remapped modifiers still act as
 /// the requested modifier; keycodes are physical positions.
-pub async fn press_key_chord(
+/// `on_commit` runs right before the first key is sent.
+pub(crate) async fn press_key_chord(
     session: &PortalKeyboardSession,
     modifiers: &[PortalKey],
     key: PortalKey,
-) -> Result<()> {
-    press_key_chord_if(session, modifiers, key, || true)
+    permit: Permit,
+    on_commit: impl FnOnce(),
+) -> std::result::Result<(), ChordError> {
+    let mut committed = false;
+    let on_commit = || {
+        committed = true;
+        on_commit();
+    };
+    send_key_chord(session, modifiers, key, permit, on_commit)
         .await
-        .map(|_| ())
+        .map_err(|error| ChordError { error, committed })
 }
 
-/// Returns false when the caller declines dispatch after portal preparation.
-pub async fn press_key_chord_if(
+async fn send_key_chord(
     session: &PortalKeyboardSession,
     modifiers: &[PortalKey],
     key: PortalKey,
-    permit_dispatch: impl FnOnce() -> bool,
-) -> Result<bool> {
-    let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
-    session.ensure_valid()?;
-    let proxy = remote_desktop_proxy(&session.connection).await?;
-    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard);
-    let mut permit_dispatch = Some(permit_dispatch);
-    for pressed in modifiers.iter().copied().chain(std::iter::once(key)) {
+    permit: Permit,
+    on_commit: impl FnOnce(),
+) -> Result<()> {
+    let ready = async {
+        let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
         session.ensure_valid()?;
-        // Commit once, after validation and before arming the first release.
-        if permit_dispatch.take().is_some_and(|permit| !permit()) {
-            return Ok(false);
+        let proxy = remote_desktop_proxy(&session.connection).await?;
+        session.ensure_valid()?;
+        Ok::<_, anyhow::Error>((input_guard, proxy))
+    };
+    let (input_guard, proxy) = permit.scope().run(ready).await??;
+    let dispatch = permit.commit().await?;
+    on_commit();
+    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, dispatch.scope());
+    let chord = async {
+        for pressed in modifiers.iter().copied().chain(std::iter::once(key)) {
+            // A slow portal can take the chord past the deadline, which a paste
+            // chord ignores. A cancelled chord completes, within the grace below.
+            dispatch.check_deadline()?;
+            session.ensure_valid()?;
+            release_guard.push(pressed);
+            notify_keyboard_key(&proxy, &session.session_handle, pressed, KEY_PRESSED).await?;
         }
-        release_guard.push(pressed);
-        notify_keyboard_key(&proxy, &session.session_handle, pressed, KEY_PRESSED).await?;
-    }
-    tokio::time::sleep(Duration::from_millis(35)).await;
-    notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED).await?;
-    release_guard.pop();
-    for modifier in modifiers.iter().rev() {
-        notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED).await?;
         release_guard.pop();
+        for modifier in modifiers.iter().rev() {
+            notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
+            release_guard.pop();
+        }
+        Ok(())
+    };
+    // A chord takes well under a second and holds keys throughout, so a stop
+    // interrupts it only when the portal does not answer.
+    tokio::select! {
+        biased;
+        result = chord => result,
+        () = async {
+            dispatch.cancelled().await;
+            tokio::time::sleep(CHORD_STOP_GRACE).await;
+        } => bail!("the call was stopped while the remote desktop portal did not answer a key"),
     }
-    Ok(true)
 }
 
 impl PointerReleaseGuard {
-    fn new(session: &PortalPointerSession, input_guard: OwnedMutexGuard<()>) -> Self {
+    fn new(
+        session: &PortalPointerSession,
+        input_guard: OwnedMutexGuard<()>,
+        scope: CallScope,
+    ) -> Self {
         Self {
             connection: session.connection.clone(),
             session_handle: session.session_handle.clone(),
             button: None,
             input_guard: Some(input_guard),
             valid: Arc::clone(&session.valid),
+            unreleased: Arc::clone(&session.unreleased),
+            scope,
         }
     }
 
@@ -922,41 +1003,39 @@ impl Drop for PointerReleaseGuard {
             return;
         };
         self.valid.store(false, Ordering::Release);
+        let scope = self.scope.clone();
         let connection = self.connection.clone();
         let session_handle = self.session_handle.clone();
+        let unreleased = Arc::clone(&self.unreleased);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
-                    if let Ok(proxy) = pinned_remote_desktop_proxy(&connection).await {
-                        let _ = notify_pointer_button(
-                            &proxy,
-                            &session_handle,
-                            button,
-                            POINTER_BUTTON_RELEASED,
-                        )
-                        .await;
-                    }
-                })
-                .await;
-                let _ = tokio::time::timeout(
-                    RELEASE_TIMEOUT,
-                    close_portal_session(&connection, &session_handle),
-                )
-                .await;
+                let release = async {
+                    let proxy = pinned_remote_desktop_proxy(&connection).await?;
+                    notify_pointer_button(&proxy, &session_handle, button, POINTER_BUTTON_RELEASED)
+                        .await
+                };
+                release_and_close(&connection, &session_handle, &unreleased, release).await;
                 drop(input_guard);
+                drop(scope);
             });
         }
     }
 }
 
 impl KeyboardReleaseGuard {
-    fn new(session: &PortalKeyboardSession, input_guard: OwnedMutexGuard<()>) -> Self {
+    fn new(
+        session: &PortalKeyboardSession,
+        input_guard: OwnedMutexGuard<()>,
+        scope: CallScope,
+    ) -> Self {
         Self {
             connection: session.connection.clone(),
             session_handle: session.session_handle.clone(),
             pressed: Vec::new(),
             input_guard: Some(input_guard),
             valid: Arc::clone(&session.valid),
+            unreleased: Arc::clone(&session.unreleased),
+            scope,
         }
     }
 
@@ -1009,32 +1088,44 @@ impl Drop for KeyboardReleaseGuard {
             return;
         }
         self.valid.store(false, Ordering::Release);
+        let scope = self.scope.clone();
         let connection = self.connection.clone();
         let session_handle = self.session_handle.clone();
         let pressed = std::mem::take(&mut self.pressed);
+        let unreleased = Arc::clone(&self.unreleased);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
-                    if let Ok(proxy) = pinned_remote_desktop_proxy(&connection).await {
-                        for key in pressed.into_iter().rev() {
-                            let _ = notify_keyboard_key(&proxy, &session_handle, key, KEY_RELEASED)
-                                .await;
-                        }
+                let release = async {
+                    let proxy = pinned_remote_desktop_proxy(&connection).await?;
+                    let mut result = Ok(());
+                    for key in pressed.into_iter().rev() {
+                        let released =
+                            notify_keyboard_key(&proxy, &session_handle, key, KEY_RELEASED).await;
+                        result = result.and(released);
                     }
-                })
-                .await;
-                let _ = tokio::time::timeout(
-                    RELEASE_TIMEOUT,
-                    close_portal_session(&connection, &session_handle),
-                )
-                .await;
+                    result
+                };
+                release_and_close(&connection, &session_handle, &unreleased, release).await;
                 drop(input_guard);
+                drop(scope);
             });
         }
     }
 }
 
 impl PortalPointerSession {
+    /// Wait for any release guard to release a button and close an invalid session.
+    pub(crate) async fn wait_for_input_idle(&self) {
+        let _guard = self.input_lock.lock().await;
+    }
+
+    /// What to add to a result once input is idle, if a release went unconfirmed.
+    pub(crate) fn release_warning(&self) -> Option<&'static str> {
+        self.unreleased
+            .load(Ordering::Acquire)
+            .then_some(UNRELEASED_WARNING)
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         self.valid.load(Ordering::Acquire) && self.connection.is_current()
     }
@@ -1104,6 +1195,13 @@ impl PortalKeyboardSession {
     /// Wait for any release guard to release keys and close an invalid session.
     pub(crate) async fn wait_for_input_idle(&self) {
         let _guard = self.input_lock.lock().await;
+    }
+
+    /// What to add to a result once input is idle, if a release went unconfirmed.
+    pub(crate) fn release_warning(&self) -> Option<&'static str> {
+        self.unreleased
+            .load(Ordering::Acquire)
+            .then_some(UNRELEASED_WARNING)
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -2120,17 +2218,45 @@ async fn notify_keyboard_keycode(
     Ok(())
 }
 
-async fn close_portal_session(connection: &PortalConnection, session: &OwnedObjectPath) {
-    if let Ok(proxy) = Proxy::new(
+async fn close_portal_session(
+    connection: &PortalConnection,
+    session: &OwnedObjectPath,
+) -> Result<()> {
+    let proxy = Proxy::new(
         &connection.bus,
         connection.owner.as_str(),
         session.as_str(),
         PORTAL_SESSION_INTERFACE,
     )
-    .await
-    {
-        let _: Result<(), _> = proxy.call("Close", &()).await;
+    .await?;
+    let _: () = proxy
+        .call("Close", &())
+        .await
+        .context("portal Session Close failed")?;
+    Ok(())
+}
+
+/// Release what a stopped or failed call holds, then close its session, which
+/// also ends what the session holds. Each has its own `RELEASE_TIMEOUT`. When
+/// the portal confirms neither, set `unreleased`.
+async fn release_and_close(
+    connection: &PortalConnection,
+    session: &OwnedObjectPath,
+    unreleased: &AtomicBool,
+    release: impl Future<Output = Result<()>>,
+) {
+    let released = tokio::time::timeout(RELEASE_TIMEOUT, release).await;
+    let closed =
+        tokio::time::timeout(RELEASE_TIMEOUT, close_portal_session(connection, session)).await;
+    if matches!(released, Ok(Ok(()))) || matches!(closed, Ok(Ok(()))) {
+        return;
     }
+    unreleased.store(true, Ordering::Release);
+    // The client may have closed stderr, and `eprintln!` would then panic.
+    let _ = writeln!(
+        std::io::stderr(),
+        "[computer-use-linux] Warning: {UNRELEASED_WARNING}."
+    );
 }
 
 fn invalidate_and_close(
@@ -2377,7 +2503,7 @@ fn request_token(prefix: &str) -> String {
 
 #[cfg(test)]
 #[path = "remote_desktop/owner_tests.rs"]
-mod owner_tests;
+pub(crate) mod owner_tests;
 
 #[cfg(test)]
 mod tests {

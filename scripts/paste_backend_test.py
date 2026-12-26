@@ -16,10 +16,12 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -44,10 +46,36 @@ TARGET_WINDOW = 1001
 OTHER_WINDOW = 1002
 OTHER_FIELD = "OTHER_ORIGINAL"
 # Targeted GNOME scenarios whose portal Start grants after moving focus away.
-GRANT_FOCUS_SCENARIOS = ("gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant")
-GNOME_SCENARIOS = ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe") + GRANT_FOCUS_SCENARIOS
+TARGETED_GRANT_SCENARIOS = ("gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant")
+# Calls cancelled while they list the windows to focus their target again after
+# a portal request. The fixture refuses pointer devices, so the click's request
+# fails; the target is focused again then too.
+CANCEL_REFOCUS_CALLS = {
+    "cancel-refocus-paste": ("type_text", {"text": TEST_TEXT}),
+    "gnome-cancel-refocus-type": ("type_text", {"text": TEST_TEXT}),
+    "gnome-cancel-refocus-key": ("press_key", {"key": "Return"}),
+    "gnome-cancel-refocus-click": ("click", {"x": 5, "y": 5}),
+}
+# Calls whose key or button fails while held, and whose release then fails too.
+# "held" scenarios also refuse to close the session, so nothing confirms the
+# release; in "closed" ones the close confirms it.
+FAILED_RELEASE_CALLS = {
+    f"{desktop}{outcome}-{name}": call
+    for outcome in ("held", "closed")
+    for desktop, name, call in (
+        ("", "paste", ("type_text", {"text": TEST_TEXT})),
+        ("gnome-", "chord", ("press_key", {"key": "ctrl+a"})),
+        ("gnome-", "drag", ("drag", {"start_x": 5, "start_y": 5, "end_x": 50, "end_y": 50})),
+    )
+}
+HELD_WARNING = "a key or button may still be held down"
+DRAG_SCENARIOS = ("gnome-held-drag", "gnome-closed-drag")
+GRANT_FOCUS_SCENARIOS = TARGETED_GRANT_SCENARIOS + tuple(CANCEL_REFOCUS_CALLS)
+# Directories that the server may append to its PATH.
+SYSTEM_COMMAND_DIRECTORIES = ("/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin")
+GNOME_SCENARIOS = ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "gnome-late-chord") + tuple(name for name in GRANT_FOCUS_SCENARIOS if name.startswith("gnome-")) + tuple(name for name in FAILED_RELEASE_CALLS if name.startswith("gnome-"))
 # Scenarios that register the constructed window-control service.
-WINDOW_SCENARIOS = ("wtype-after-portal-denial", "targeted-no-screenshot") + GRANT_FOCUS_SCENARIOS
+WINDOW_SCENARIOS = ("wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check") + GRANT_FOCUS_SCENARIOS + DRAG_SCENARIOS
 
 children: list[subprocess.Popen[bytes]] = []
 log_handles: list[Any] = []
@@ -84,7 +112,7 @@ def child_env(root: Path, *, bus_address: str = "", backend_path: str = "") -> d
         "YDOTOOL_SOCKET": str(root / "runtime" / "no-ydotool.sock"),
         "PASTE_FIXTURE_SCENARIO": os.environ.get("PASTE_FIXTURE_SCENARIO", "paste"),
     }
-    if env["PASTE_FIXTURE_SCENARIO"] == "targeted-no-screenshot":
+    if env["PASTE_FIXTURE_SCENARIO"] in ("targeted-no-screenshot", *DRAG_SCENARIOS):
         env["COMPUTER_USE_LINUX_SCREENSHOT_BACKEND"] = "portal"
     if bus_address:
         env["DBUS_SESSION_BUS_ADDRESS"] = bus_address
@@ -99,7 +127,10 @@ def child_env(root: Path, *, bus_address: str = "", backend_path: str = "") -> d
             "PASTE_FIXTURE_ROOT": str(root),
             "PASTE_FIXTURE_RAW_TRACE": str(root / "raw-cli.jsonl"),
         })
-        env.pop("COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD")
+        if env["PASTE_FIXTURE_SCENARIO"] in (*CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS, "gnome-late-chord"):
+            env["COMPUTER_USE_LINUX_FORCE_PORTAL_POINTER"] = "1"
+        else:
+            env.pop("COMPUTER_USE_LINUX_FORCE_PORTAL_KEYBOARD")
         if env["PASTE_FIXTURE_SCENARIO"] in ("gnome-forced-raw", "gnome-cancel-raw-probe"):
             env["COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD"] = "1"
     if env["PASTE_FIXTURE_SCENARIO"] == "wtype-after-portal-denial":
@@ -113,6 +144,14 @@ def child_env(root: Path, *, bus_address: str = "", backend_path: str = "") -> d
     return env
 
 
+def blank_png(width: int, height: int) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    pixels = zlib.compress((b"\0" + b"\x80" * (3 * width)) * height)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+
+
 def atomic_json(path: Path, value: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -122,11 +161,18 @@ def atomic_json(path: Path, value: dict[str, Any]) -> None:
 def private_bus_config(root: Path) -> Path:
     path = root / "config" / "dbus" / "session.conf"
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    services = ""
+    if os.environ.get("PASTE_FIXTURE_SCENARIO") in DRAG_SCENARIOS:
+        # A capture asks the bus to start the portal, which already runs here.
+        (path.parent / f"{PORTAL_SERVICE}.service").write_text(
+            f"[D-BUS Service]\nName={PORTAL_SERVICE}\nExec=/bin/false\n", encoding="utf-8")
+        services = f"<servicedir>{path.parent}</servicedir>"
     path.write_text(
         f"""<busconfig>
   <type>session</type>
   <listen>unix:path={root / 'runtime' / 'bus'}</listen>
   <auth>EXTERNAL</auth>
+  {services}
   <policy context="default">
     <allow send_destination="*"/>
     <allow eavesdrop="true"/>
@@ -218,7 +264,7 @@ def start_child(root: Path, name: str, argv: list[str], env: dict[str, str], **k
         env=env,
         stdin=kwargs.pop("stdin", subprocess.DEVNULL),
         stdout=kwargs.pop("stdout", handle),
-        stderr=kwargs.pop("stderr", subprocess.STDOUT),
+        stderr=kwargs.pop("stderr", handle),
         close_fds=True,
         start_new_session=True,
         **kwargs,
@@ -262,7 +308,7 @@ class FixtureState:
         self.sessions: set[str] = set()
         self.focused_window = (
             OTHER_WINDOW
-            if os.environ.get("PASTE_FIXTURE_SCENARIO") in ("wtype-after-portal-denial", "targeted-no-screenshot")
+            if os.environ.get("PASTE_FIXTURE_SCENARIO") in ("wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check")
             else TARGET_WINDOW
         )
         self.other_field = OTHER_FIELD
@@ -399,6 +445,12 @@ class _SessionObject(dbus.service.Object):
 
     @dbus.service.method(SESSION_IFACE, in_signature="", out_signature="", async_callbacks=("reply", "error"))
     def Close(self, reply: Any, error: Any) -> None:
+        scenario = os.environ.get("PASTE_FIXTURE_SCENARIO", "")
+        if scenario in FAILED_RELEASE_CALLS and "held-" in scenario:
+            self.state.trace.append({"event": "session_close_refused", "path": self.path})
+            self.state.save()
+            error(dbus.exceptions.DBusException("constructed close failure"))
+            return
         def close() -> bool:
             self.state.sessions.discard(self.path)
             self.state.held.clear()
@@ -448,6 +500,12 @@ class _PortalObject(dbus.service.Object):
         request = self._response(sender, options)
         self.state.trace.append({"event": "Screenshot", "parent_window": str(parent_window)})
         self.state.save()
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") in DRAG_SCENARIOS:
+            # A drag maps its points through the size of the last capture.
+            image = self.state.state_path.with_name("capture.png")
+            image.write_bytes(blank_png(200, 100))
+            self._schedule_response(request, dbus.Dictionary({"uri": dbus.String(image.as_uri(), variant_level=1)}, signature="sv"))
+            return dbus.ObjectPath(request)
         self._schedule_response(request, dbus.Dictionary({}, signature="sv"), response_code=1)
         return dbus.ObjectPath(request)
 
@@ -472,11 +530,19 @@ class _PortalObject(dbus.service.Object):
     @dbus.service.method(REMOTE_IFACE, in_signature="oa{sv}", out_signature="o", sender_keyword="sender")
     def SelectDevices(self, session: str, options: dict[str, Any], sender: str) -> dbus.ObjectPath:
         self._validate_session(session)
-        if int(options.get("types", 0)) != 1:
-            raise dbus.exceptions.DBusException("fixture expected keyboard device type 1")
+        types = 2 if os.environ.get("PASTE_FIXTURE_SCENARIO") in DRAG_SCENARIOS else 1
+        if int(options.get("types", 0)) != types:
+            raise dbus.exceptions.DBusException(f"fixture expected device type {types}")
         request = self._response(sender, options)
-        self.state.trace.append({"event": "SelectDevices", "sender": sender, "session": str(session), "types": 1, "request": request})
+        self.state.trace.append({"event": "SelectDevices", "sender": sender, "session": str(session), "types": types, "request": request})
         self.state.save()
+        self._schedule_response(request, dbus.Dictionary({}, signature="sv"))
+        return dbus.ObjectPath(request)
+
+    @dbus.service.method("org.freedesktop.portal.ScreenCast", in_signature="oa{sv}", out_signature="o", sender_keyword="sender")
+    def SelectSources(self, session: str, options: dict[str, Any], sender: str) -> dbus.ObjectPath:
+        self._validate_session(session)
+        request = self._response(sender, options)
         self._schedule_response(request, dbus.Dictionary({}, signature="sv"))
         return dbus.ObjectPath(request)
 
@@ -504,10 +570,24 @@ class _PortalObject(dbus.service.Object):
                 trace_event="StartResponse",
             )
             return dbus.ObjectPath(request)
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") in DRAG_SCENARIOS:
+            stream = dbus.Struct((dbus.UInt32(7), dbus.Dictionary({
+                "position": dbus.Struct((0, 0), signature="ii", variant_level=1),
+                "size": dbus.Struct((200, 100), signature="ii", variant_level=1),
+            }, signature="sv")), signature="ua{sv}")
+            self._schedule_response(request, dbus.Dictionary({
+                "devices": dbus.UInt32(2, variant_level=1),
+                "streams": dbus.Array([stream], signature="(ua{sv})", variant_level=1),
+            }, signature="sv"))
+            return dbus.ObjectPath(request)
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") == "gnome-start-hangs":
+            starts = sum(event["event"] == "Start" for event in self.state.trace)
+            if starts == 1:
+                return dbus.ObjectPath(request)
         self._schedule_response(
             request,
             dbus.Dictionary({"devices": dbus.UInt32(1, variant_level=1)}, signature="sv"),
-            delay_ms=500 if os.environ.get("PASTE_FIXTURE_SCENARIO") == "gnome-cancel-start" else 5,
+            delay_ms={"gnome-cancel-start": 500, "gnome-late-chord": 58_000}.get(os.environ.get("PASTE_FIXTURE_SCENARIO"), 5),
             trace_event="StartResponse" if os.environ.get("PASTE_FIXTURE_SCENARIO") == "gnome-cancel-start" else None,
         )
         return dbus.ObjectPath(request)
@@ -523,11 +603,18 @@ class _PortalObject(dbus.service.Object):
                 return GLib.SOURCE_REMOVE
             GLib.timeout_add(1700, release)
             return
+        if scenario in FAILED_RELEASE_CALLS and int(state) == 0:
+            self.state.trace.append({"event": "release_refused", "code": int(keysym)})
+            self.state.save()
+            error(dbus.exceptions.DBusException("constructed release failure"))
+            return
         self.state.keyboard_event("keysym", int(keysym), int(state))
-        if scenario in ("portal-error", "release-delayed") and int(keysym) == 118 and int(state) == 1:
+        if scenario in FAILED_RELEASE_CALLS and int(keysym) in (97, 118):
+            error(dbus.exceptions.DBusException("constructed failure with keys held"))
+        elif scenario in ("portal-error", "release-delayed") and int(keysym) == 118 and int(state) == 1:
             error(dbus.exceptions.DBusException("constructed failure after paste submission"))
-        elif scenario == "cancel-dispatched" and int(keysym) == 65507 and int(state) == 1:
-            GLib.timeout_add(350, lambda: (reply(), GLib.SOURCE_REMOVE)[1])
+        elif scenario in ("cancel-dispatched", "gnome-late-chord") and int(keysym) == 65507 and int(state) == 1:
+            GLib.timeout_add(2700 if scenario == "gnome-late-chord" else 350, lambda: (reply(), GLib.SOURCE_REMOVE)[1])
         else:
             reply()
 
@@ -536,15 +623,50 @@ class _PortalObject(dbus.service.Object):
         self._validate_session(session)
         self.state.keyboard_event("keycode", int(keycode), int(state))
 
+    @dbus.service.method(REMOTE_IFACE, in_signature="oa{sv}udd", out_signature="")
+    def NotifyPointerMotionAbsolute(self, session: str, options: dict[str, Any], stream: int, x: float, y: float) -> None:
+        self._validate_session(session)
+        self.state.trace.append({"event": "motion", "stream": int(stream), "x": float(x), "y": float(y)})
+        self.state.save()
+        if self.state.held:
+            raise dbus.exceptions.DBusException("constructed failure with the button held")
+
+    @dbus.service.method(REMOTE_IFACE, in_signature="oa{sv}iu", out_signature="")
+    def NotifyPointerButton(self, session: str, options: dict[str, Any], button: int, state: int) -> None:
+        self._validate_session(session)
+        if int(state) == 0:
+            self.state.trace.append({"event": "release_refused", "code": int(button)})
+            self.state.save()
+            raise dbus.exceptions.DBusException("constructed release failure")
+        self.state.held.add(f"button:{int(button)}")
+        self.state.trace.append({"event": "button", "code": int(button), "state": int(state)})
+        self.state.save()
+
 
 class _KlipperObject(dbus.service.Object):
     def __init__(self, bus_name: Any, state: FixtureState) -> None:
         super().__init__(bus_name, KLIPPER_PATH)
         self.state = state
 
-    @dbus.service.method(KLIPPER_IFACE, in_signature="", out_signature="s")
-    def getClipboardContents(self) -> str:
-        return self.state.clipboard_get()
+    @dbus.service.method(KLIPPER_IFACE, in_signature="", out_signature="s", async_callbacks=("reply", "error"))
+    def getClipboardContents(self, reply: Any, error: Any) -> None:
+        value = self.state.clipboard_get()
+        held = any(event["event"] == "clipboard_read_held" for event in self.state.trace)
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") != "targeted-slow-clipboard-check" or value != TEST_TEXT or held:
+            reply(value)
+            return
+
+        # The first read of the text is the check before the paste. The user
+        # changes windows while Klipper takes its time to answer.
+        def change_window() -> bool:
+            self.state.focused_window = OTHER_WINDOW
+            self.state.trace.append({"event": "user_focus_change", "focused_window": OTHER_WINDOW})
+            self.state.save()
+            return GLib.SOURCE_REMOVE
+        self.state.trace.append({"event": "clipboard_read_held"})
+        self.state.save()
+        GLib.timeout_add(200, change_window)
+        GLib.timeout_add(1500, lambda: (reply(value), GLib.SOURCE_REMOVE)[1])
 
     @dbus.service.method(KLIPPER_IFACE, in_signature="s", out_signature="", async_callbacks=("reply", "error"))
     def setClipboardContents(self, text: str, reply: Any, error: Any) -> None:
@@ -610,9 +732,33 @@ class _WindowControlObject(dbus.service.Object):
         return True
 
     @dbus.service.method(WINDOW_SERVICE, in_signature="", out_signature="s")
-    def ListWindows(self) -> str:
+    def GetMonitorLayout(self) -> str:
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") not in DRAG_SCENARIOS:
+            raise dbus.exceptions.DBusException("no layout", name="org.freedesktop.DBus.Error.UnknownMethod")
+        return json.dumps([{"index": 0, "primary": True, "x": 0, "y": 0, "width": 200, "height": 100, "scale": 1.0}])
+
+    @dbus.service.method(WINDOW_SERVICE, in_signature="", out_signature="s", async_callbacks=("reply", "error"))
+    def ListWindows(self, reply: Any, error: Any) -> None:
         self.state.trace.append({"event": "ListWindows", "focused_window": self.state.focused_window})
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") == "targeted-copy-before-paste" and self.state.clipboard == TEST_TEXT:
+            # The user copies while the server checks the focus before its paste.
+            self.state.clipboard = USER_CLIPBOARD
+            self.state.trace.append({"event": "external_clipboard_change", "value": USER_CLIPBOARD})
+        events = [event["event"] for event in self.state.trace]
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") in CANCEL_REFOCUS_CALLS and "CreateSession" in events and "ListWindowsHeld" not in events:
+            # Hold the list so the runner can cancel the call while it waits.
+            def delayed() -> bool:
+                self.state.trace.append({"event": "ListWindowsReply"})
+                self.state.save()
+                reply(self._windows())
+                return GLib.SOURCE_REMOVE
+            self.state.trace.append({"event": "ListWindowsHeld"})
+            GLib.timeout_add(2000, delayed)
+        else:
+            reply(self._windows())
         self.state.save()
+
+    def _windows(self) -> str:
         return json.dumps([
             {"window_id": window, "title": title, "app_id": app_id, "wm_class": None,
              "pid": os.getpid(), "bounds": {"x": 0, "y": 0, "width": 200, "height": 100},
@@ -773,15 +919,18 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
     if not initialized.get("protocolVersion"):
         raise RuntimeError("MCP initialize response omitted protocolVersion")
     client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    if env["PASTE_FIXTURE_SCENARIO"] in ("cancel-prepared", "cancel-dispatched", "gnome-cancel-start", "gnome-cancel-raw-probe", "gnome-cancel-focus-after-grant"):
-        cancel_arguments: dict[str, Any] = {"text": TEST_TEXT}
+    if env["PASTE_FIXTURE_SCENARIO"] in ("cancel-prepared", "cancel-dispatched", "gnome-cancel-start", "gnome-start-hangs", "gnome-cancel-raw-probe", "gnome-cancel-focus-after-grant", *CANCEL_REFOCUS_CALLS):
+        cancel_tool, arguments = CANCEL_REFOCUS_CALLS.get(env["PASTE_FIXTURE_SCENARIO"], ("type_text", {"text": TEST_TEXT}))
+        cancel_arguments: dict[str, Any] = dict(arguments)
         if env["PASTE_FIXTURE_SCENARIO"] in WINDOW_SCENARIOS:
             cancel_arguments["window_id"] = TARGET_WINDOW
-        client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "type_text", "arguments": cancel_arguments}})
+        client.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": cancel_tool, "arguments": cancel_arguments}})
         state_path = root / "fixture-state.json"
         if env["PASTE_FIXTURE_SCENARIO"] == "cancel-prepared":
             wait_until("prepared clipboard", lambda: json.loads(state_path.read_text())["clipboard"] == TEST_TEXT)
-        elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-start":
+        elif env["PASTE_FIXTURE_SCENARIO"] in CANCEL_REFOCUS_CALLS:
+            wait_until("held window list", lambda: any(event["event"] == "ListWindowsHeld" for event in json.loads(state_path.read_text())["trace"]))
+        elif env["PASTE_FIXTURE_SCENARIO"] in ("gnome-cancel-start", "gnome-start-hangs"):
             wait_until("portal Start request", lambda: any(event["event"] == "Start" for event in json.loads(state_path.read_text())["trace"]))
         elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-raw-probe":
             trace_path = root / "raw-cli.jsonl"
@@ -841,7 +990,19 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
                     pass
         else:
             client.receive(3)
-        if env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-start":
+        if env["PASTE_FIXTURE_SCENARIO"] == "gnome-start-hangs":
+            # The first Start never gets its response; the next call must
+            # still get the input queue.
+            queued = client.rpc(4, "tools/call", {"name": "type_text", "arguments": {"text": TEST_TEXT}})
+            assert queued["structuredContent"]["ok"], queued
+        elif env["PASTE_FIXTURE_SCENARIO"] in CANCEL_REFOCUS_CALLS:
+            # This call names no window, so any later activation is the
+            # cancelled call's. Outwait the list and what may follow it.
+            queued = client.rpc(4, "tools/call", {"name": "press_key", "arguments": {"key": "Escape"}})
+            assert queued["structuredContent"]["ok"], queued
+            wait_until("held window list reply", lambda: any(event["event"] == "ListWindowsReply" for event in json.loads(state_path.read_text())["trace"]))
+            time.sleep(1)
+        elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-start":
             # A prompt cancellation response must not conceal a detached
             # input operation that resumes after the delayed portal reply.
             wait_until("delayed portal Start response", lambda: any(event["event"] == "StartResponse" for event in json.loads(state_path.read_text())["trace"]))
@@ -860,6 +1021,17 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
         if "error" in response:
             return {"rpc_error": response["error"]}
         return response.get("result", {})
+    if env["PASTE_FIXTURE_SCENARIO"] == "gnome-late-chord":
+        # The grant leaves 2 of the call's 60 seconds, and Control's reply
+        # takes longer, so the deadline passes before the main key.
+        client.timeout = 75
+        return client.rpc(2, "tools/call", {"name": "press_key", "arguments": {"key": "ctrl+a"}})
+    if env["PASTE_FIXTURE_SCENARIO"] in FAILED_RELEASE_CALLS:
+        if env["PASTE_FIXTURE_SCENARIO"] in DRAG_SCENARIOS:
+            state = client.rpc(3, "tools/call", {"name": "get_app_state", "arguments": {"include_screenshot": True}})
+            assert not state["structuredContent"].get("screenshot_error"), state
+        name, arguments = FAILED_RELEASE_CALLS[env["PASTE_FIXTURE_SCENARIO"]]
+        return client.rpc(2, "tools/call", {"name": name, "arguments": arguments})
     arguments: dict[str, Any] = {"text": TEST_TEXT}
     if env["PASTE_FIXTURE_SCENARIO"] in WINDOW_SCENARIOS:
         arguments["window_id"] = TARGET_WINDOW
@@ -944,21 +1116,30 @@ def run(binary: Path, evidence_path: Path | None) -> int:
     if scenario in GRANT_FOCUS_SCENARIOS:
         report["claim_scope"] = "constructed GNOME-style portal grant with a dialog focus change and window-control DBus; no compositor qualification"
         report["expected"].update({"focused_window": TARGET_WINDOW, "other_field": OTHER_FIELD})
-    if scenario in ("gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "gnome-cancel-focus-after-grant"):
+    if scenario in CANCEL_REFOCUS_CALLS:
+        report["expected"].update({"focused_window": OTHER_WINDOW, "field": INITIAL_FIELD})
+    if scenario in ("gnome-forced-raw", "gnome-late-chord", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "gnome-cancel-focus-after-grant"):
         report["expected"]["field"] = INITIAL_FIELD
+    if scenario in FAILED_RELEASE_CALLS:
+        held = {"paste": ["keysym:118", "keysym:65507"], "chord": ["keysym:65507"], "drag": ["button:272"]}[scenario.rsplit("-", 1)[1]]
+        report["expected"]["held_keys"] = held if "held-" in scenario else []
+        if not scenario.endswith("paste"):
+            report["expected"]["field"] = INITIAL_FIELD
     if scenario in ("cancel-prepared", "write-error"):
         report["expected"]["field"] = INITIAL_FIELD
-    if scenario == "clipboard-changed":
+    if scenario in ("clipboard-changed", "targeted-copy-before-paste"):
         report["expected"]["clipboard"] = USER_CLIPBOARD
+    if scenario == "targeted-copy-before-paste":
+        report["expected"]["field"] = INITIAL_FIELD
+    if scenario == "targeted-slow-clipboard-check":
+        report["expected"].update({"field": INITIAL_FIELD, "focused_window": OTHER_WINDOW, "other_field": OTHER_FIELD})
     status = 1
     try:
         if scenario == "gnome-no-literal-backend":
             # Check the private child's PATH plus directories the server may
-            # append. Refuse to start if a wtype file is visible; callers can
-            # hide it in the disposable mount namespace before rerunning.
+            # append. mask_system_wtype hid any wtype that the host has.
             wtype_paths = [root / "bin" / "wtype"] + [
-                Path(directory) / "wtype"
-                for directory in ("/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin")
+                Path(directory) / "wtype" for directory in SYSTEM_COMMAND_DIRECTORIES
             ]
             report["unavailable_literal_backends"] = {
                 "portal": "service omitted on private bus with no activation directories",
@@ -966,7 +1147,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                 "raw_identity_channel": "none; fixture exposes only its recording datagram socket",
             }
             if any(path.is_file() for path in wtype_paths):
-                raise RuntimeError("hide wtype in the disposable namespace before this scenario")
+                raise RuntimeError("wtype is still visible in the disposable namespace")
         bus = start_child(root, "dbus-daemon", ["/usr/bin/dbus-daemon", "--nofork", f"--config-file={bus_conf}"], clean)
         wait_until("private D-Bus socket", lambda: (root / "runtime" / "bus").is_socket())
 
@@ -1032,6 +1213,12 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                 failures.append({"field": "incidental screenshot requests", "expected": [], "observed": requests})
             if result.get("structuredContent", {}).get("ok") is not True:
                 failures.append({"field": "MCP targeted typing ok", "expected": True, "observed": result})
+        if scenario in ("targeted-copy-before-paste", "targeted-slow-clipboard-check"):
+            action = result.get("structuredContent", {})
+            if any(event["event"] == "key" for event in observed["trace"]):
+                failures.append({"field": "keyboard dispatch", "expected": "none after a failed clipboard check", "observed": observed["trace"]})
+            if action.get("ok") is not False or "No input was sent" not in str(action.get("message")):
+                failures.append({"field": "MCP refusal", "expected": "No input was sent", "observed": result})
         if scenario in ("cancel-prepared", "write-error", "portal-error", "release-delayed"):
             if scenario in ("cancel-prepared", "write-error") and any(event["event"] == "key" for event in observed["trace"]):
                 failures.append({"field": "keyboard dispatch", "expected": "none after cancellation", "observed": "key events"})
@@ -1065,6 +1252,27 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                 failures.append({"field": "target verification after denied portal", "expected": "target activated and freshly queried before and after portal focus change", "observed": trace})
             if any(event["event"] in ("key", "literal_keysym", "semantic_paste", "clipboard_set") for event in trace):
                 failures.append({"field": "denied portal dispatch", "expected": "only one wtype submission", "observed": trace})
+        if scenario in CANCEL_REFOCUS_CALLS:
+            events = [event["event"] for event in observed["trace"]]
+            held = events.index("ListWindowsHeld")
+            replied = events.index("ListWindowsReply")
+            if "ActivateWindow" in events[held:]:
+                failures.append({"field": "window activation after cancellation", "expected": "none", "observed": observed["trace"][held:]})
+            if "key" in events[:held] or "key" not in events[held:replied]:
+                failures.append({"field": "next call's key", "expected": "sent before the held window list is answered", "observed": observed["trace"]})
+            if len([event for event in observed["trace"] if event["event"] == "key" and event["state"] == 1]) != 1:
+                failures.append({"field": "key presses", "expected": "only the next call's", "observed": observed["trace"]})
+        if scenario in FAILED_RELEASE_CALLS:
+            expected = 1 if "held-" in scenario else 0
+            message = str(result.get("structuredContent", {}).get("message"))
+            stderr = (root / "logs" / "mcp-server.log").read_text()
+            if result.get("structuredContent", {}).get("ok") is not False:
+                failures.append({"field": "MCP ok after a failed release", "expected": False, "observed": result})
+            if (message.count(HELD_WARNING), stderr.count(HELD_WARNING)) != (expected, expected):
+                failures.append({"field": "held-key warnings in the result and on stderr", "expected": expected, "observed": {"message": message, "stderr": stderr}})
+            closes = [event["event"] for event in observed["trace"] if event["event"].startswith("session_close")]
+            if closes != ["session_close_refused" if expected else "session_close"] or not any(event["event"] == "release_refused" for event in observed["trace"]):
+                failures.append({"field": "release and close attempts", "expected": "refused releases, then one close", "observed": observed["trace"]})
         if scenario in GNOME_SCENARIOS:
             if scenario in ("gnome-portal-with-raw", "gnome-forced-raw") and not result.get("structuredContent", {}).get("ok"):
                 failures.append({"field": "MCP ok", "expected": True, "observed": result})
@@ -1087,6 +1295,15 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                     failures.append({"field": "MCP ok after cancellation", "expected": False, "observed": True})
                 if raw_dispatch or observed["raw_datagrams"] or any(event["event"] in ("key", "literal_keysym") for event in observed["trace"]):
                     failures.append({"field": "cancelled Start dispatch", "expected": "no keyboard or raw input",
+                                     "observed": {"portal_trace": observed["trace"], "raw_dispatch": raw_dispatch, "datagrams": observed["raw_datagrams"]}})
+            elif scenario == "gnome-late-chord":
+                pressed = [event["code"] for event in observed["trace"] if event["event"] == "key" and event["state"] == 1]
+                if result.get("structuredContent", {}).get("ok") is not False or pressed != [65507] or str(result).count("input may be partial") != 2:
+                    failures.append({"field": "keys pressed by a chord that passed its deadline", "expected": "Control only, and a failed call",
+                                     "observed": {"pressed": pressed, "result": result}})
+            elif scenario == "gnome-start-hangs":
+                if raw_dispatch or observed["raw_datagrams"] or "".join(event["text"] for event in observed["trace"] if event["event"] == "literal_keysym") != TEST_TEXT:
+                    failures.append({"field": "cancelled Start dispatch", "expected": "only the next call's text",
                                      "observed": {"portal_trace": observed["trace"], "raw_dispatch": raw_dispatch, "datagrams": observed["raw_datagrams"]}})
             elif scenario == "gnome-cancel-raw-probe":
                 if result.get("structuredContent", {}).get("ok") is not False:
@@ -1153,11 +1370,26 @@ def run(binary: Path, evidence_path: Path | None) -> int:
     return status
 
 
+def mask_system_wtype() -> None:
+    """Run this scenario again where every wtype of the host is /dev/null."""
+    visible = {
+        str((Path(directory) / "wtype").resolve())
+        for directory in SYSTEM_COMMAND_DIRECTORIES
+        if (Path(directory) / "wtype").is_file()
+    }
+    if visible:
+        masks = [part for path in sorted(visible) for part in ("--ro-bind", "/dev/null", path)]
+        os.execv("/usr/bin/bwrap", [
+            "bwrap", "--dev-bind", "/", "/", *masks, "--die-with-parent", "--",
+            sys.executable, *(["-I"] if sys.flags.isolated else []), *sys.argv,
+        ])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="path to computer-use-linux MCP binary")
     parser.add_argument("--save-evidence", type=Path, help="optional path for synthetic-only JSON result")
-    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant"), default="paste")
+    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
     parser.add_argument("--backend", nargs=2, metavar=("STATE", "READY"), help=argparse.SUPPRESS)
     parser.add_argument("--inspect", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -1170,6 +1402,8 @@ def main() -> int:
         return 0
     if args.binary is None:
         parser.error("--binary is required")
+    if args.scenario == "gnome-no-literal-backend":
+        mask_system_wtype()
     os.environ["PASTE_FIXTURE_SCENARIO"] = args.scenario
     binary = args.binary.expanduser().resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):

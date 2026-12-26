@@ -8,8 +8,8 @@ export interface GeneratedMcpToolDefinition {
 }
 
 export const GENERATED_SERVER_VERSION = "0.7.10";
-export const GENERATED_TOOL_CATALOG_HASH = "239e20f8ea2b87d0c8d2c99f4ce8db6697cbcfc41b6fc8687d4fea91a92dc186";
-export const GENERATED_SHELL_TOOL_CATALOG_HASH = "4b65b854f891d3ded553648b4f4d6bb73f5c29f6960a01e725db3a8db6010deb";
+export const GENERATED_TOOL_CATALOG_HASH = "6167fc72073e25bc344f6288a7f8cb48794794577e37e0142582c484c6c92268";
+export const GENERATED_SHELL_TOOL_CATALOG_HASH = "58af38341617d2c636f51d3936dbd4ddd338f3422949cbc85f279cc99876880d";
 export const GENERATED_MCP_TOOLS =
 [
   {
@@ -1130,7 +1130,7 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Set the value of a settable accessibility element selected by index, identifier, or semantic selector.",
+    "description": "Set the value (maximum 65536 UTF-8 bytes) of a settable accessibility element selected by index, identifier, or semantic selector.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
@@ -1186,6 +1186,7 @@ export const GENERATED_MCP_TOOLS =
           ]
         },
         "value": {
+          "description": "At most 65536 UTF-8 bytes.",
           "type": "string"
         }
       },
@@ -1231,7 +1232,7 @@ export const GENERATED_MCP_TOOLS =
       "openWorldHint": true,
       "readOnlyHint": false
     },
-    "description": "Type literal text (maximum 1000 Unicode characters / 4000 UTF-8 bytes), optionally after focusing a target. Execution has a 60-second deadline plus bounded cleanup. Failures may leave a typed prefix; inspect before retrying.",
+    "description": "Type literal text (maximum 1000 Unicode characters / 4000 UTF-8 bytes), optionally after focusing a target. The call has a 60-second deadline, including the wait for earlier input, plus bounded cleanup. Failures may leave a typed prefix; inspect before retrying.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

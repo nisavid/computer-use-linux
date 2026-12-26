@@ -486,7 +486,7 @@ fn gdbus_introspect_contains(
 }
 
 fn run_probe_command(mut command: Command) -> ProbeCheck {
-    match command.output() {
+    match crate::command_runner::output_blocking(&mut command, "run a GNOME probe") {
         Ok(output) if output.status.success() => ProbeCheck {
             ok: true,
             detail: String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -501,7 +501,7 @@ fn run_probe_command(mut command: Command) -> ProbeCheck {
         }
         Err(error) => ProbeCheck {
             ok: false,
-            detail: error.to_string(),
+            detail: format!("{error:#}"),
         },
     }
 }

@@ -38,11 +38,14 @@ The scenarios that cover the fork's literal-input guarantees are:
 - `gnome-portal-with-raw`: a GNOME session types through portal keysyms even
   when a raw ydotool backend is available.
 - `gnome-no-literal-backend`: with no portal or wtype, `type_text` refuses and
-  sends no raw input.
+  sends no raw input. When the host has wtype installed, the fixture runs
+  itself again in a nested Bubblewrap namespace that hides it.
 - `gnome-forced-raw`: `COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1` still sends
   one raw typing command.
 - `gnome-cancel-start` and `gnome-cancel-raw-probe`: cancellation during the
   portal `Start` or the raw capability probe sends no input.
+- `gnome-start-hangs`: cancelling a call whose portal `Start` is never answered
+  sends no text, and the next call still gets the input queue.
 - `wtype-after-portal-denial`: after a denied portal request moves focus, the
   target window is focused and verified again before wtype runs.
 - `gnome-portal-focus-after-grant`: after a granted portal request moves
@@ -50,10 +53,30 @@ The scenarios that cover the fork's literal-input guarantees are:
   keysym, and the text lands only in the target.
 - `gnome-cancel-focus-after-grant`: cancellation while that check is in
   progress sends no keysyms.
+- `cancel-refocus-paste`, `gnome-cancel-refocus-type`,
+  `gnome-cancel-refocus-key`, and `gnome-cancel-refocus-click`: a call
+  cancelled while it lists the windows for that check activates no window, and
+  the next call sends its key before the list is answered.
+- `gnome-late-chord`: a chord whose modifier the portal acknowledges only after
+  the call's deadline presses no further key and releases the modifier. It
+  takes about a minute.
+- `held-paste`, `gnome-held-chord`, and `gnome-held-drag`: a KDE paste, a key
+  chord, and a drag fail with a key or button held, and the portal refuses
+  both the release and the session close. The result and stderr each warn once
+  that a key or button may still be held down. In `closed-paste`,
+  `gnome-closed-chord`, and `gnome-closed-drag` the close works, and neither
+  warns.
 - `release-delayed`: clipboard restoration waits for the paste chord's
   release task to end; here the task's 1-second key-release bound leaves
   Control's release unsent, and the fake portal's session close releases
   Control before restoration.
+- `targeted-copy-before-paste`: another application copies while the server checks
+  the target's focus, after the clipboard write. The paste is refused with no key
+  sent, and the newer copy stays on the clipboard.
+- `targeted-slow-clipboard-check`: Klipper takes 1.5 seconds to answer the
+  clipboard check before the paste, and the user changes windows meanwhile. The
+  paste is refused with no key sent, the other window's field stays as it was,
+  and the previous clipboard is restored.
 - `paste`, `clipboard-changed`, `write-error`, `portal-error`,
   `cancel-prepared`, `cancel-dispatched`, and `targeted-no-screenshot`: KDE
   paste, cleanup, and targeted input without screenshots.
@@ -87,6 +110,9 @@ returned, which must be refused without element indices, and `snapshot_id`:
 an index or selector naming a replaced snapshot must be refused by every
 element tool before any input or window raise, including an earlier result
 that finished first once a later-started `get_app_state` commits, while the
-current id, no id, and an `element_identifier` still act. The fork's AT-SPI bus
+current id, no id, and an `element_identifier` still act. In
+`unanswered-change`, an application never answers an action, a click, or a
+`set_value`: cancelling that call must let the queued one run, and nothing may
+be repeated. The fork's AT-SPI bus
 connection can time out before the owner lookup's own deadline, so
 `owner-timeout` accepts either bound as long as the action refuses.

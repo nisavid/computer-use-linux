@@ -265,7 +265,7 @@ fn lua_focus_dispatch(address: &str) -> String {
     format!("hl.dsp.focus({{ window = \"{address}\" }})")
 }
 
-fn hyprctl_output(args: &[&str]) -> std::io::Result<std::process::Output> {
+fn hyprctl_output(args: &[&str]) -> Result<std::process::Output> {
     let mut command = StdCommand::new("hyprctl");
     let has_signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
         .ok()
@@ -275,7 +275,8 @@ fn hyprctl_output(args: &[&str]) -> std::io::Result<std::process::Output> {
             command.args(["-i", &signature]);
         }
     }
-    command.args(args).output()
+    command.args(args);
+    crate::command_runner::output_blocking(&mut command, "run hyprctl")
 }
 
 async fn hyprctl_output_async(args: &[&str]) -> Result<std::process::Output> {

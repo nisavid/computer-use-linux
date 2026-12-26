@@ -63,7 +63,7 @@ pub(crate) async fn connect() -> Result<BoundedConnection> {
 }
 
 /// Mutations retain the baseline completion semantics: connection and address
-/// discovery are bounded, while the actual mutation may complete in its own time.
+/// discovery are bounded, while the call's deadline bounds the mutation itself.
 pub(crate) async fn connect_for_mutation() -> Result<BoundedConnection> {
     connect_with_method_timeout(None).await
 }

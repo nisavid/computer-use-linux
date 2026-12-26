@@ -8,6 +8,7 @@ pub use registry::{
     COSMIC_WAYLAND_BACKEND, GNOME_SHELL_EXTENSION_BACKEND, GNOME_SHELL_INTROSPECT_BACKEND,
     HYPRLAND_BACKEND, I3_BACKEND, KWIN_BACKEND, NIRI_BACKEND, WINDOW_PERMISSION_HINT, X11_BACKEND,
 };
+pub(crate) use target::refresh_window_focus;
 #[allow(unused_imports)]
 pub use target::{
     focus_window_target, focused_window, list_windows, resolve_window_target,

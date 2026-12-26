@@ -1046,17 +1046,16 @@ fn gdbus_introspect_contains(
     interface: &str,
     member: &str,
 ) -> ProbeCheck {
-    match std::process::Command::new("gdbus")
-        .args([
-            "introspect",
-            "--session",
-            "--dest",
-            destination,
-            "--object-path",
-            object_path,
-        ])
-        .output()
-    {
+    let mut command = std::process::Command::new("gdbus");
+    command.args([
+        "introspect",
+        "--session",
+        "--dest",
+        destination,
+        "--object-path",
+        object_path,
+    ]);
+    match crate::command_runner::output_blocking(&mut command, "run gdbus introspect") {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let needle = format!("{interface}.{member}");
@@ -1080,7 +1079,7 @@ fn gdbus_introspect_contains(
         }
         Err(error) => ProbeCheck {
             ok: false,
-            detail: error.to_string(),
+            detail: format!("{error:#}"),
         },
     }
 }
