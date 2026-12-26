@@ -32,13 +32,13 @@ async fn type_text_with_keysyms(
         Err(error) => Err(error),
     }
 }
-const SESSION: &str = "/org/freedesktop/portal/desktop/session/test/session";
-struct TestBus {
+pub(super) const SESSION: &str = "/org/freedesktop/portal/desktop/session/test/session";
+pub(super) struct TestBus {
     child: Child,
     address: String,
 }
 impl TestBus {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let mut child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -61,7 +61,7 @@ impl TestBus {
             address: address.trim().to_owned(),
         }
     }
-    async fn connect(&self) -> Connection {
+    pub(super) async fn connect(&self) -> Connection {
         zbus::connection::Builder::address(self.address.as_str())
             .method_timeout(Duration::from_secs(3))
             .build()
@@ -171,7 +171,7 @@ impl Drop for Portal {
         self.task.abort();
     }
 }
-fn keyboard(connection: &PortalConnection) -> PortalKeyboardSession {
+pub(super) fn keyboard(connection: &PortalConnection) -> PortalKeyboardSession {
     PortalKeyboardSession {
         connection: connection.clone(),
         session_handle: OwnedObjectPath::try_from(SESSION).unwrap(),
@@ -191,7 +191,7 @@ pub(crate) async fn busy_keyboard() -> (impl Sized, PortalKeyboardSession) {
     let input = Arc::clone(&session.input_lock).lock_owned().await;
     ((input, portal, bus), session)
 }
-fn pointer(connection: &PortalConnection) -> PortalPointerSession {
+pub(super) fn pointer(connection: &PortalConnection) -> PortalPointerSession {
     PortalPointerSession {
         connection: connection.clone(),
         session_handle: OwnedObjectPath::try_from(SESSION).unwrap(),
@@ -249,6 +249,7 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
             &keyboard,
             &[PortalKey::Keycode(29)],
             PortalKey::Keycode(30),
+            false,
             permit(),
             || {},
         )
@@ -478,14 +479,13 @@ async fn portal_owner_cleanup_guards_keep_the_original_destination() {
             Arc::clone(&keyboard.input_lock).lock_owned().await,
             scope(),
         );
-        keys.push(PortalKey::Keysym(97));
-        keys.push(PortalKey::Keycode(29));
+        keys.held = vec![PortalKey::Keysym(97), PortalKey::Keycode(29)];
         let mut button = PointerReleaseGuard::new(
             &pointer,
             Arc::clone(&pointer.input_lock).lock_owned().await,
             scope(),
         );
-        button.arm(BTN_LEFT);
+        button.button = Some(BTN_LEFT);
         let cleanup =
             PortalSessionCleanup::new(connection.clone(), keyboard.session_handle.clone());
         original

@@ -179,7 +179,15 @@ impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let seconds = INPUT_CALL_TIMEOUT.as_secs();
         let what = match &self.reason {
-            StopReason::Target(message) => return write!(f, "{message} No input was sent."),
+            StopReason::Target(message) if self.sent == Sent::Nothing => {
+                return write!(f, "{message} No input was sent.")
+            }
+            StopReason::Target(message) => {
+                return write!(
+                    f,
+                    "{message} The shortcut was not sent, only its modifiers."
+                )
+            }
             StopReason::Cancelled if self.sent == Sent::Nothing => {
                 return f.write_str(INPUT_CANCELLED)
             }
@@ -204,6 +212,16 @@ impl fmt::Display for Stopped {
 }
 
 impl std::error::Error for Stopped {}
+
+impl Stopped {
+    /// Refuse a call that has sent nothing yet. `message` is a sentence.
+    pub(crate) fn refused(message: &str) -> Self {
+        Self {
+            reason: StopReason::Target(message.to_string()),
+            sent: Sent::Nothing,
+        }
+    }
+}
 
 impl From<Stopped> for String {
     fn from(stopped: Stopped) -> Self {
@@ -424,6 +442,21 @@ impl Dispatch {
             reason: StopReason::Deadline,
             sent: Sent::Partly,
         })
+    }
+
+    /// Check the target again between a shortcut's modifiers and its key. The
+    /// deadline does not cut this, so `limit` bounds it.
+    pub(crate) async fn recheck_target(&self, limit: Duration) -> Result<(), Stopped> {
+        let Target::Checked(check) = &self.permit.target else {
+            return Ok(());
+        };
+        let checked = tokio::time::timeout(limit, check()).await;
+        checked
+            .unwrap_or_else(|_| Err("The target could not be checked again in time.".to_string()))
+            .map_err(|message| Stopped {
+                reason: StopReason::Target(message),
+                sent: Sent::Partly,
+            })
     }
 
     /// Wait for the application's answer to a change, unless the call stops

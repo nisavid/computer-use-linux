@@ -34,13 +34,17 @@ The fork carries these runtime behavior changes:
   slow portal the call can take longer than its 60 seconds and the cleanup.
   Each key press or release has 3 seconds to be answered; one that is not ends
   the paste with an error. A chord that completes
-  frees the input lock after its keys' releases are confirmed. A chord that fails or is
-  dropped with keys held frees it when its release task ends. The task tries
-  to send the held keys' releases in turn within one shared 1-second bound,
-  so some or all may go unsent, and then tries for 1 second to close the
-  portal session, which also ends what the session holds. If the portal
-  confirms neither step, restoration can run while a key is still held; the
-  result then carries a warning, and a line on stderr says so. The wait for
+  frees the input lock after its keys' releases are answered. A chord that fails,
+  is dropped with keys held, or was answered late frees it when its release task
+  ends. The task sends every release that is still owed, each with an equal share
+  of one 1-second bound, and then tries for 1 second to close the portal session.
+  If an event or the close was not answered, restoration can run while a key is
+  still held; the result then carries a warning, and a line on stderr says so.
+  An answered close alone is no proof. All portal sessions on KDE share one input
+  device, so a close releases what is held only if no other session is open, and
+  the server cannot see other applications' sessions. No warning follows a press
+  that the portal refused because sharing had already ended, unless it had
+  accepted an earlier key that was still held. The wait for
   the lock is bounded: if it times out, cleanup invalidates the portal session and goes on
   without waiting for it to close. Cleanup bounds the Klipper read and the
   restoring write at 3 seconds each, so a slow read cannot spend the write's
@@ -53,6 +57,29 @@ The fork carries these runtime behavior changes:
   reports that no input was sent), so an ignored empty clipboard write cannot
   paste the previous clipboard. The constructed public-MCP regression is
   `scripts/kde_paste_cancellation_test.py`.
+- xdg-desktop-portal handles one client's calls on several threads, so an event
+  that is sent before the previous one was answered can overtake it, and a
+  release that overtakes its press leaves the key down. A portal chord and typed
+  text therefore wait for each reply before the next event, with one exception.
+  A held key repeats, so the main key's release is sent at most 200 milliseconds
+  after its press, answered or not. If the press was still unanswered, the
+  release is sent again once both have been answered. Without a reply to a
+  modifier's press, the main key is not pressed. A paste checks the focus and the
+  clipboard again between the modifier's reply and the main key. If a reply took
+  more than 200 milliseconds, the call ends with an error, because keys may have
+  repeated, and its session is closed.
+- xdg-desktop-portal also answers for a key before its backend has handled it. On
+  KDE, a portal chord or typed text therefore asks the backend itself for a
+  property (`src/remote_desktop/kde_backend.rs`), because the backend handles
+  calls in order. It asks once before the last focus check, and refuses the input
+  if no answer comes within half a second. It asks again after the last release.
+  Without an answer then, the call ends with an error and the held-key warning. A
+  backend that has left the bus holds nothing, because KWin releases its keys. An
+  `UnknownProperty` error from the backend counts as an answer; an
+  `UnknownInterface` error to the first question turns the check off for that
+  call. This uses an interface that is internal to KDE's portal and shows that the
+  backend handled the keys, not that KWin did. Clicks and drags do not use it, and
+  other desktops have no such check, so a frozen backend goes unnoticed there.
 - Literal `type_text` never falls back to raw typing on its own: the xdotool
   and wtype fallback routes refuse, with no layout-safe route it refuses
   before input, and raw ydotool literal typing runs only under

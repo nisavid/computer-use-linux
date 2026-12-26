@@ -69,11 +69,18 @@ const SINKS: &[Sink] = &[
     (
         "notify_keyboard_",
         &[
-            ("src/remote_desktop.rs::type_text_with_keysyms", Gated),
-            ("src/remote_desktop.rs::send_key_chord", Gated),
+            ("src/remote_desktop.rs::send", Gated),
+            ("src/remote_desktop.rs::tap", Gated),
             ("src/remote_desktop.rs::notify_keyboard_key", Gated),
             // Releases held keys.
             ("src/remote_desktop.rs::drop", Cleanup),
+        ],
+    ),
+    (
+        "release_guard.tap(",
+        &[
+            ("src/remote_desktop.rs::type_keysyms", Gated),
+            ("src/remote_desktop.rs::send_key_chord", Gated),
         ],
     ),
     (
@@ -106,6 +113,7 @@ const SINKS: &[Sink] = &[
             ("src/remote_desktop.rs::click", Gated),
             ("src/remote_desktop.rs::scroll", Gated),
             ("src/remote_desktop.rs::drag_between", Gated),
+            ("src/remote_desktop.rs::press", Gated),
             // Releases a held button.
             ("src/remote_desktop.rs::drop", Cleanup),
         ],
