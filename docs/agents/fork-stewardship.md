@@ -81,12 +81,13 @@ The fork carries these runtime behavior changes:
   signal after closed stdin does not cut cleanup short. A second signal ends
   it at once, which can leave a key or button held down or the pasted text on
   the clipboard. For the clipboard, one stderr line says that the previous
-  contents were not restored. Many clients close stdin, send SIGTERM a few seconds later, and
-  SIGKILL soon after, so the full wait helps only where the client allows it.
-  The exit kills helpers that run through `src/command_runner.rs`, including the
-  command that `run_shell` is running, but not what such a command put in a
-  process group of its own. `tests/server_exit.rs` and
-  `scripts/kde_paste_cancellation_test.py` cover the exit.
+  contents were not restored. Many clients close stdin, send SIGTERM a few
+  seconds later, and SIGKILL soon after, so the full wait helps only where the
+  client allows it. The exit kills helpers that run through
+  `src/command_runner.rs`, including the command that `run_shell` is running,
+  but not what such a command put in a process group of its own.
+  `tests/server_exit.rs` and `scripts/kde_paste_cancellation_test.py` cover the
+  exit.
 - Input and window geometry, absolute pointer setup and drag use cached
   dimensions only (no screenshots), from an earlier explicit capture. Without
   them, optional feedback is omitted, the uinput absolute pointer is not
