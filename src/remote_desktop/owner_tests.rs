@@ -61,6 +61,11 @@ impl TestBus {
             address: address.trim().to_owned(),
         }
     }
+    /// Stop the bus with `SIGSTOP`, or let it go on with `SIGCONT`.
+    pub(super) fn signal(&self, signal: i32) {
+        let pid = i32::try_from(self.child.id()).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
     pub(super) async fn connect(&self) -> Connection {
         zbus::connection::Builder::address(self.address.as_str())
             .method_timeout(Duration::from_secs(3))
@@ -202,7 +207,7 @@ pub(super) fn pointer(connection: &PortalConnection) -> PortalPointerSession {
         unreleased: Arc::default(),
     }
 }
-async fn wait_until(mut condition: impl FnMut() -> bool) {
+pub(super) async fn wait_until(mut condition: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while !condition() {
             tokio::task::yield_now().await;
@@ -270,9 +275,9 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
             .await
             .unwrap();
         wait_until(|| !cached_keyboard.is_valid() && !cached_pointer.is_valid()).await;
-        assert!(type_text_with_keysyms(&cached_keyboard, &[98], || true)
+        assert!(!type_text_with_keysyms(&cached_keyboard, &[98], || true)
             .await
-            .is_err());
+            .unwrap());
         assert!(
             scroll(&cached_pointer, None, ScrollDirection::Down, 1, permit())
                 .await
@@ -326,9 +331,9 @@ async fn portal_owner_live_check_rejects_takeover_before_monitor_runs() {
         .await
         .unwrap();
     assert!(session.is_valid());
-    assert!(type_text_with_keysyms(&session, &[97], || true)
+    assert!(!type_text_with_keysyms(&session, &[97], || true)
         .await
-        .is_err());
+        .unwrap());
     assert!(!session.is_valid());
     assert!(replacement.calls().is_empty());
 }
@@ -355,9 +360,9 @@ async fn portal_owner_release_and_reacquire_never_revives_a_session() {
         .unwrap();
     wait_until(|| !session.is_valid()).await;
     assert!(connection.ensure_current().await.is_err());
-    assert!(type_text_with_keysyms(&session, &[97], || true)
+    assert!(!type_text_with_keysyms(&session, &[97], || true)
         .await
-        .is_err());
+        .unwrap());
     assert!(original.calls().is_empty());
     let fresh = PortalConnection::new(bus.connect().await).await.unwrap();
     assert!(type_text_with_keysyms(&keyboard(&fresh), &[97], || true)

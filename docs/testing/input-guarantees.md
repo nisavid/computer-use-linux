@@ -69,7 +69,14 @@ The scenarios that cover the fork's literal-input guarantees are:
 - `backend-frozen` and `backend-freezes`: KDE's portal backend does not answer the
   server's question before the first key, or the one after the last release, while
   the portal answers every key. The first paste is refused with no key sent. The
-  second one fails with the warning. In `paste`, the backend answers both.
+  second one fails with the warning. In `paste`, the backend answers both. In the
+  KDE scenarios not named here or next, no KDE backend runs, as when another one
+  serves the portal.
+- `backend-restarts`: that backend restarts between two pastes. The portal still
+  accepts keys for the first session and drops them. The second paste uses a new
+  session and lands.
+- `gnome-slow-type`: the portal answers the first typed character a second late.
+  The error says that all of the text was sent and to inspect before retrying.
 - `held-paste`, `gnome-held-chord`, and `gnome-held-drag`: a KDE paste, a key
   chord, and a drag fail with a key or button held, and the portal refuses
   both the release and the session close. The result and stderr each warn once

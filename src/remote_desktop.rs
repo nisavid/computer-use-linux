@@ -5,7 +5,7 @@ use crate::{
     diagnostics::hydrate_session_bus_env,
     input_gate::{CallScope, Dispatch, Permit, Stopped},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use kde_backend::{Answer, KdeBackend};
 use std::{
@@ -62,6 +62,10 @@ const DEVICE_POINTER: u32 = 2;
 const SOURCE_MONITOR: u32 = 1;
 const CURSOR_MODE_HIDDEN: u32 = 1;
 
+const PORTAL_CHANGED: &str =
+    "the XDG desktop portal or its KDE backend changed; create a new session";
+const SESSION_ENDED: &str = "The remote desktop portal session has ended.";
+
 const KEY_RELEASED: u32 = 0;
 const KEY_PRESSED: u32 = 1;
 
@@ -85,9 +89,11 @@ struct PortalConnection {
     bus: Connection,
     owner: OwnedUniqueName,
     current: Arc<AtomicBool>,
-    /// Whether KDE's portal backend handles the input. It can also run on other
+    /// Whether this is a KDE desktop. KDE's portal backend can also run on other
     /// desktops, such as for file dialogs.
     kde: bool,
+    /// The KDE portal backend that the session depends on.
+    backend: Option<KdeBackend>,
     _monitor: Arc<PortalOwnerMonitor>,
 }
 struct PortalOwnerMonitor(tokio::task::JoinHandle<()>);
@@ -98,12 +104,24 @@ impl Drop for PortalOwnerMonitor {
 }
 impl PortalConnection {
     async fn new(bus: Connection) -> Result<Self> {
+        Self::open(bus, desktop_env_is_kde_plasma()).await
+    }
+    async fn open(bus: Connection, kde: bool) -> Result<Self> {
         tokio::time::timeout(PORTAL_CALL_TIMEOUT, async {
             let dbus = zbus::fdo::DBusProxy::new(&bus).await?;
             // Subscribe before resolution; release/reacquire must never revive a capability.
-            let mut changes = dbus
-                .receive_name_owner_changed_with_args(&[(0, PORTAL_DESKTOP_SERVICE)])
-                .await?;
+            let mut changes = vec![
+                dbus.receive_name_owner_changed_with_args(&[(0, PORTAL_DESKTOP_SERVICE)])
+                    .await?,
+            ];
+            if kde {
+                let name = kde_backend::SERVICE;
+                changes.push(
+                    dbus.receive_name_owner_changed_with_args(&[(0, name)])
+                        .await?,
+                );
+            }
+            let mut changes = futures_util::stream::select_all(changes);
             let name = BusName::try_from(PORTAL_DESKTOP_SERVICE)?;
             let owner = match dbus.get_name_owner(name.clone()).await {
                 Ok(owner) => owner,
@@ -127,7 +145,14 @@ impl PortalConnection {
                     let Ok(args) = change.args() else {
                         break;
                     };
-                    if args.old_owner().as_ref() == Some(watched_owner.inner()) {
+                    // The portal keeps a session whose KDE backend has gone, and
+                    // accepts input for it that reaches nothing. The first start
+                    // of the backend has no old owner.
+                    let lost = match args.old_owner().as_ref() {
+                        Some(_) if args.name() == kde_backend::SERVICE => true,
+                        old => old == Some(watched_owner.inner()),
+                    };
+                    if lost {
                         break;
                     }
                 }
@@ -138,19 +163,33 @@ impl PortalConnection {
                 bus,
                 owner,
                 current,
-                kde: desktop_env_is_kde_plasma(),
+                kde,
+                backend: None,
                 _monitor: Arc::new(PortalOwnerMonitor(monitor)),
             })
         })
         .await
         .context("resolving the XDG desktop portal owner timed out")?
     }
+    /// Tie the session to the KDE portal backend. Call this once the portal has
+    /// answered `Start`. If no KDE backend runs then, and none left since this
+    /// connection opened, another backend served the session. A lookup that fails
+    /// does not show that, so it is an error.
+    async fn bind_backend(&mut self) -> Result<()> {
+        if self.kde {
+            self.backend = KdeBackend::find(&self.bus).await?;
+        }
+        Ok(())
+    }
     fn is_current(&self) -> bool {
         self.current.load(Ordering::Acquire)
     }
+    fn revoke(&self) {
+        self.current.store(false, Ordering::Release);
+    }
     async fn ensure_current(&self) -> Result<()> {
         if !self.is_current() {
-            bail!("XDG desktop portal owner changed; create a new session");
+            bail!(PORTAL_CHANGED);
         }
         // Cover monitor scheduling lag. Unique destinations prevent a routing race.
         let owner = tokio::time::timeout(PORTAL_CALL_TIMEOUT, async {
@@ -162,7 +201,7 @@ impl PortalConnection {
         .await;
         validate_owner_observation(&self.current, &self.owner, owner)?;
         if !self.is_current() {
-            bail!("XDG desktop portal owner changed; create a new session");
+            bail!(PORTAL_CHANGED);
         }
         Ok(())
     }
@@ -181,7 +220,7 @@ fn validate_owner_observation(
         Ok(Ok(ref owner)) if owner == expected => Ok(()),
         Ok(Ok(_)) | Ok(Err(zbus::fdo::Error::NameHasNoOwner(_))) => {
             current.store(false, Ordering::Release);
-            bail!("XDG desktop portal owner changed; create a new session");
+            bail!(PORTAL_CHANGED);
         }
         _ => bail!("could not revalidate the XDG desktop portal owner; retry the operation"),
     }
@@ -242,7 +281,7 @@ struct PointerReleaseGuard {
     connection: PortalConnection,
     session_handle: OwnedObjectPath,
     button: Option<i32>,
-    /// The press got no reply, so nothing tells when it takes effect.
+    /// An event got no reply, so nothing tells when it takes effect.
     unanswered: bool,
     input_guard: Option<OwnedMutexGuard<()>>,
     valid: Arc<AtomicBool>,
@@ -256,8 +295,8 @@ struct KeyboardReleaseGuard {
     session_handle: OwnedObjectPath,
     /// Keys whose release is owed, in the order they were pressed.
     held: Vec<PortalKey>,
-    /// A reply was late, so the portal is not healthy, and only the end of the
-    /// session shows that its backend got the releases.
+    /// A reply about a tapped key was late, so the key may have repeated. A
+    /// modifier does not repeat, so its late replies do not count.
     late: bool,
     /// A reply never came, so nothing tells when its event takes effect.
     unanswered: bool,
@@ -303,7 +342,7 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
     let connection = Connection::session()
         .await
         .context("failed to connect to session bus for remote desktop portal")?;
-    let connection = PortalConnection::new(connection).await?;
+    let mut connection = PortalConnection::new(connection).await?;
     let persistence = remote_desktop_persistence(&connection).await?;
     let permit = claim_restore_permit(&persistence, PortalDeviceKind::Pointer).await;
     let session_handle = create_remote_desktop_session(&connection).await?;
@@ -312,6 +351,7 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
     select_monitor_sources(&connection, &session_handle).await?;
     let (devices, streams, restore_token) =
         start_remote_desktop_session(&connection, &session_handle).await?;
+    let bound = connection.bind_backend().await;
     // A grant with no pointer or no monitors must not be restored. The next
     // process would skip the dialog and fail the same way.
     let restore_token = restore_token_to_keep(
@@ -334,10 +374,11 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
     {
         assign_stream_pixel_scales(&mut streams, desktop_layout.as_deref());
     }
-    finish_restore_permit(permit, restore_token, connection.ensure_current(), || {
-        connection.is_current()
-    })
-    .await?;
+    let ready = async {
+        bound?;
+        connection.ensure_current().await
+    };
+    finish_restore_permit(permit, restore_token, ready, || connection.is_current()).await?;
     cleanup.disarm();
 
     Ok(PortalPointerSession {
@@ -357,7 +398,7 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
     let connection = Connection::session()
         .await
         .context("failed to connect to session bus for remote desktop portal")?;
-    let connection = PortalConnection::new(connection).await?;
+    let mut connection = PortalConnection::new(connection).await?;
     let persistence = remote_desktop_persistence(&connection).await?;
     let permit = claim_restore_permit(&persistence, PortalDeviceKind::Keyboard).await;
     let session_handle = create_remote_desktop_session(&connection).await?;
@@ -365,15 +406,17 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
     select_keyboard_devices(&connection, &session_handle, permit.as_ref()).await?;
     let (devices, _, restore_token) =
         start_remote_desktop_session(&connection, &session_handle).await?;
+    let bound = connection.bind_backend().await;
     let restore_token = restore_token_to_keep(devices & DEVICE_KEYBOARD != 0, restore_token);
     if devices & DEVICE_KEYBOARD == 0 {
         let _ = commit_restore_permit(permit, restore_token).await;
         bail!("remote desktop portal session started without keyboard access");
     }
-    finish_restore_permit(permit, restore_token, connection.ensure_current(), || {
-        connection.is_current()
-    })
-    .await?;
+    let ready = async {
+        bound?;
+        connection.ensure_current().await
+    };
+    finish_restore_permit(permit, restore_token, ready, || connection.is_current()).await?;
     cleanup.disarm();
 
     Ok(PortalKeyboardSession {
@@ -706,14 +749,7 @@ pub(crate) async fn click(
         dispatch.checkpoint()?;
         release_guard.press(&proxy, button.evdev_code()).await?;
         tokio::time::sleep(Duration::from_millis(35)).await;
-        notify_pointer_button(
-            &proxy,
-            &session.session_handle,
-            button.evdev_code(),
-            POINTER_BUTTON_RELEASED,
-        )
-        .await?;
-        release_guard.disarm();
+        release_guard.release(&proxy).await?;
     }
     Ok(())
 }
@@ -729,7 +765,7 @@ pub(crate) async fn scroll(
     if target_point.is_some() {
         session.ensure_current_layout().await?;
     } else {
-        session.ensure_valid()?;
+        session.ensure_open()?;
     }
     let proxy = remote_desktop_proxy(&session.connection).await?;
     let target_point = target_point
@@ -870,15 +906,7 @@ async fn drag_between(
     notify_pointer_motion_absolute(&proxy, &session.session_handle, end_stream, end_x, end_y)
         .await?;
     tokio::time::sleep(Duration::from_millis(35)).await;
-    notify_pointer_button(
-        &proxy,
-        &session.session_handle,
-        BTN_LEFT,
-        POINTER_BUTTON_RELEASED,
-    )
-    .await?;
-    release_guard.disarm();
-    Ok(())
+    release_guard.release(&proxy).await
 }
 
 /// Type the permit's text. The permit commits after the input-lock wait and the
@@ -889,20 +917,41 @@ pub(crate) async fn type_text_with_keysyms(
     permit: Permit,
 ) -> Result<()> {
     let keysyms = keysyms_for_text(permit.text())?;
-    let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
-    session.ensure_valid()?;
-    let proxy = remote_desktop_proxy(&session.connection).await?;
-    session.ensure_valid()?;
-    let backend = ready_backend(&session.connection).await?;
+    let (input_guard, proxy, backend) = ready_keyboard(session).await?;
     let dispatch = permit.commit().await?;
     let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, dispatch.scope());
     release_guard.backend = backend;
     let typed = type_keysyms(session, &proxy, &dispatch, &mut release_guard, keysyms).await;
-    typed.and(release_guard.settle().await)?;
+    let typed = typed.and(release_guard.settle().await);
+    typed.map_err(|error| match error.is::<Stopped>() {
+        true => error,
+        false => anyhow!("{error:#}; input may be partial, inspect before retrying"),
+    })?;
     if release_guard.late {
-        bail!(LATE_REPLIES);
+        bail!("{LATE_REPLIES}. All of the text was sent. Inspect before retrying");
     }
     Ok(())
+}
+
+/// Wait for the session's earlier input, and check that the session can take
+/// more. Nothing has been sent if this fails.
+async fn ready_keyboard(
+    session: &PortalKeyboardSession,
+) -> Result<(OwnedMutexGuard<()>, Proxy<'_>, Option<KdeBackend>)> {
+    let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
+    let ready = async {
+        session.ensure_valid()?;
+        let proxy = remote_desktop_proxy(&session.connection).await?;
+        session.ensure_valid()?;
+        let backend = ready_backend(&session.connection).await?;
+        Ok((input_guard, proxy, backend))
+    };
+    ready.await.map_err(|error: anyhow::Error| {
+        if session.is_valid() {
+            return error;
+        }
+        Stopped::refused(SESSION_ENDED).into()
+    })
 }
 
 async fn type_keysyms(
@@ -913,8 +962,8 @@ async fn type_keysyms(
     keysyms: Vec<i32>,
 ) -> Result<()> {
     for (index, keysym) in keysyms.into_iter().enumerate() {
+        session.ensure_valid()?;
         if index > 0 {
-            session.ensure_valid()?;
             dispatch.checkpoint()?;
         }
         // This returns once every reply is in, so the next press cannot overtake.
@@ -938,11 +987,12 @@ pub(crate) struct ChordError {
 /// Press `key` while holding `modifiers`. Keysyms are resolved by the
 /// compositor against the live keymap, so remapped modifiers still act as
 /// the requested modifier; keycodes are physical positions.
-/// `on_commit` runs right before the first key is sent. `recheck` runs the
-/// permit's checks again between the modifiers and the key, because a slow
-/// portal can take long to answer for the modifiers. Success means that the
-/// portal answered every event in time, and that the KDE portal backend, if
-/// there is one, has handled them.
+/// `on_commit` runs right before the first key is sent. The permit's checks run
+/// again between the modifiers and the key if `recheck` is set or if a reply
+/// about a modifier was late, because the focus can change during that wait.
+/// Success means that the portal answered every event, and in time for `key`,
+/// and that the session's KDE portal backend, if it has one that can show it, has
+/// handled them.
 pub(crate) async fn press_key_chord(
     session: &PortalKeyboardSession,
     modifiers: &[PortalKey],
@@ -975,14 +1025,7 @@ async fn send_key_chord(
     on_commit: impl FnOnce(),
     on_key: impl FnOnce(),
 ) -> Result<()> {
-    let ready = async {
-        let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
-        session.ensure_valid()?;
-        let proxy = remote_desktop_proxy(&session.connection).await?;
-        session.ensure_valid()?;
-        let backend = ready_backend(&session.connection).await?;
-        Ok::<_, anyhow::Error>((input_guard, proxy, backend))
-    };
+    let ready = ready_keyboard(session);
     let (input_guard, proxy, backend) = permit.scope().run(ready).await??;
     let dispatch = permit.commit().await?;
     on_commit();
@@ -995,14 +1038,15 @@ async fn send_key_chord(
         session.ensure_valid()
     };
     let chord = async {
+        let mut modifier_late = false;
         for modifier in modifiers.iter().copied() {
             may_continue()?;
-            release_guard.press(&proxy, modifier).await.context(
+            modifier_late |= release_guard.press(&proxy, modifier).await.context(
                 "The key was not sent, because the remote desktop portal did not accept its modifier",
             )?;
         }
         let ready = async {
-            if recheck && !modifiers.is_empty() {
+            if recheck || modifier_late {
                 dispatch.recheck_target(INPUT_TIMEOUT).await?;
             }
             may_continue()
@@ -1012,11 +1056,14 @@ async fn send_key_chord(
             on_key();
             release_guard.tap(&proxy, key, CHORD_HOLD).await?;
         }
-        let mut released = Ok(());
-        for _ in modifiers {
-            released = released.and(release_guard.release(&proxy).await);
-        }
-        ready.and(released).and(release_guard.settle().await)?;
+        // After a failure, the dropped guard sends the releases that remain.
+        let released = async {
+            for _ in modifiers {
+                release_guard.release(&proxy).await?;
+            }
+            release_guard.settle().await
+        };
+        ready.and(released.await)?;
         if release_guard.late {
             bail!(LATE_REPLIES);
         }
@@ -1062,6 +1109,21 @@ impl PointerReleaseGuard {
             self.disarm();
         }
         pressed
+    }
+
+    /// Release the button. The release stays owed unless the portal answered it.
+    async fn release(&mut self, proxy: &Proxy<'_>) -> Result<()> {
+        let Some(button) = self.button else {
+            return Ok(());
+        };
+        self.unanswered = true;
+        let released =
+            notify_pointer_button(proxy, &self.session_handle, button, POINTER_BUTTON_RELEASED)
+                .await;
+        self.unanswered = is_unanswered(&released);
+        released?;
+        self.disarm();
+        Ok(())
     }
 
     fn disarm(&mut self) {
@@ -1118,22 +1180,22 @@ impl KeyboardReleaseGuard {
         }
     }
 
-    /// Send one event and wait for its reply.
-    async fn send(&mut self, proxy: &Proxy<'_>, key: PortalKey, state: u32) -> Result<()> {
+    /// Send one event and wait for its reply. Returns whether the reply was late.
+    async fn send(&mut self, proxy: &Proxy<'_>, key: PortalKey, state: u32) -> Result<bool> {
         let sent = Instant::now();
         self.unanswered = true;
         let result = notify_keyboard_key(proxy, &self.session_handle, key, state).await;
         self.unanswered = is_unanswered(&result);
         if !is_refused(&result) {
-            self.late |= sent.elapsed() > LATE_REPLY;
             self.unconfirmed = self.backend.is_some();
         }
-        result
+        result.map(|()| sent.elapsed() > LATE_REPLY)
     }
 
     /// Press a modifier. A held modifier does not repeat, so this can wait for
     /// the reply. The release is owed unless the portal refused the press.
-    async fn press(&mut self, proxy: &Proxy<'_>, key: PortalKey) -> Result<()> {
+    /// Returns whether the reply was late.
+    async fn press(&mut self, proxy: &Proxy<'_>, key: PortalKey) -> Result<bool> {
         self.held.push(key);
         let pressed = self.send(proxy, key, KEY_PRESSED).await;
         if is_refused(&pressed) {
@@ -1142,13 +1204,14 @@ impl KeyboardReleaseGuard {
         pressed
     }
 
-    /// Release the key that was pressed last.
-    async fn release(&mut self, proxy: &Proxy<'_>) -> Result<()> {
-        if let Some(key) = self.held.last().copied() {
-            self.send(proxy, key, KEY_RELEASED).await?;
-            self.held.pop();
-        }
-        Ok(())
+    /// Release the key that was pressed last. Returns whether the reply was late.
+    async fn release(&mut self, proxy: &Proxy<'_>) -> Result<bool> {
+        let Some(key) = self.held.last().copied() else {
+            return Ok(false);
+        };
+        let late = self.send(proxy, key, KEY_RELEASED).await?;
+        self.held.pop();
+        Ok(late)
     }
 
     /// Press and release a key. A held key repeats, so the release does not wait
@@ -1180,7 +1243,9 @@ impl KeyboardReleaseGuard {
             self.unconfirmed = self.backend.is_some();
         }
         pressed.and(released)?;
-        self.release(proxy).await
+        let late = self.release(proxy).await?;
+        self.late |= late;
+        Ok(())
     }
 
     /// Once no key is held, check that the KDE portal backend has handled the
@@ -1199,6 +1264,7 @@ impl KeyboardReleaseGuard {
             }
             Answer::Gone => {
                 // KWin released its keys.
+                self.connection.revoke();
                 self.unconfirmed = false;
                 self.late = false;
                 bail!("The KDE portal backend stopped during the input")
@@ -1211,23 +1277,21 @@ impl KeyboardReleaseGuard {
     }
 }
 
-/// On KDE, the portal backend, if it runs and can show what it has handled.
-/// Refuses input that it would not handle now. Call this before the last focus
-/// check, because the focus can change during it.
+/// The session's KDE portal backend, if it has one that can show what it has
+/// handled. Refuses input that the backend would not handle now. Call this before
+/// the last focus check, because the focus can change during it.
 async fn ready_backend(connection: &PortalConnection) -> Result<Option<KdeBackend>> {
-    if !connection.kde {
-        return Ok(None);
-    }
-    let Some(backend) = KdeBackend::find(&connection.bus).await else {
+    let Some(backend) = &connection.backend else {
         return Ok(None);
     };
     match backend.read().await {
-        Answer::Handled => Ok(Some(backend)),
-        Answer::Never => Ok(None),
-        Answer::Gone | Answer::Missing => {
-            Err(Stopped::refused("The KDE portal backend did not answer.").into())
-        }
+        Answer::Handled => return Ok(Some(backend.clone())),
+        Answer::Never => return Ok(None),
+        // The connection's monitor may not have run yet.
+        Answer::Gone => connection.revoke(),
+        Answer::Missing => {}
     }
+    Err(Stopped::refused("The KDE portal backend did not answer.").into())
 }
 
 impl PortalSessionCleanup {
@@ -1333,8 +1397,16 @@ impl PortalPointerSession {
         Ok(())
     }
 
+    /// Refuse input on a session that ended before the input started.
+    fn ensure_open(&self) -> Result<()> {
+        if !self.is_valid() {
+            return Err(Stopped::refused(SESSION_ENDED).into());
+        }
+        Ok(())
+    }
+
     async fn ensure_current_layout(&self) -> Result<()> {
-        self.ensure_valid()?;
+        self.ensure_open()?;
         let expected = self
             .desktop_layout
             .as_deref()
@@ -1829,12 +1901,12 @@ where
     }
     if !owner_current() {
         let _ = commit_restore_permit(permit, ParsedRestoreToken::Absent).await;
-        bail!("XDG desktop portal owner changed; create a new session");
+        bail!(PORTAL_CHANGED);
     }
     let permit = commit_restore_permit(permit, parsed).await;
     if !owner_current() {
         let _ = commit_restore_permit(permit, ParsedRestoreToken::Absent).await;
-        bail!("XDG desktop portal owner changed; create a new session");
+        bail!(PORTAL_CHANGED);
     }
     Ok(())
 }
@@ -2453,7 +2525,7 @@ async fn release_and_close(
 
 /// Whether the portal refused an event because the session has ended. It checks
 /// that before it passes the event on.
-fn is_refused(result: &Result<()>) -> bool {
+fn is_refused<T>(result: &Result<T>) -> bool {
     let error = result.as_ref().err();
     let Some(zbus::Error::FDO(error)) = error.and_then(|error| error.downcast_ref()) else {
         return false;
@@ -2462,7 +2534,7 @@ fn is_refused(result: &Result<()>) -> bool {
 }
 
 /// Whether an event got no reply, not even an error reply.
-fn is_unanswered(result: &Result<()>) -> bool {
+fn is_unanswered<T>(result: &Result<T>) -> bool {
     let error = result.as_ref().err();
     error.is_some_and(|error| {
         !matches!(
@@ -3666,6 +3738,7 @@ mod tests {
             owner: OwnedUniqueName::try_from(":1.999").unwrap(),
             current: Arc::new(AtomicBool::new(true)),
             kde: false,
+            backend: None,
             _monitor: Arc::new(PortalOwnerMonitor(tokio::spawn(std::future::pending()))),
         };
         assert!(remote_desktop_persistence_if_requested(&connection, true)

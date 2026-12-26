@@ -74,8 +74,9 @@ HELD_WARNING = "a key or button may still be held down"
 PORTAL_FAULTS = ("slow-paste", "frozen-paste", "ended-paste")
 KDE_BACKEND = "org.freedesktop.impl.portal.desktop.kde"
 # How many calls KDE's portal backend answers itself. The portal answers every key,
-# also when the backend is frozen before the paste or during it.
-BACKEND_ANSWERS = {"paste": 2, "backend-frozen": 0, "backend-freezes": 1}
+# also when the backend is frozen before the paste or during it. In the other KDE
+# scenarios no KDE backend runs, as when another one serves the session.
+BACKEND_ANSWERS = {"paste": 2, "backend-frozen": 0, "backend-freezes": 1, "backend-restarts": 4}
 SLOW_REPLY_MS = 1000
 # A key that is down for less than this does not repeat on KDE by default.
 REPEAT_DELAY_SECONDS = 0.6
@@ -83,7 +84,7 @@ DRAG_SCENARIOS = ("gnome-held-drag", "gnome-closed-drag")
 GRANT_FOCUS_SCENARIOS = TARGETED_GRANT_SCENARIOS + tuple(CANCEL_REFOCUS_CALLS)
 # Directories that the server may append to its PATH.
 SYSTEM_COMMAND_DIRECTORIES = ("/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin")
-GNOME_SCENARIOS = ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "gnome-late-chord") + tuple(name for name in GRANT_FOCUS_SCENARIOS if name.startswith("gnome-")) + tuple(name for name in FAILED_RELEASE_CALLS if name.startswith("gnome-"))
+GNOME_SCENARIOS = ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "gnome-late-chord", "gnome-slow-type") + tuple(name for name in GRANT_FOCUS_SCENARIOS if name.startswith("gnome-")) + tuple(name for name in FAILED_RELEASE_CALLS if name.startswith("gnome-"))
 # Scenarios that register the constructed window-control service.
 WINDOW_SCENARIOS = ("wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check") + GRANT_FOCUS_SCENARIOS + DRAG_SCENARIOS
 
@@ -316,6 +317,8 @@ class FixtureState:
         self.held: set[str] = set()
         self.trace: list[dict[str, Any]] = []
         self.sessions: set[str] = set()
+        # Those of a KDE portal backend that has restarted.
+        self.lost_sessions: set[str] = set()
         self.focused_window = (
             OTHER_WINDOW
             if os.environ.get("PASTE_FIXTURE_SCENARIO") in ("wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check")
@@ -516,6 +519,18 @@ class _PortalObject(dbus.service.Object):
         reads = sum(event["event"] == "backend_read" for event in self.state.trace)
         if reads <= BACKEND_ANSWERS[os.environ["PASTE_FIXTURE_SCENARIO"]]:
             reply(dbus.UInt32(3))
+        if os.environ["PASTE_FIXTURE_SCENARIO"] == "backend-restarts" and reads == 2:
+            GLib.idle_add(self._restart_backend)
+
+    def _restart_backend(self) -> bool:
+        """The portal keeps the sessions that the old backend had, and still accepts their input."""
+        self.state.lost_sessions = set(self.sessions)
+        bus = self.bus_name.get_bus()
+        bus.release_name(KDE_BACKEND)
+        bus.request_name(KDE_BACKEND, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
+        self.state.trace.append({"event": "backend_restart"})
+        self.state.save()
+        return GLib.SOURCE_REMOVE
 
     @dbus.service.method("org.freedesktop.portal.Screenshot", in_signature="sa{sv}", out_signature="o", sender_keyword="sender")
     def Screenshot(self, parent_window: str, options: dict[str, Any], sender: str) -> dbus.ObjectPath:
@@ -635,8 +650,13 @@ class _PortalObject(dbus.service.Object):
             self.state.save()
             error(dbus.exceptions.DBusException("Invalid session", name="org.freedesktop.DBus.Error.AccessDenied"))
             return
+        if str(session) in self.state.lost_sessions:
+            self.state.trace.append({"event": "key_lost", "code": int(keysym), "state": int(state)})
+            self.state.save()
+            reply()
+            return
         self.state.keyboard_event("keysym", int(keysym), int(state))
-        if scenario == "slow-paste":
+        if scenario == "slow-paste" or scenario == "gnome-slow-type" and (int(keysym), int(state)) == (ord(TEST_TEXT[0]), 1):
             GLib.timeout_add(SLOW_REPLY_MS, lambda: (reply(), GLib.SOURCE_REMOVE)[1])
             return
         if scenario == "frozen-paste":
@@ -1069,6 +1089,9 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
     arguments: dict[str, Any] = {"text": TEST_TEXT}
     if env["PASTE_FIXTURE_SCENARIO"] in WINDOW_SCENARIOS:
         arguments["window_id"] = TARGET_WINDOW
+    if env["PASTE_FIXTURE_SCENARIO"] == "backend-restarts":
+        first = client.rpc(3, "tools/call", {"name": "type_text", "arguments": arguments})
+        assert first["structuredContent"]["ok"], first
     return client.rpc(2, "tools/call", {"name": "type_text", "arguments": arguments})
 
 
@@ -1161,6 +1184,8 @@ def run(binary: Path, evidence_path: Path | None) -> int:
             report["expected"]["field"] = INITIAL_FIELD
     if scenario in ("cancel-prepared", "write-error", "ended-paste", "frozen-paste", "backend-frozen"):
         report["expected"]["field"] = INITIAL_FIELD
+    if scenario == "backend-restarts":
+        report["expected"]["field"] = f"LEFT_{TEST_TEXT * 2}_RIGHT"
     if scenario in ("clipboard-changed", "targeted-copy-before-paste"):
         report["expected"]["clipboard"] = USER_CLIPBOARD
     if scenario == "targeted-copy-before-paste":
@@ -1236,7 +1261,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
             actual = observed.get(name)
             if actual != expected:
                 failures.append({"field": name, "expected": expected, "observed": actual})
-        if scenario == "paste" and result.get("structuredContent", {}).get("ok") is not True:
+        if scenario in ("paste", "backend-restarts") and result.get("structuredContent", {}).get("ok") is not True:
             failures.append({"field": "MCP paste ok", "expected": True, "observed": result})
         if scenario == "targeted-no-screenshot":
             inputs = [event for event in observed["trace"] if event["event"] in ("key", "semantic_paste")]
@@ -1290,8 +1315,18 @@ def run(binary: Path, evidence_path: Path | None) -> int:
         if scenario in BACKEND_ANSWERS:
             events = [event["event"] for event in observed["trace"] if event["event"] in ("key", "backend_read")]
             expected = ["backend_read"] + ([] if scenario == "backend-frozen" else ["key"] * 4 + ["backend_read"])
+            expected *= 2 if scenario == "backend-restarts" else 1
             if events != expected:
                 failures.append({"field": "keys and backend reads", "expected": expected, "observed": events})
+        if scenario == "backend-restarts":
+            sessions = [event["event"] for event in observed["trace"] if event["event"] in ("CreateSession", "backend_restart", "key_lost")]
+            if sessions != ["CreateSession", "backend_restart", "CreateSession"]:
+                failures.append({"field": "sessions", "expected": "a new one after the backend restarted", "observed": sessions})
+        if scenario == "gnome-slow-type":
+            action = result.get("structuredContent", {})
+            message = str(action.get("message"))
+            if action.get("ok") is not False or "All of the text was sent. Inspect before retrying" not in message:
+                failures.append({"field": "MCP message after a late reply", "expected": "all sent, and inspect", "observed": result})
         if scenario == "ended-paste" and [event["code"] for event in observed["trace"] if event["event"] == "key_refused"] != [65507]:
             failures.append({"field": "keys sent after sharing ended", "expected": "only the refused one", "observed": observed["trace"]})
         if scenario == "wtype-after-portal-denial":
@@ -1450,7 +1485,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="path to computer-use-linux MCP binary")
     parser.add_argument("--save-evidence", type=Path, help="optional path for synthetic-only JSON result")
-    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", *PORTAL_FAULTS, "backend-frozen", "backend-freezes", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
+    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", *PORTAL_FAULTS, "backend-frozen", "backend-freezes", "backend-restarts", "gnome-slow-type", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
     parser.add_argument("--backend", nargs=2, metavar=("STATE", "READY"), help=argparse.SUPPRESS)
     parser.add_argument("--inspect", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

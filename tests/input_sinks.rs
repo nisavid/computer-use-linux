@@ -76,6 +76,15 @@ const SINKS: &[Sink] = &[
             ("src/remote_desktop.rs::drop", Cleanup),
         ],
     ),
+    // A modifier or a pointer button.
+    (
+        "release_guard.press(",
+        &[
+            ("src/remote_desktop.rs::click", Gated),
+            ("src/remote_desktop.rs::drag_between", Gated),
+            ("src/remote_desktop.rs::send_key_chord", Gated),
+        ],
+    ),
     (
         "release_guard.tap(",
         &[
@@ -114,7 +123,8 @@ const SINKS: &[Sink] = &[
             ("src/remote_desktop.rs::scroll", Gated),
             ("src/remote_desktop.rs::drag_between", Gated),
             ("src/remote_desktop.rs::press", Gated),
-            // Releases a held button.
+            // These release a held button.
+            ("src/remote_desktop.rs::release", Cleanup),
             ("src/remote_desktop.rs::drop", Cleanup),
         ],
     ),

@@ -8,6 +8,7 @@
 //! This uses an interface that is internal to the portal. It shows nothing
 //! about KWin, which gets the events from the backend.
 
+use anyhow::{Context, Result};
 use std::time::Duration;
 use zbus::{
     fdo::DBusProxy,
@@ -16,12 +17,14 @@ use zbus::{
     Connection, Message, MessageStream,
 };
 
-const SERVICE: &str = "org.freedesktop.impl.portal.desktop.kde";
+pub(super) const SERVICE: &str = "org.freedesktop.impl.portal.desktop.kde";
 const INTERFACE: &str = "org.freedesktop.impl.portal.RemoteDesktop";
 /// A healthy backend answers within milliseconds, also on a loaded host.
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// The backend process that owned the KDE name when it was found.
+/// The backend process that owned the KDE name when it was found. A later owner
+/// of the name knows nothing about the sessions of this one.
+#[derive(Clone)]
 pub(super) struct KdeBackend {
     bus: Connection,
     owner: OwnedUniqueName,
@@ -35,16 +38,18 @@ pub(super) enum Answer {
     Never,
     /// The backend has left the bus, and KWin has released its keys.
     Gone,
-    /// No usable answer in time.
+    /// No usable answer in time, or the bus could not say whether it has left.
     Missing,
 }
 
 impl KdeBackend {
-    /// The running backend. `None` on other desktops.
-    pub(super) async fn find(bus: &Connection) -> Option<Self> {
-        let owner = owner(bus).await?;
+    /// The running backend, or `None` if the bus says that there is none.
+    pub(super) async fn find(bus: &Connection) -> Result<Option<Self>> {
+        let owner = owner(bus, BusName::try_from(SERVICE)?)
+            .await
+            .context("could not find out whether the KDE portal backend runs")?;
         let bus = bus.clone();
-        Some(Self { bus, owner })
+        Ok(owner.map(|owner| Self { bus, owner }))
     }
 
     /// Ask the backend for a property. This sends its own message, so that no
@@ -53,8 +58,10 @@ impl KdeBackend {
         let answer = tokio::time::timeout(ANSWER_TIMEOUT, self.answer()).await;
         match answer {
             Ok(Ok(Some(answer))) => answer,
-            _ if owner(&self.bus).await.as_ref() != Some(&self.owner) => Answer::Gone,
-            _ => Answer::Missing,
+            _ => match owner(&self.bus, self.owner.inner().into()).await {
+                Ok(None) => Answer::Gone,
+                _ => Answer::Missing,
+            },
         }
     }
 
@@ -91,9 +98,11 @@ impl KdeBackend {
     }
 }
 
-async fn owner(bus: &Connection) -> Option<OwnedUniqueName> {
-    let name = BusName::try_from(SERVICE).ok()?;
+/// The owner of `name`, or `None` if the bus says that it has none.
+async fn owner(bus: &Connection, name: BusName<'_>) -> Result<Option<OwnedUniqueName>> {
     let owner = async { DBusProxy::new(bus).await?.get_name_owner(name).await };
-    let owner = tokio::time::timeout(ANSWER_TIMEOUT, owner).await;
-    owner.ok()?.ok()
+    match tokio::time::timeout(ANSWER_TIMEOUT, owner).await? {
+        Err(zbus::fdo::Error::NameHasNoOwner(_)) => Ok(None),
+        owner => Ok(Some(owner?)),
+    }
 }

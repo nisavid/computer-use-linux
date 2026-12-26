@@ -1,7 +1,7 @@
 //! What reaches a slow, frozen, or lossy portal, and what the caller learns.
 
 use super::{
-    owner_tests::{keyboard, pointer, TestBus, SESSION},
+    owner_tests::{keyboard, pointer, wait_until, TestBus, SESSION},
     *,
 };
 use crate::input_gate::{
@@ -76,7 +76,8 @@ impl ScriptedPortal {
                 });
             }
         });
-        let connection = PortalConnection::new(bus.connect().await).await.unwrap();
+        let connection = PortalConnection::open(bus.connect().await, true);
+        let connection = connection.await.unwrap();
         Self {
             _bus: bus,
             connection,
@@ -164,14 +165,30 @@ async fn a_slow_portal_does_not_hold_the_key_and_is_reported() {
 }
 
 #[tokio::test]
-async fn one_late_reply_is_reported_and_ends_the_session() {
-    for late in CHORD {
-        let portal =
-            ScriptedPortal::start(move |event| if event == late { After(SLOW) } else { NOW }).await;
-        let (error, warning) = portal.paste().await;
-        assert!(error.unwrap().contains("answered a key late"), "{late:?}");
-        assert_eq!(warning, None, "{late:?}");
-        assert_eq!(portal.events().last(), Some(&CLOSE), "{late:?}");
+async fn a_late_reply_counts_for_the_key_but_not_for_its_modifier() {
+    for with_backend in [false, true] {
+        for late in CHORD {
+            let mut portal =
+                ScriptedPortal::start(move |event| if event == late { After(SLOW) } else { NOW })
+                    .await;
+            if with_backend {
+                Backend::start(&mut portal, [Reads::Value, Reads::Value]).await;
+            }
+            let session = keyboard(&portal.connection);
+            let result = chord(&session, permit()).await;
+            session.wait_for_input_idle().await;
+            assert_eq!(session.release_warning(), None, "{late:?}");
+            assert!(portal.held(V) < SHORT_HOLD);
+            if late.0 == CONTROL {
+                assert!(result.is_ok() && session.is_valid(), "{late:?}: {result:?}");
+                assert_eq!(portal.events(), CHORD);
+            } else {
+                let error = result.unwrap_err().error.to_string();
+                assert!(error.contains("answered a key late"), "{late:?}: {error}");
+                assert!(!session.is_valid());
+                assert_eq!(portal.events().last(), Some(&CLOSE), "{late:?}");
+            }
+        }
     }
 }
 
@@ -233,6 +250,42 @@ async fn a_lost_reply_warns_although_the_session_closed() {
         assert_eq!(portal.events().last(), Some(&CLOSE));
         assert_eq!(warning, Some(UNRELEASED_WARNING));
     }
+}
+
+#[tokio::test]
+async fn a_lost_modifier_release_warns_and_does_not_hold_up_the_others() {
+    const SHIFT: i32 = 0xffe1;
+    const SHIFT_UP: (i32, u32) = (SHIFT, KEY_RELEASED);
+    let mut lost = true;
+    let portal = ScriptedPortal::start(move |event| {
+        if event == SHIFT_UP && std::mem::take(&mut lost) {
+            return Never;
+        }
+        NOW
+    })
+    .await;
+    let session = keyboard(&portal.connection);
+    let modifiers = [CONTROL, SHIFT].map(PortalKey::Keysym);
+    let key = PortalKey::Keysym(V);
+    let failure = press_key_chord(&session, &modifiers, key, true, permit(), || {}).await;
+    let error = format!("{:#}", failure.unwrap_err().error);
+    assert!(error.contains("timed out"), "{error}");
+    session.wait_for_input_idle().await;
+    assert_eq!(session.release_warning(), Some(UNRELEASED_WARNING));
+    let shift_down = (SHIFT, KEY_PRESSED);
+    assert_eq!(
+        portal.events(),
+        [
+            CONTROL_DOWN,
+            shift_down,
+            V_DOWN,
+            V_UP,
+            SHIFT_UP,
+            SHIFT_UP,
+            CONTROL_UP,
+            CLOSE
+        ]
+    );
 }
 
 #[tokio::test]
@@ -303,6 +356,39 @@ async fn a_paste_checks_its_target_again_before_the_key() {
     assert!(session.is_valid() && session.release_warning().is_none());
 }
 
+#[tokio::test]
+async fn a_key_checks_its_target_again_only_after_a_late_modifier() {
+    const CHANGED: Result<(), &str> = Err("The window changed.");
+    for (delay, answers, sent) in [
+        (SLOW, vec![Ok(()), CHANGED], false),
+        (SLOW, vec![Ok(()), Ok(())], true),
+        // A second check would panic here.
+        (Duration::ZERO, vec![Ok(())], true),
+    ] {
+        let portal = ScriptedPortal::start(move |event| match event {
+            CONTROL_DOWN => After(delay),
+            _ => NOW,
+        })
+        .await;
+        let session = keyboard(&portal.connection);
+        let scope = scope();
+        let permit = checked_permit(&scope, &portal.connection.bus, &answers);
+        let modifiers = [PortalKey::Keysym(CONTROL)];
+        let key = PortalKey::Keysym(V);
+        let result = press_key_chord(&session, &modifiers, key, false, permit, || {}).await;
+        session.wait_for_input_idle().await;
+        assert!(session.is_valid() && session.release_warning().is_none());
+        if sent {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(portal.events(), CHORD);
+        } else {
+            let failure = result.unwrap_err();
+            assert!(!failure.key_sent && failure.error.is::<Stopped>());
+            assert_eq!(portal.events(), [CONTROL_DOWN, CONTROL_UP]);
+        }
+    }
+}
+
 /// The focus can change during any other call, so none may come between.
 #[tokio::test]
 async fn nothing_is_sent_between_a_focus_answer_and_the_next_key() {
@@ -351,23 +437,38 @@ enum Reads {
     /// It leaves the bus.
     Exit,
 }
+const KDE_BACKEND: &str = "org.freedesktop.impl.portal.desktop.kde";
 const UNKNOWN_PROPERTY: Reads = Reads::Error("org.freedesktop.DBus.Error.UnknownProperty");
 const UNKNOWN_INTERFACE: Reads = Reads::Error("org.freedesktop.DBus.Error.UnknownInterface");
 const UNKNOWN_OBJECT: Reads = Reads::Error("org.freedesktop.DBus.Error.UnknownObject");
 
 struct Backend {
+    service: Connection,
     unread: Arc<Mutex<VecDeque<Reads>>>,
 }
 
 impl Backend {
+    /// Start a backend, and tie the portal's connection to it as if the portal
+    /// had just answered `Start`.
     async fn start(portal: &mut ScriptedPortal, reads: impl IntoIterator<Item = Reads>) -> Self {
-        const NAME: &str = "org.freedesktop.impl.portal.desktop.kde";
-        portal.connection.kde = true;
-        let service = portal._bus.connect().await;
-        service.request_name(NAME).await.unwrap();
+        let backend = Self::run(&portal._bus, reads).await;
+        portal.connection.bind_backend().await.unwrap();
+        backend
+    }
+
+    /// Start a backend, which replaces one that already runs.
+    async fn run(bus: &TestBus, reads: impl IntoIterator<Item = Reads>) -> Self {
+        use zbus::fdo::RequestNameFlags as Flags;
+        let service = bus.connect().await;
+        let flags = Flags::ALLOW_REPLACEMENT | Flags::REPLACE_EXISTING | Flags::DO_NOT_QUEUE;
+        service
+            .request_name_with_flags(KDE_BACKEND, flags)
+            .await
+            .unwrap();
         let unread = Arc::new(Mutex::new(reads.into_iter().collect::<VecDeque<_>>()));
         let answers = Arc::clone(&unread);
         let mut incoming = MessageStream::from(&service);
+        let replies = service.clone();
         tokio::spawn(async move {
             while let Some(Ok(message)) = incoming.next().await {
                 if message.message_type() != Type::MethodCall {
@@ -382,15 +483,16 @@ impl Backend {
                     Reads::Value => Message::method_return(&header).build(&Variant::from(3u32)),
                     Reads::Error(name) => Message::error(&header, name).build(&"no"),
                     Reads::Nothing => continue,
-                    Reads::Exit => {
-                        service.release_name(NAME).await.unwrap();
-                        continue;
-                    }
+                    Reads::Exit => return replies.close().await.unwrap(),
                 };
-                service.send(&reply.unwrap()).await.unwrap();
+                replies.send(&reply.unwrap()).await.unwrap();
             }
         });
-        Self { unread }
+        Self { service, unread }
+    }
+
+    async fn exit(self) {
+        self.service.close().await.unwrap();
     }
 
     fn unread(&self) -> usize {
@@ -398,18 +500,118 @@ impl Backend {
     }
 }
 
+async fn type_ab(session: &PortalKeyboardSession) -> Result<()> {
+    let scope = scope();
+    let text = scope.permit(scope.admit_text("ab").unwrap(), Target::Unnamed);
+    type_text_with_keysyms(session, text).await
+}
+
+/// Neither a chord nor typing sends anything, and both say so.
+async fn assert_no_input(portal: &ScriptedPortal, session: &PortalKeyboardSession, reason: &str) {
+    let sent = portal.events().len();
+    let failure = chord(session, permit()).await.unwrap_err();
+    assert!(!failure.committed);
+    for error in [failure.error, type_ab(session).await.unwrap_err()] {
+        assert!(error.is::<Stopped>(), "{error:#}");
+        assert_eq!(error.to_string(), format!("{reason} No input was sent."));
+    }
+    session.wait_for_input_idle().await;
+    assert_eq!(portal.events().len(), sent);
+    assert_eq!(session.release_warning(), None);
+}
+
 #[tokio::test]
 async fn a_backend_that_does_not_answer_first_gets_no_input() {
-    for first in [Reads::Nothing, UNKNOWN_OBJECT, Reads::Exit] {
+    for first in [Reads::Nothing, UNKNOWN_OBJECT] {
         let mut portal = ScriptedPortal::start(|_| NOW).await;
-        let _backend = Backend::start(&mut portal, [first]).await;
+        let _backend = Backend::start(&mut portal, [first, first]).await;
         let session = keyboard(&portal.connection);
-        let failure = chord(&session, permit()).await.unwrap_err();
-        assert!(!failure.committed && failure.error.is::<Stopped>());
-        let message = failure.error.to_string();
-        assert!(message.ends_with("No input was sent."), "{message}");
-        assert!(portal.events().is_empty() && session.is_valid());
+        assert_no_input(&portal, &session, "The KDE portal backend did not answer.").await;
+        assert!(session.is_valid());
     }
+}
+
+#[tokio::test]
+async fn a_session_ends_with_the_backend_that_opened_it() {
+    for replaced in [false, true] {
+        let mut portal = ScriptedPortal::start(|_| NOW).await;
+        let backend = Backend::start(&mut portal, [Reads::Value, Reads::Value]).await;
+        let (keys, buttons) = (keyboard(&portal.connection), pointer(&portal.connection));
+        chord(&keys, permit()).await.unwrap();
+        let sent = portal.events().len();
+
+        // A read of the new backend would panic.
+        let _new = if replaced {
+            Some(Backend::run(&portal._bus, []).await)
+        } else {
+            backend.exit().await;
+            None
+        };
+        wait_until(|| !keys.is_valid() && !buttons.is_valid()).await;
+        assert_no_input(&portal, &keys, SESSION_ENDED).await;
+
+        let input_guard = Arc::clone(&buttons.input_lock).lock_owned().await;
+        let (start, end) = ((1, 1.0, 1.0), (1, 9.0, 9.0));
+        let drag = drag_between(&buttons, input_guard, start, end, permit()).await;
+        assert!(drag.is_err());
+        let scrolled = scroll(&buttons, None, ScrollDirection::Down, 1, permit()).await;
+        let error = scrolled.unwrap_err().to_string();
+        assert_eq!(error, format!("{SESSION_ENDED} No input was sent."));
+        assert_eq!(portal.events().len(), sent);
+    }
+}
+
+#[tokio::test]
+async fn a_new_backend_is_not_taken_for_the_old_one_before_the_monitor_runs() {
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    let backend = Backend::start(&mut portal, []).await;
+    let session = keyboard(&portal.connection);
+    portal.connection._monitor.0.abort();
+    backend.exit().await;
+    let new = Backend::run(&portal._bus, [Reads::Value]).await;
+    assert!(session.is_valid());
+    assert_no_input(&portal, &session, SESSION_ENDED).await;
+    assert!(!session.is_valid());
+    assert_eq!(new.unread(), 1);
+}
+
+#[tokio::test]
+async fn a_session_that_another_backend_opened_is_not_checked() {
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    portal.connection.bind_backend().await.unwrap();
+    assert_eq!(portal.paste().await, (None, None));
+    // One that starts later, such as for a file dialog, changes nothing.
+    let backend = Backend::run(&portal._bus, [Reads::Nothing]).await;
+    assert_eq!(portal.paste().await, (None, None));
+    assert_eq!(backend.unread(), 1);
+    assert!(portal.connection.is_current());
+}
+
+#[tokio::test]
+async fn a_backend_that_left_before_the_session_was_tied_to_it_ends_the_session() {
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    Backend::run(&portal._bus, []).await.exit().await;
+    portal.connection.bind_backend().await.unwrap();
+    assert!(portal.connection.backend.is_none());
+    wait_until(|| !portal.connection.is_current()).await;
+    let session = keyboard(&portal.connection);
+    assert_no_input(&portal, &session, SESSION_ENDED).await;
+}
+
+#[tokio::test]
+async fn a_bus_that_does_not_answer_does_not_show_that_no_backend_runs() {
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    let backend = Backend::start(&mut portal, [Reads::Nothing]).await;
+    portal._bus.signal(libc::SIGSTOP);
+    let bound = portal.connection.bind_backend().await;
+    let ready = ready_backend(&portal.connection).await.map(|_| ());
+    portal._bus.signal(libc::SIGCONT);
+    let error = bound.unwrap_err().to_string();
+    assert!(error.contains("could not find out"), "{error}");
+    let error = ready.unwrap_err().to_string();
+    assert!(error.contains("did not answer"), "{error}");
+    assert!(portal.connection.is_current());
+    drop(backend);
 }
 
 #[tokio::test]
@@ -427,9 +629,8 @@ async fn a_backend_that_stops_answering_after_the_last_key_warns() {
     let mut portal = ScriptedPortal::start(|_| NOW).await;
     let _backend = Backend::start(&mut portal, [Reads::Value, Reads::Nothing]).await;
     let session = keyboard(&portal.connection);
-    let scope = scope();
-    let text = scope.permit(scope.admit_text("ab").unwrap(), Target::Unnamed);
-    assert!(type_text_with_keysyms(&session, text).await.is_err());
+    let error = type_ab(&session).await.unwrap_err().to_string();
+    assert!(error.ends_with("input may be partial, inspect before retrying"));
     session.wait_for_input_idle().await;
     assert_eq!(session.release_warning(), Some(UNRELEASED_WARNING));
 }
@@ -437,19 +638,73 @@ async fn a_backend_that_stops_answering_after_the_last_key_warns() {
 #[tokio::test]
 async fn the_kde_backend_is_not_asked_on_other_desktops() {
     let mut portal = ScriptedPortal::start(|_| NOW).await;
+    let other = PortalConnection::open(portal._bus.connect().await, false);
+    portal.connection = other.await.unwrap();
     let backend = Backend::start(&mut portal, [Reads::Nothing]).await;
-    portal.connection.kde = false;
     assert_eq!(portal.paste().await, (None, None));
     assert_eq!(backend.unread(), 1);
+    backend.exit().await;
+    assert_eq!(portal.paste().await, (None, None));
 }
 
 #[tokio::test]
 async fn a_backend_that_left_the_bus_holds_nothing() {
+    for late in [false, true] {
+        let mut portal = ScriptedPortal::start(move |event| match event {
+            V_DOWN if late => After(SLOW),
+            // The portal does not have to answer for the dead session.
+            CLOSE => Never,
+            _ => NOW,
+        })
+        .await;
+        let _backend = Backend::start(&mut portal, [Reads::Value, Reads::Exit]).await;
+        let (error, warning) = portal.paste().await;
+        assert!(error.unwrap().contains("backend stopped"));
+        assert_eq!(warning, None);
+        assert!(!portal.connection.is_current());
+    }
+}
+
+/// Runs `then` once the last key is up and `backend` has been asked about it.
+async fn paste_then(
+    portal: &ScriptedPortal,
+    backend: &Backend,
+    then: impl std::future::Future<Output = ()>,
+) -> (Option<String>, Option<&'static str>) {
+    let last_read = async {
+        while backend.unread() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        then.await;
+    };
+    tokio::join!(portal.paste(), last_read).0
+}
+
+#[tokio::test]
+async fn a_backend_that_may_still_run_can_still_hold_a_key() {
+    // Replaced, but still connected and silent.
     let mut portal = ScriptedPortal::start(|_| NOW).await;
-    let _backend = Backend::start(&mut portal, [Reads::Value, Reads::Exit]).await;
-    let (error, warning) = portal.paste().await;
-    assert!(error.unwrap().contains("backend stopped"));
-    assert_eq!(warning, None);
+    let backend = Backend::start(&mut portal, [Reads::Value, Reads::Nothing]).await;
+    let new = Arc::new(Mutex::new(None));
+    let replace = async {
+        let backend = Backend::run(&portal._bus, []).await;
+        *new.lock().unwrap() = Some(backend);
+    };
+    let (error, warning) = paste_then(&portal, &backend, replace).await;
+    assert!(error.unwrap().contains("did not confirm"));
+    assert_eq!(warning, Some(UNRELEASED_WARNING));
+
+    // The bus stalls, so it cannot say whether the backend has left.
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    let backend = Backend::start(&mut portal, [Reads::Value, Reads::Nothing]).await;
+    let stall = async {
+        portal._bus.signal(libc::SIGSTOP);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        portal._bus.signal(libc::SIGCONT);
+    };
+    let (error, warning) = paste_then(&portal, &backend, stall).await;
+    assert!(error.unwrap().contains("did not confirm"));
+    assert_eq!(warning, Some(UNRELEASED_WARNING));
 }
 
 #[tokio::test]
@@ -538,7 +793,9 @@ async fn a_slow_portal_gets_all_the_text_without_a_held_character() {
     let scope = scope();
     let text = scope.permit(scope.admit_text("ab").unwrap(), Target::Unnamed);
     let error = type_text_with_keysyms(&session, text).await.unwrap_err();
-    assert!(error.to_string().contains("answered a key late"));
+    let error = error.to_string();
+    assert!(error.contains("answered a key late") && error.contains("All of the text was sent"));
+    assert!(error.ends_with("Inspect before retrying"), "{error}");
     session.wait_for_input_idle().await;
     assert_eq!(session.release_warning(), None);
     let (a, b) = (0x61, 0x62);
@@ -560,13 +817,17 @@ async fn a_button_warns_when_its_release_is_lost_but_not_when_its_press_was_refu
         (InvalidSession, InvalidSession, false, None),
         // An answered release does not show that it came after the press.
         (Never, NOW, false, Some(UNRELEASED_WARNING)),
+        // Nor does an answered second release show that the first one is over.
+        (NOW, Never, false, Some(UNRELEASED_WARNING)),
     ] {
+        let after_loss = matches!(release, Never);
         let mut answers = HashMap::from([
             ((BTN_LEFT, POINTER_BUTTON_PRESSED), press),
             ((BTN_LEFT, POINTER_BUTTON_RELEASED), release),
         ]);
-        let portal = ScriptedPortal::start(move |event| match event {
-            (BTN_LEFT, _) => answers.remove(&event).unwrap_or(InvalidSession),
+        let portal = ScriptedPortal::start(move |event| match (event, answers.remove(&event)) {
+            (_, Some(answer)) => answer,
+            ((BTN_LEFT, _), None) if !after_loss => InvalidSession,
             _ => NOW,
         })
         .await;

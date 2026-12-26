@@ -212,6 +212,8 @@ a successor.
 
 The fake services do not expose an observable wait at the inner portal
 input lock or control the private bus daemon's portal-owner lookup reply.
+No KDE portal backend runs here, so the server does not ask one whether it
+handled the keys; `scripts/paste_backend_test.py` covers that.
 The portal Start controls cover session setup. The prepared-write and
 first-key controls cover the corresponding transport replies. The inner
 waits and native KDE behavior require separate evidence.
