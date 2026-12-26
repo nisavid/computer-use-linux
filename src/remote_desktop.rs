@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
+    future::Future,
     io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -175,6 +176,8 @@ pub struct PortalPointerSession {
     desktop_layout: Option<Vec<LogicalMonitor>>,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
+    /// Set when the portal confirmed neither a release nor the close after it.
+    unreleased: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -183,6 +186,8 @@ pub struct PortalKeyboardSession {
     session_handle: OwnedObjectPath,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
+    /// Set when the portal confirmed neither a release nor the close after it.
+    unreleased: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,12 +217,15 @@ pub enum PortalKey {
     Keycode(i32),
 }
 
+const UNRELEASED_WARNING: &str = "a key or button may still be held down, because the remote desktop portal confirmed neither its release nor the end of its session";
+
 struct PointerReleaseGuard {
     connection: PortalConnection,
     session_handle: OwnedObjectPath,
     button: Option<i32>,
     input_guard: Option<OwnedMutexGuard<()>>,
     valid: Arc<AtomicBool>,
+    unreleased: Arc<AtomicBool>,
     /// Keeps the server from exiting before the release.
     scope: CallScope,
 }
@@ -228,6 +236,7 @@ struct KeyboardReleaseGuard {
     pressed: Vec<PortalKey>,
     input_guard: Option<OwnedMutexGuard<()>>,
     valid: Arc<AtomicBool>,
+    unreleased: Arc<AtomicBool>,
     /// Keeps the server from exiting before the release.
     scope: CallScope,
 }
@@ -307,6 +316,7 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
         desktop_layout,
         input_lock: portal_input_lock(),
         valid: Arc::new(AtomicBool::new(true)),
+        unreleased: Arc::default(),
     })
 }
 
@@ -340,6 +350,7 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
         session_handle,
         input_lock: portal_input_lock(),
         valid: Arc::new(AtomicBool::new(true)),
+        unreleased: Arc::default(),
     })
 }
 
@@ -971,6 +982,7 @@ impl PointerReleaseGuard {
             button: None,
             input_guard: Some(input_guard),
             valid: Arc::clone(&session.valid),
+            unreleased: Arc::clone(&session.unreleased),
             scope,
         }
     }
@@ -994,25 +1006,15 @@ impl Drop for PointerReleaseGuard {
         let scope = self.scope.clone();
         let connection = self.connection.clone();
         let session_handle = self.session_handle.clone();
+        let unreleased = Arc::clone(&self.unreleased);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
-                    if let Ok(proxy) = pinned_remote_desktop_proxy(&connection).await {
-                        let _ = notify_pointer_button(
-                            &proxy,
-                            &session_handle,
-                            button,
-                            POINTER_BUTTON_RELEASED,
-                        )
-                        .await;
-                    }
-                })
-                .await;
-                let _ = tokio::time::timeout(
-                    RELEASE_TIMEOUT,
-                    close_portal_session(&connection, &session_handle),
-                )
-                .await;
+                let release = async {
+                    let proxy = pinned_remote_desktop_proxy(&connection).await?;
+                    notify_pointer_button(&proxy, &session_handle, button, POINTER_BUTTON_RELEASED)
+                        .await
+                };
+                release_and_close(&connection, &session_handle, &unreleased, release).await;
                 drop(input_guard);
                 drop(scope);
             });
@@ -1032,6 +1034,7 @@ impl KeyboardReleaseGuard {
             pressed: Vec::new(),
             input_guard: Some(input_guard),
             valid: Arc::clone(&session.valid),
+            unreleased: Arc::clone(&session.unreleased),
             scope,
         }
     }
@@ -1089,22 +1092,20 @@ impl Drop for KeyboardReleaseGuard {
         let connection = self.connection.clone();
         let session_handle = self.session_handle.clone();
         let pressed = std::mem::take(&mut self.pressed);
+        let unreleased = Arc::clone(&self.unreleased);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = tokio::time::timeout(RELEASE_TIMEOUT, async {
-                    if let Ok(proxy) = pinned_remote_desktop_proxy(&connection).await {
-                        for key in pressed.into_iter().rev() {
-                            let _ = notify_keyboard_key(&proxy, &session_handle, key, KEY_RELEASED)
-                                .await;
-                        }
+                let release = async {
+                    let proxy = pinned_remote_desktop_proxy(&connection).await?;
+                    let mut result = Ok(());
+                    for key in pressed.into_iter().rev() {
+                        let released =
+                            notify_keyboard_key(&proxy, &session_handle, key, KEY_RELEASED).await;
+                        result = result.and(released);
                     }
-                })
-                .await;
-                let _ = tokio::time::timeout(
-                    RELEASE_TIMEOUT,
-                    close_portal_session(&connection, &session_handle),
-                )
-                .await;
+                    result
+                };
+                release_and_close(&connection, &session_handle, &unreleased, release).await;
                 drop(input_guard);
                 drop(scope);
             });
@@ -1113,6 +1114,18 @@ impl Drop for KeyboardReleaseGuard {
 }
 
 impl PortalPointerSession {
+    /// Wait for any release guard to release a button and close an invalid session.
+    pub(crate) async fn wait_for_input_idle(&self) {
+        let _guard = self.input_lock.lock().await;
+    }
+
+    /// What to add to a result once input is idle, if a release went unconfirmed.
+    pub(crate) fn release_warning(&self) -> Option<&'static str> {
+        self.unreleased
+            .load(Ordering::Acquire)
+            .then_some(UNRELEASED_WARNING)
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         self.valid.load(Ordering::Acquire) && self.connection.is_current()
     }
@@ -1182,6 +1195,13 @@ impl PortalKeyboardSession {
     /// Wait for any release guard to release keys and close an invalid session.
     pub(crate) async fn wait_for_input_idle(&self) {
         let _guard = self.input_lock.lock().await;
+    }
+
+    /// What to add to a result once input is idle, if a release went unconfirmed.
+    pub(crate) fn release_warning(&self) -> Option<&'static str> {
+        self.unreleased
+            .load(Ordering::Acquire)
+            .then_some(UNRELEASED_WARNING)
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -2198,17 +2218,45 @@ async fn notify_keyboard_keycode(
     Ok(())
 }
 
-async fn close_portal_session(connection: &PortalConnection, session: &OwnedObjectPath) {
-    if let Ok(proxy) = Proxy::new(
+async fn close_portal_session(
+    connection: &PortalConnection,
+    session: &OwnedObjectPath,
+) -> Result<()> {
+    let proxy = Proxy::new(
         &connection.bus,
         connection.owner.as_str(),
         session.as_str(),
         PORTAL_SESSION_INTERFACE,
     )
-    .await
-    {
-        let _: Result<(), _> = proxy.call("Close", &()).await;
+    .await?;
+    let _: () = proxy
+        .call("Close", &())
+        .await
+        .context("portal Session Close failed")?;
+    Ok(())
+}
+
+/// Release what a stopped or failed call holds, then close its session, which
+/// also ends what the session holds. Each has its own `RELEASE_TIMEOUT`. When
+/// the portal confirms neither, set `unreleased`.
+async fn release_and_close(
+    connection: &PortalConnection,
+    session: &OwnedObjectPath,
+    unreleased: &AtomicBool,
+    release: impl Future<Output = Result<()>>,
+) {
+    let released = tokio::time::timeout(RELEASE_TIMEOUT, release).await;
+    let closed =
+        tokio::time::timeout(RELEASE_TIMEOUT, close_portal_session(connection, session)).await;
+    if matches!(released, Ok(Ok(()))) || matches!(closed, Ok(Ok(()))) {
+        return;
     }
+    unreleased.store(true, Ordering::Release);
+    // The client may have closed stderr, and `eprintln!` would then panic.
+    let _ = writeln!(
+        std::io::stderr(),
+        "[computer-use-linux] Warning: {UNRELEASED_WARNING}."
+    );
 }
 
 fn invalidate_and_close(

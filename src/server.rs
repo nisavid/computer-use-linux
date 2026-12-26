@@ -1195,7 +1195,8 @@ impl ComputerUseLinux {
             )
             .await;
             return Json(with_notes(
-                self.portal_pointer_output("click", &session, result, received),
+                self.portal_pointer_output("click", &session, result, received)
+                    .await,
                 off_screen_note,
             ));
         }
@@ -1618,7 +1619,8 @@ impl ComputerUseLinux {
             let result =
                 portal_scroll(&session, portal_target_point, direction, units, permit).await;
             return Json(with_notes(
-                self.portal_pointer_output("scroll", &session, result, received),
+                self.portal_pointer_output("scroll", &session, result, received)
+                    .await,
                 off_screen_note,
             ));
         }
@@ -1743,7 +1745,10 @@ impl ComputerUseLinux {
                 return Json(portal_coordinate_error("drag", received));
             };
             let result = portal_drag(&session, start_x, start_y, end_x, end_y, permit).await;
-            return Json(self.portal_pointer_output("drag", &session, result, received));
+            return Json(
+                self.portal_pointer_output("drag", &session, result, received)
+                    .await,
+            );
         }
         let (input_guard, result) =
             run_cancellation_safe_input(input_guard, run_ydotool_drag(start, end, permit)).await;
@@ -1858,11 +1863,13 @@ impl ComputerUseLinux {
                         if failure.committed && !stopped {
                             message.push_str("; input may be partial, inspect before retrying");
                         }
-                        Json(action_result_with_focus(
-                            "press_key",
-                            Err(message),
-                            received,
-                            focus,
+                        let output =
+                            action_result_with_focus("press_key", Err(message), received, focus);
+                        let _ =
+                            timeout(TYPE_TEXT_CLEANUP_TIMEOUT, session.wait_for_input_idle()).await;
+                        Json(with_notes(
+                            output,
+                            session.release_warning().map(cleanup_warning),
                         ))
                     }
                 };
@@ -3341,21 +3348,23 @@ impl ComputerUseLinux {
         Ok((session.ok().flatten(), true))
     }
 
-    fn portal_pointer_output(
+    async fn portal_pointer_output(
         &self,
         action: &str,
         session: &PortalPointerSession,
         result: Result<()>,
         received: Option<serde_json::Value>,
     ) -> ActionOutput {
-        match result {
-            Ok(()) => ActionOutput {
-                ok: true,
-                implemented: true,
-                action: action.to_string(),
-                message: "Action sent through the remote desktop portal.".to_string(),
-                received,
-            },
+        let output = match result {
+            Ok(()) => {
+                return ActionOutput {
+                    ok: true,
+                    implemented: true,
+                    action: action.to_string(),
+                    message: "Action sent through the remote desktop portal.".to_string(),
+                    received,
+                }
+            }
             // The session itself is fine, or its release guard has closed it.
             Err(error) if error.is::<Stopped>() => {
                 action_result(action, Err(error.to_string()), received)
@@ -3364,7 +3373,9 @@ impl ComputerUseLinux {
                 self.clear_portal_pointer_session(session);
                 portal_action_error(action, error, received)
             }
-        }
+        };
+        let _ = timeout(TYPE_TEXT_CLEANUP_TIMEOUT, session.wait_for_input_idle()).await;
+        with_notes(output, session.release_warning().map(cleanup_warning))
     }
 
     async fn type_text_in_scope(
@@ -5544,6 +5555,10 @@ fn with_notes(mut output: ActionOutput, notes: impl IntoIterator<Item = String>)
     output
 }
 
+fn cleanup_warning(warning: impl std::fmt::Display) -> String {
+    format!("Warning: {warning}; inspect the target before retrying.")
+}
+
 fn abs_pointer_clamp_note(landing: crate::abs_pointer::PointerLanding) -> Option<String> {
     (landing.requested != landing.emitted).then(|| {
         format!(
@@ -5929,6 +5944,7 @@ where
             session.invalidate_and_close();
             errors.push("portal release cleanup timed out".to_string());
         }
+        errors.extend(session.release_warning().map(str::to_string));
     }
     if let Some(restore) = clipboard {
         let released = match restore.chord {
@@ -5971,10 +5987,7 @@ fn typing_output(
                 .unwrap_or_else(|message| Json(typing_error(message)));
             Json(with_notes(
                 output,
-                outcome
-                    .cleanup
-                    .err()
-                    .map(|error| format!("Warning: {error}; inspect the target before retrying.")),
+                outcome.cleanup.err().map(cleanup_warning),
             ))
         }
         Err(message) => Json(typing_error(message)),
@@ -7529,55 +7542,57 @@ mod tests {
                 let scope = &scope;
                 // Focusing this window would report another error.
                 let pid = 4294967295u32;
-                let calls = async move {
-                    let of = |json: serde_json::Value| json;
-                    tokio::join!(
-                        server.press_key_in_scope(
+                // Seven calls in one frame would overflow a test thread's stack.
+                let calls =
+                    async move {
+                        let of = |json: serde_json::Value| json;
+                        tokio::join!(
+Box::pin(server.press_key_in_scope(
                             serde_json::from_value(of(serde_json::json!({"key":"a","pid":pid})))
                                 .unwrap(),
                             scope.clone()
-                        ),
-                        server.scroll_in_scope(
+                        )),
+Box::pin(server.scroll_in_scope(
                             serde_json::from_value(of(
                                 serde_json::json!({"direction":"up","pid":pid})
                             ))
                             .unwrap(),
                             scope.clone()
-                        ),
-                        server.click_in_scope(
+                        )),
+Box::pin(server.click_in_scope(
                             serde_json::from_value(of(serde_json::json!({"x":1,"y":1,"pid":pid})))
                                 .unwrap(),
                             scope.clone()
-                        ),
-                        server.drag_in_scope(
+                        )),
+Box::pin(server.drag_in_scope(
                             serde_json::from_value(of(
                                 serde_json::json!({"start_x":1,"start_y":1,"end_x":2,"end_y":2})
                             ))
                             .unwrap(),
                             scope.clone()
-                        ),
-                        server.set_value_in_scope(
+                        )),
+Box::pin(server.set_value_in_scope(
                             serde_json::from_value(of(
                                 serde_json::json!({"element_index":0,"value":"v"})
                             ))
                             .unwrap(),
                             scope.clone()
-                        ),
-                        async {
+                        )),
+Box::pin(async {
                             let params =
                                 serde_json::from_value(of(serde_json::json!({"element_index":0})))
                                     .unwrap();
                             server
                                 .perform_element_action(&params, None, scope.clone())
                                 .await
-                        },
-                        server.type_text_in_scope(
+                        }),
+Box::pin(server.type_text_in_scope(
                             serde_json::from_value(of(serde_json::json!({"text":"a","pid":pid})))
                                 .unwrap(),
                             scope.clone()
-                        ),
+                        )),
                     )
-                };
+                    };
                 let cancel = async {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     drop(scope.cancel_on_drop());

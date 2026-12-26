@@ -60,6 +60,12 @@ The scenarios that cover the fork's literal-input guarantees are:
 - `gnome-late-chord`: a chord whose modifier the portal acknowledges only after
   the call's deadline presses no further key and releases the modifier. It
   takes about a minute.
+- `held-paste`, `gnome-held-chord`, and `gnome-held-drag`: a KDE paste, a key
+  chord, and a drag fail with a key or button held, and the portal refuses
+  both the release and the session close. The result and stderr each warn once
+  that a key or button may still be held down. In `closed-paste`,
+  `gnome-closed-chord`, and `gnome-closed-drag` the close works, and neither
+  warns.
 - `release-delayed`: clipboard restoration waits for the paste chord's
   release task to end; here the task's 1-second key-release bound leaves
   Control's release unsent, and the fake portal's session close releases

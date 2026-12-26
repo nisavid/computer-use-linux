@@ -30,9 +30,10 @@ The fork carries these runtime behavior changes:
   dropped with keys held frees it when its release task ends. The task tries
   to send the held keys' releases in turn within one shared 1-second bound,
   so some or all may go unsent, and then tries for 1 second to close the
-  portal session. It checks neither step's result, so restoration after such
-  a chord can run while a key is still held. The wait for the lock is
-  bounded: if it times out, cleanup invalidates the portal session and goes on
+  portal session, which also ends what the session holds. If the portal
+  confirms neither step, restoration can run while a key is still held; the
+  result then carries a warning, and a line on stderr says so. The wait for
+  the lock is bounded: if it times out, cleanup invalidates the portal session and goes on
   without waiting for it to close. Cleanup bounds the Klipper read and the
   restoring write at 3 seconds each, so a slow read cannot spend the write's
   bound; a read that times out restores nothing. A failed restoration adds a

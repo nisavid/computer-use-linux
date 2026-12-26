@@ -177,6 +177,7 @@ fn keyboard(connection: &PortalConnection) -> PortalKeyboardSession {
         session_handle: OwnedObjectPath::try_from(SESSION).unwrap(),
         input_lock: Arc::new(AsyncMutex::new(())),
         valid: Arc::new(AtomicBool::new(true)),
+        unreleased: Arc::default(),
     }
 }
 /// A session whose input never becomes idle while the guard lives.
@@ -198,6 +199,7 @@ fn pointer(connection: &PortalConnection) -> PortalPointerSession {
         desktop_layout: None,
         input_lock: Arc::new(AsyncMutex::new(())),
         valid: Arc::new(AtomicBool::new(true)),
+        unreleased: Arc::default(),
     }
 }
 async fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -279,7 +281,7 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
         notify_keyboard_keysym(&in_flight, &handle, 99, KEY_RELEASED)
             .await
             .unwrap();
-        close_portal_session(&connection, &handle).await;
+        close_portal_session(&connection, &handle).await.unwrap();
         assert!(replacement.calls().is_empty());
         assert!(original.calls().contains(&"Close".to_owned()));
         // Positive control demonstrates the former mutable-name routing.
@@ -636,6 +638,7 @@ async fn typing_cancellation_releases_keys_and_closes_before_idle() {
         session_handle: path,
         input_lock: Arc::new(AsyncMutex::new(())),
         valid: Arc::new(AtomicBool::new(true)),
+        unreleased: Arc::default(),
     };
     let operation_session = session.clone();
     let task = tokio::spawn(async move {
@@ -689,6 +692,7 @@ async fn typing_permit_observes_cancellation_after_the_input_lock_wait() {
         session_handle: path,
         input_lock: Arc::new(AsyncMutex::new(())),
         valid: Arc::new(AtomicBool::new(true)),
+        unreleased: Arc::default(),
     };
     // A release task or another operation holds the input lock.
     let held = Arc::clone(&session.input_lock).lock_owned().await;
