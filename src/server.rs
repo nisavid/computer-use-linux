@@ -3413,9 +3413,11 @@ impl ComputerUseLinux {
         let server = self.clone();
         let cleanup = Arc::new(Mutex::new(TypingCleanup::default()));
         let operation_cleanup = Arc::clone(&cleanup);
+        let progress = Arc::clone(&cleanup);
         let (_input_guard, result) = run_bounded_typing_input(
             input_guard,
             deadline,
+            move || progress.lock().unwrap().paste_started(),
             async move {
                 Ok(server
                     .type_text_inner(params, deadline, operation_cleanup, permit)
@@ -5903,6 +5905,15 @@ enum PasteChord {
     Released(Instant),
 }
 
+impl TypingCleanup {
+    /// Whether a paste chord has started. The deadline must not cut it then: its
+    /// keys have their own time limits.
+    fn paste_started(&self) -> bool {
+        let restore = self.clipboard.as_ref();
+        restore.is_some_and(|restore| !matches!(restore.chord, PasteChord::Unsent))
+    }
+}
+
 /// Set while the clipboard may hold text that `type_text` put there.
 static KDE_CLIPBOARD_BORROWED: AtomicBool = AtomicBool::new(false);
 
@@ -5995,9 +6006,12 @@ fn typing_output(
 }
 
 /// Retain serialization through cleanup even if the caller drops the future.
+/// At the deadline the operation is dropped, unless `must_finish` says that it
+/// is past the point where it may be cut.
 async fn run_bounded_typing_input<T, F, C>(
     guard: tokio::sync::OwnedMutexGuard<()>,
     deadline: Instant,
+    must_finish: impl FnOnce() -> bool + Send + 'static,
     operation: F,
     cleanup: C,
 ) -> (
@@ -6010,9 +6024,16 @@ where
     C: Future<Output = std::result::Result<(), String>> + Send + 'static,
 {
     run_cancellation_safe_input(guard, async move {
-        let operation = timeout_at(deadline, operation).await.unwrap_or_else(|_| {
-            Err("type_text exceeded its 60-second execution deadline; input may be partial, inspect before retrying".to_string())
-        });
+        // The block drops the operation, and with it any held keys, before cleanup.
+        let operation = async {
+            let mut operation = std::pin::pin!(operation);
+            match timeout_at(deadline, &mut operation).await {
+                Ok(result) => result,
+                Err(_) if must_finish() => operation.await,
+                Err(_) => Err("type_text exceeded its 60-second execution deadline; input may be partial, inspect before retrying".to_string()),
+            }
+        }
+        .await;
         Ok(TypingOutcome {
             operation,
             cleanup: cleanup.await,
@@ -6283,7 +6304,8 @@ async fn run_kde_clipboard_paste_text(
             restore.chord = state;
         }
     };
-    // Leave the paste its settling time before the deadline.
+    // Start only with the settling time left before the deadline. A started
+    // chord is not cut by it, so on a slow portal the paste can settle later.
     let permit = permit.reserve(kde_clipboard_restore_delay(&text) + TYPE_TEXT_CLEANUP_TIMEOUT);
     let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
     let on_commit = || chord(PasteChord::Sent);
@@ -10007,6 +10029,7 @@ Box::pin(server.type_text_in_scope(
         let task = tokio::spawn(run_bounded_typing_input(
             guard,
             Instant::now() + Duration::from_millis(50),
+            || false,
             async move {
                 let _ = start_tx.send(());
                 std::future::pending::<std::result::Result<(), String>>().await
@@ -10037,6 +10060,7 @@ Box::pin(server.type_text_in_scope(
         let (guard, result) = run_bounded_typing_input(
             guard,
             Instant::now() + INPUT_CALL_TIMEOUT,
+            || false,
             async { Ok::<_, String>("literal é🦀") },
             async move {
                 tx.send(()).unwrap();
@@ -10068,6 +10092,7 @@ Box::pin(server.type_text_in_scope(
             let (guard, result) = run_bounded_typing_input(
                 guard,
                 Instant::now() + INPUT_CALL_TIMEOUT,
+                || false,
                 async move { Ok(Json(original)) },
                 async { Err("clipboard restore failed".to_string()) },
             )
@@ -10098,6 +10123,7 @@ Box::pin(server.type_text_in_scope(
             let (_, result) = run_bounded_typing_input(
                 guard,
                 Instant::now() + INPUT_CALL_TIMEOUT,
+                || false,
                 async { Err::<Json<ActionOutput>, _>("backend failed".to_string()) },
                 async move {
                     if cleanup_fails {
@@ -10120,12 +10146,37 @@ Box::pin(server.type_text_in_scope(
     }
 
     #[tokio::test]
+    async fn the_deadline_does_not_cut_a_started_paste() {
+        for (chord, started) in [
+            (PasteChord::Unsent, false),
+            (PasteChord::Sent, true),
+            (PasteChord::Released(Instant::now()), true),
+        ] {
+            let progress = paste_cleanup("x", None, chord);
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            let (_, result) = run_bounded_typing_input(
+                Arc::clone(&lock).lock_owned().await,
+                Instant::now(),
+                move || progress.lock().unwrap().paste_started(),
+                async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok(())
+                },
+                async { Ok(()) },
+            )
+            .await;
+            assert_eq!(result.unwrap().operation.is_ok(), started);
+        }
+    }
+
+    #[tokio::test]
     async fn typing_timeout_preserves_timeout_and_cleanup_warning() {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         let guard = Arc::clone(&lock).lock_owned().await;
         let (guard, result) = run_bounded_typing_input(
             guard,
             Instant::now(),
+            || false,
             std::future::pending::<std::result::Result<Json<ActionOutput>, String>>(),
             async { Err("portal release timed out".to_string()) },
         )

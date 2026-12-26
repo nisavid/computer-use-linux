@@ -128,6 +128,8 @@ type TargetCheck = Arc<dyn Fn() -> BoxFuture<'static, Result<(), String>> + Send
 /// cannot be cloned.
 pub(crate) struct Permit {
     scope: CallScope,
+    /// Set by `reserve`: the scope's deadline is then only the latest start.
+    reserved: bool,
     text: Option<String>,
     target: Target,
 }
@@ -288,6 +290,7 @@ impl CallScope {
     pub(crate) fn permit(&self, admission: Admission, target: Target) -> Permit {
         Permit {
             scope: self.clone(),
+            reserved: false,
             text: admission.text,
             target,
         }
@@ -321,10 +324,12 @@ impl Permit {
     }
 
     /// Refuse to start in the last `time` before the deadline, for input that
-    /// needs that long after it was sent.
+    /// needs that long after it was sent. Once such input has started,
+    /// [`Dispatch::check_deadline`] lets it finish.
     pub(crate) fn reserve(mut self, time: Duration) -> Self {
         let deadline = self.scope.deadline.checked_sub(time);
         self.scope.deadline = deadline.unwrap_or_else(Instant::now);
+        self.reserved = true;
         self
     }
 
@@ -387,9 +392,10 @@ impl Dispatch {
     }
 
     /// Whether the deadline still allows more input. For a sink that completes
-    /// a step also after a cancellation.
+    /// a step also after a cancellation. A deadline never cuts input that
+    /// reserved its time.
     pub(crate) fn check_deadline(&self) -> Result<(), Stopped> {
-        if Instant::now() < self.permit.scope.deadline {
+        if self.permit.reserved || Instant::now() < self.permit.scope.deadline {
             return Ok(());
         }
         Err(Stopped {
@@ -657,6 +663,24 @@ mod tests {
         let early = text_permit(&scope, "x").reserve(Duration::from_secs(4));
         assert!(early.commit().await.is_ok());
         assert!(scope.check().is_ok(), "the call keeps its own deadline");
+    }
+
+    #[tokio::test]
+    async fn a_deadline_cuts_started_input_only_if_it_reserved_no_time() {
+        let scope = testing::scope();
+        let paste = text_permit(&scope, "x").reserve(Duration::from_secs(5));
+        let mut paste = paste.commit().await.unwrap();
+        let mut chord = testing::permit().commit().await.unwrap();
+        for dispatch in [&mut paste, &mut chord] {
+            assert!(dispatch.check_deadline().is_ok());
+            testing::expire(&mut dispatch.permit.scope);
+        }
+        assert!(paste.check_deadline().is_ok());
+        let message = chord.check_deadline().unwrap_err().to_string();
+        assert!(message.contains("deadline after its input started"));
+        // A paste that proved it sent nothing must still start in time.
+        let message = reason(paste.unsent().commit().await).to_string();
+        assert!(message.ends_with("before dispatch. No input was sent."));
     }
 
     #[tokio::test]

@@ -77,12 +77,14 @@ KEY_REPLY_WITHHELD = "key-reply-withheld"
 # Cleanup's clipboard read and write, in milliseconds.
 SLOW_CLIPBOARD_MS = {SLOW_CLEANUP_READ: (2200, 1500), EXIT_EOF_LATE_SIGTERM: (2600, 2600)}
 # The call spends most of its 60 seconds waiting for Start. A paste with too
-# little time left is refused. One that just fits, over a slow portal, is still
-# settling when the deadline passes.
+# little time left is refused: the latest start for a short text is 55.5 seconds.
+# One that just fits is finished: over a slow portal, it gets its first key's
+# reply after the latest start, and the deadline passes in the middle of its keys.
 LATE_REFUSED = "late-refused"
 LATE_SENT = "late-sent"
-LATE_START_MS = {LATE_REFUSED: 56_500, LATE_SENT: 53_000}
-SLOW_KEY_MS = 1500
+LATE_START_MS = {LATE_REFUSED: 56_500, LATE_SENT: 54_900}
+LATEST_START_SECONDS = 55.5
+SLOW_KEY_MS = 2700
 CALL_SECONDS = 60
 # The shortest time between the last key release and the clipboard restore.
 SETTLE_SECONDS = 1.5
@@ -751,7 +753,7 @@ def scenario(binary, output, mode):
                     # A cancelled request may have no response; observe cleanup and
                     # serialization through the fixture and a subsequent request.
                     typing = None if mode in CANCELLATION_CASES else client.receive(
-                        2, time.monotonic() + (CALL_SECONDS + 15 if mode in LATE_START_MS else 10),
+                        2, time.monotonic() + (CALL_SECONDS + 20 if mode in LATE_START_MS else 10),
                     )
                     # A typing response follows its cleanup; cancelled requests have none.
                     restored = EXTERNAL if mode == CLIPBOARD_CHANGED else ORIGINAL
@@ -799,14 +801,20 @@ def scenario(binary, output, mode):
         return check_settled(fixture_events(output))
     if mode == LATE_SENT:
         events = fixture_events(output)
-        require(before_probe["keys"] == PASTE_KEYS, "expected one paste chord")
-        require(action_ok(typing), "the call did not report its paste")
+        if before_probe["keys"] != PASTE_KEYS or not action_ok(typing):
+            print(f"RED: started_paste_cut {before_probe['keys']} {action_payload(typing)}", file=sys.stderr)
+            return 1
         check_paste_effect(events, after_probe)
         called = next(event["time"] for event in map(json.loads, (output / "client.jsonl").read_text(
             encoding="utf-8").splitlines()) if event["message"].get("id") == 2)
-        restored_at = next(event["time"] for event in events
-                           if event["event"] == "clipboard_write" and event["value"] == ORIGINAL)
-        require(restored_at - called > CALL_SECONDS, "the paste settled before the deadline")
+        presses = [event["time"] - called for event in events
+                   if event["event"] == "keyboard" and event["state"] == 1]
+        require(presses[0] < LATEST_START_SECONDS < presses[1],
+                f"the first key's reply did not cross the latest start: {presses}")
+        releases = [event["time"] - called for event in events
+                    if event["event"] == "keyboard" and event["state"] == 0]
+        require(presses[1] < CALL_SECONDS < releases[0],
+                f"the deadline did not pass while the keys were held: {presses} {releases}")
         return check_settled(events)
     if mode == CLIPBOARD_CHANGED:
         events = fixture_events(output)

@@ -23,10 +23,12 @@ The fork carries these runtime behavior changes:
   If the chord was committed, cleanup first waits 1.5 to 4 seconds, by the
   text's length, from the release of its keys, because the application reads
   the clipboard some time after the chord. A failure, the deadline, a
-  cancellation, and a server exit do not shorten that wait. A chord is refused
-  when too little of the call's 60 seconds is left for that wait and the
-  release. A chord that completes
-  frees it after its keys' releases are confirmed. A chord that fails or is
+  cancellation, and a server exit do not shorten that wait. A chord does not
+  start when too little of the call's 60 seconds is left for that wait and the
+  release. Once its first key is sent, the deadline does not cut it: each key
+  has 3 seconds to be answered, so on a slow portal the call can take longer
+  than its 60 seconds and the cleanup. A chord that completes
+  frees the input lock after its keys' releases are confirmed. A chord that fails or is
   dropped with keys held frees it when its release task ends. The task tries
   to send the held keys' releases in turn within one shared 1-second bound,
   so some or all may go unsent, and then tries for 1 second to close the
@@ -67,8 +69,9 @@ The fork carries these runtime behavior changes:
   and Shift down and repeating, and a killed wtype left nothing held. So the
   server lifts the keys after killing xdotool or ydotool, but not after wtype.
   If that fails, the call's error says that a key or button may still be held
-  down. A portal chord that was started completes after a cancellation, but it
-  presses no further key after the deadline.
+  down. A portal chord that was started completes after a cancellation, unless
+  the portal takes more than a second to answer. A `press_key` chord presses no
+  further key after the deadline; a KDE paste chord is finished.
   Modifiers that the user held and that `xdotool --clearmodifiers` lifted stay
   up if it is killed. Releases and clipboard restoration need no permit and are
   bounded. Another backend takes over only from one that proved it sent

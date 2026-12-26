@@ -942,8 +942,8 @@ async fn send_key_chord(
     let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, dispatch.scope());
     let chord = async {
         for pressed in modifiers.iter().copied().chain(std::iter::once(key)) {
-            // A slow portal can take the chord past the deadline. A cancelled
-            // chord completes, within the grace below.
+            // A slow portal can take the chord past the deadline, which a paste
+            // chord ignores. A cancelled chord completes, within the grace below.
             dispatch.check_deadline()?;
             session.ensure_valid()?;
             release_guard.push(pressed);

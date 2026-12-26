@@ -51,8 +51,9 @@ creates a fresh evidence directory.
   stdin while the call waits.
 - `late-refused` answers `Start` so late that a paste could not settle before
   the 60-second deadline. `late-sent` answers it a little earlier and delays
-  each key reply by 1.5 seconds, so the paste is still settling at the deadline.
-  These two take about a minute each.
+  each key reply by 2.7 seconds. The first reply then arrives after the latest
+  time at which a paste may start, and the deadline passes while both keys are
+  held. These two take over a minute each.
 
 Use a fresh private evidence directory. Set `CANDIDATE_BINARY` to the
 absolute path of the admitted build to check. The command below assumes a
@@ -164,6 +165,10 @@ For `empty-text`, exit `0` requires a successful result containing
 keyboard notifications, and an unchanged field before the follow-up Escape.
 Exit `1` with `empty_text_reached_input_route` names the events that the
 request caused.
+
+For `late-sent`, exit `0` requires the whole chord, a successful result, and the
+synthetic paste. Exit `1` with `started_paste_cut` lists the keys and the result
+of a paste that was cut after its first key.
 
 For the control, `cancel-dispatched`, `paste-reply-timeout`, `late-sent`, and
 the exit cases that restore the clipboard, exit `0` also requires exactly one
