@@ -5,7 +5,10 @@ use std::{
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt as _},
     process::{Command as StdCommand, Output, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     thread,
     time::Instant as StdInstant,
 };
@@ -18,7 +21,7 @@ use tokio::{
 };
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
-const REAP_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_COMMAND_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const BLOCKING_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_BLOCKING_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -47,11 +50,6 @@ pub(crate) fn spawn_std_retrying_busy(command: &mut StdCommand) -> io::Result<st
             result => return result,
         }
     }
-}
-
-/// Tokio `Command::spawn` that retries a transient ETXTBSY.
-pub(crate) async fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
-    spawn_retrying_busy_checked(command, || Ok(())).await
 }
 
 async fn spawn_retrying_busy_checked(
@@ -515,9 +513,13 @@ fn timeout_error(action: &str, timeout: Duration) -> anyhow::Error {
 /// The process groups of this process's running helpers. An exit that skips
 /// destructors has to kill them itself.
 static LIVE_PROCESS_GROUPS: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+/// Set when the process is about to exit: a helper that starts now is killed.
+static EXITING: AtomicBool = AtomicBool::new(false);
 
-/// Kill every helper that this module is still running, with its descendants.
-pub(crate) fn kill_live_process_groups() {
+/// Kill every helper of this module, with its descendants. A blocking caller could
+/// otherwise start its next one, so that is killed too.
+pub(crate) fn stop_helpers() {
+    EXITING.store(true, Ordering::SeqCst);
     for pgid in LIVE_PROCESS_GROUPS.lock().unwrap().iter() {
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
@@ -533,7 +535,11 @@ struct ProcessGroupGuard {
 impl ProcessGroupGuard {
     fn new(pgid: i32) -> Self {
         LIVE_PROCESS_GROUPS.lock().unwrap().insert(pgid);
-        Self { pgid, armed: true }
+        let group = Self { pgid, armed: true };
+        if EXITING.load(Ordering::SeqCst) {
+            group.kill();
+        }
+        group
     }
 
     fn kill(&self) {
@@ -625,7 +631,7 @@ mod tests {
             drop(writer);
         });
 
-        let mut child = spawn_retrying_busy(&mut Command::new(&path))
+        let mut child = spawn_retrying_busy_checked(&mut Command::new(&path), || Ok(()))
             .await
             .expect("retry must outlast a 20 ms busy window");
         assert!(child.wait().await.unwrap().success());

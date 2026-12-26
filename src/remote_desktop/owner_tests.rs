@@ -179,6 +179,17 @@ fn keyboard(connection: &PortalConnection) -> PortalKeyboardSession {
         valid: Arc::new(AtomicBool::new(true)),
     }
 }
+/// A session whose input never becomes idle while the guard lives.
+pub(crate) async fn busy_keyboard() -> (impl Sized, PortalKeyboardSession) {
+    let bus = TestBus::start();
+    let portal = Portal::start(&bus).await;
+    let name = PORTAL_DESKTOP_SERVICE;
+    portal.connection.request_name(name).await.unwrap();
+    let connection = PortalConnection::new(bus.connect().await).await.unwrap();
+    let session = keyboard(&connection);
+    let input = Arc::clone(&session.input_lock).lock_owned().await;
+    ((input, portal, bus), session)
+}
 fn pointer(connection: &PortalConnection) -> PortalPointerSession {
     PortalPointerSession {
         connection: connection.clone(),
@@ -237,6 +248,7 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
             &[PortalKey::Keycode(29)],
             PortalKey::Keycode(30),
             permit(),
+            || {},
         )
         .await
         .unwrap();

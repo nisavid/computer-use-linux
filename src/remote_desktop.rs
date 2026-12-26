@@ -37,6 +37,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const PORTAL_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a chord may go on after its call was stopped, before its keys are
+/// released. It takes well under this unless the portal does not answer.
+pub(crate) const CHORD_STOP_GRACE: Duration = Duration::from_secs(1);
 
 const DEVICE_KEYBOARD: u32 = 1;
 const DEVICE_POINTER: u32 = 2;
@@ -890,14 +893,20 @@ pub(crate) struct ChordError {
 /// Press `key` while holding `modifiers`. Keysyms are resolved by the
 /// compositor against the live keymap, so remapped modifiers still act as
 /// the requested modifier; keycodes are physical positions.
+/// `on_commit` runs right before the first key is sent.
 pub(crate) async fn press_key_chord(
     session: &PortalKeyboardSession,
     modifiers: &[PortalKey],
     key: PortalKey,
     permit: Permit,
+    on_commit: impl FnOnce(),
 ) -> std::result::Result<(), ChordError> {
     let mut committed = false;
-    send_key_chord(session, modifiers, key, permit, &mut committed)
+    let on_commit = || {
+        committed = true;
+        on_commit();
+    };
+    send_key_chord(session, modifiers, key, permit, on_commit)
         .await
         .map_err(|error| ChordError { error, committed })
 }
@@ -907,30 +916,44 @@ async fn send_key_chord(
     modifiers: &[PortalKey],
     key: PortalKey,
     permit: Permit,
-    committed: &mut bool,
+    on_commit: impl FnOnce(),
 ) -> Result<()> {
-    let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
-    session.ensure_valid()?;
-    let proxy = remote_desktop_proxy(&session.connection).await?;
-    session.ensure_valid()?;
-    let dispatch = permit.commit().await?;
-    *committed = true;
-    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, dispatch.scope());
-    // A chord takes well under a second and holds keys throughout, so it is
-    // not interrupted.
-    for pressed in modifiers.iter().copied().chain(std::iter::once(key)) {
+    let ready = async {
+        let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
         session.ensure_valid()?;
-        release_guard.push(pressed);
-        notify_keyboard_key(&proxy, &session.session_handle, pressed, KEY_PRESSED).await?;
-    }
-    tokio::time::sleep(Duration::from_millis(35)).await;
-    notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED).await?;
-    release_guard.pop();
-    for modifier in modifiers.iter().rev() {
-        notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
+        let proxy = remote_desktop_proxy(&session.connection).await?;
+        session.ensure_valid()?;
+        Ok::<_, anyhow::Error>((input_guard, proxy))
+    };
+    let (input_guard, proxy) = permit.scope().run(ready).await??;
+    let dispatch = permit.commit().await?;
+    on_commit();
+    let mut release_guard = KeyboardReleaseGuard::new(session, input_guard, dispatch.scope());
+    let chord = async {
+        for pressed in modifiers.iter().copied().chain(std::iter::once(key)) {
+            session.ensure_valid()?;
+            release_guard.push(pressed);
+            notify_keyboard_key(&proxy, &session.session_handle, pressed, KEY_PRESSED).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        notify_keyboard_key(&proxy, &session.session_handle, key, KEY_RELEASED).await?;
         release_guard.pop();
+        for modifier in modifiers.iter().rev() {
+            notify_keyboard_key(&proxy, &session.session_handle, *modifier, KEY_RELEASED).await?;
+            release_guard.pop();
+        }
+        Ok(())
+    };
+    // A chord takes well under a second and holds keys throughout, so a stop
+    // interrupts it only when the portal does not answer.
+    tokio::select! {
+        biased;
+        result = chord => result,
+        () = async {
+            dispatch.cancelled().await;
+            tokio::time::sleep(CHORD_STOP_GRACE).await;
+        } => bail!("the call was stopped while the remote desktop portal did not answer a key"),
     }
-    Ok(())
 }
 
 impl PointerReleaseGuard {
@@ -2429,7 +2452,7 @@ fn request_token(prefix: &str) -> String {
 
 #[cfg(test)]
 #[path = "remote_desktop/owner_tests.rs"]
-mod owner_tests;
+pub(crate) mod owner_tests;
 
 #[cfg(test)]
 mod tests {

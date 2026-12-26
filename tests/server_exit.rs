@@ -52,6 +52,7 @@ impl Server {
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
             .env("COMPUTER_USE_LINUX_FORCE_XDOTOOL_KEYBOARD", "1")
             .env("COMPUTER_USE_LINUX_ENABLE_SHELL", "1")
+            .env("COMPUTER_USE_LINUX_SCREENSHOT_BACKEND", "gnome-screenshot")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -84,6 +85,24 @@ impl Server {
         self.call(2, "press_key", json!({"key": "ctrl+l"}));
         self.call(3, "press_key", json!({"key": "ctrl+w"}));
         wait_for_pid(&self.dir.join("pid"))
+    }
+
+    /// Call `tool`, whose helper program `name` is a fake that hangs. Returns
+    /// the fake's pid.
+    fn hang_helper(&mut self, tool: &str, name: &str) -> u32 {
+        let program = self.dir.join(name);
+        let pid = self.dir.join("helper-pid");
+        fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf %s $$ > '{}'\nexec sleep 60\n",
+                pid.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        self.call(2, tool, json!({}));
+        wait_for_pid(&pid)
     }
 
     fn signal(&self, signal: i32) {
@@ -173,5 +192,28 @@ fn a_signal_ends_an_idle_server_and_kills_a_running_shell_command() {
     while is_running(pid) {
         assert!(Instant::now() < deadline, "the command outlived the server");
         sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn an_exit_leaves_no_hung_probe_or_screenshot_program() {
+    for (tool, name) in [
+        ("doctor", "gnome-shell"),
+        ("screenshot", "gnome-screenshot"),
+    ] {
+        for signal in [Some(libc::SIGTERM), None] {
+            let mut server = Server::start();
+            let pid = server.hang_helper(tool, name);
+            match signal {
+                Some(signal) => server.signal(signal),
+                None => drop(server.stdin.take()),
+            }
+            server.wait();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while is_running(pid) {
+                assert!(Instant::now() < deadline, "{name} outlived the server");
+                sleep(Duration::from_millis(10));
+            }
+        }
     }
 }

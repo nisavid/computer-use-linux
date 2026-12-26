@@ -50,18 +50,11 @@ const SINKS: &[Sink] = &[
         &[
             ("src/server.rs::run_kde_clipboard_paste_text", Gated),
             ("src/server.rs::restore_kde_clipboard_text", Cleanup),
-            (
-                "src/server.rs::restore_kde_clipboard_text_in_cleanup",
-                Cleanup,
-            ),
         ],
     ),
     (
         "restore_kde_clipboard_text",
-        &[
-            ("src/server.rs::run_kde_clipboard_paste_text", Cleanup),
-            ("src/server.rs::finish_typing_cleanup", Cleanup),
-        ],
+        &[("src/server.rs::finish_typing_cleanup", Cleanup)],
     ),
     // Portal keyboard
     (
@@ -343,6 +336,14 @@ const SINKS: &[Sink] = &[
             ("src/server.rs::run_xdotool_or_fallback", Gated),
         ],
     ),
+    // The input queue. Whoever holds it can hold up every route.
+    (
+        ".input_operation_lock",
+        &[
+            ("src/server.rs::lock_input", Gated),
+            ("src/server.rs::commit_snapshot", NotInput),
+        ],
+    ),
     // Names that no function here uses. A route that brings one lists it above.
     ("perform_action(", &[]),
     ("press_key(", &[]),
@@ -355,6 +356,9 @@ const SINKS: &[Sink] = &[
     ("dispatchKeyEvent", &[]),
     ("dispatchMouseEvent", &[]),
     ("insertText", &[]),
+    ("\"paste-buffer\"", &[]),
+    ("pixelflux::send(", &[]),
+    ("pixelflux_send(", &[]),
     ("insert_text(", &[]),
     ("reis::", &[]),
     ("send-keys", &[]),
@@ -399,7 +403,16 @@ mod more_tests {
         Command::new("wtype");
     }
 }
+pub(crate) mod owner_tests {
+    fn fixture() {
+        Command::new("wtype");
+    }
+}
 fn after_tests() {
+    Command::new("tmux").arg("paste-buffer");
+    pixelflux::send(text);
+    pixelflux_send(text);
+    let _guard = self.input_operation_lock.lock().await;
     run_ydotool_sequence(&[]);
     portal_click(&session);
     self.perform_element_action(&params);
@@ -409,6 +422,13 @@ fn after_tests() {
         sink_sites("src/new.rs", source),
         [
             ("\"ydotool\"", "src/new.rs::sneaky".to_string()),
+            ("\"paste-buffer\"", "src/new.rs::after_tests".to_string()),
+            ("pixelflux::send(", "src/new.rs::after_tests".to_string()),
+            ("pixelflux_send(", "src/new.rs::after_tests".to_string()),
+            (
+                ".input_operation_lock",
+                "src/new.rs::after_tests".to_string(),
+            ),
             ("run_ydotool", "src/new.rs::after_tests".to_string()),
             ("click(", "src/new.rs::after_tests".to_string()),
             (
@@ -430,7 +450,7 @@ fn sink_sites(file: &str, source: &str) -> Vec<(&'static str, String)> {
             in_tests = line != "}";
             continue;
         }
-        if line.starts_with("mod ") && line.ends_with("tests {") {
+        if is_test_module(line) {
             in_tests = true;
             continue;
         }
@@ -449,6 +469,16 @@ fn sink_sites(file: &str, source: &str) -> Vec<(&'static str, String)> {
         }
     }
     sites
+}
+
+/// `mod … tests {` at the margin, with any visibility.
+fn is_test_module(line: &str) -> bool {
+    let after_visibility = match line.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.split_once(") ").map_or("", |(_, rest)| rest),
+        Some(rest) => rest.trim_start(),
+        None => line,
+    };
+    after_visibility.starts_with("mod ") && line.ends_with("tests {")
 }
 
 fn defined_function(code: &str) -> Option<&str> {

@@ -206,7 +206,7 @@ impl<D: EventSink> AbsPointer<D> {
         dispatch: Dispatch,
         rest: impl FnOnce(&mut Self, &Dispatch, PointerLanding) -> Result<T>,
     ) -> Attempt<T> {
-        if let Err(stopped) = dispatch.check_start() {
+        if let Err(stopped) = dispatch.check_step() {
             return Attempt::Failed(stopped.to_string());
         }
         let Ok(landing) = self.move_to(x, y) else {

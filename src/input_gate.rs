@@ -18,7 +18,10 @@ use futures_util::future::BoxFuture;
 use std::{
     fmt,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -132,6 +135,8 @@ pub(crate) struct Permit {
 /// A committed dispatch.
 pub(crate) struct Dispatch {
     permit: Permit,
+    /// Whether a step that can send input has run.
+    started: AtomicBool,
 }
 
 /// What a sink did with its permit.
@@ -148,8 +153,17 @@ pub(crate) enum Attempt<T> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Stopped {
     reason: StopReason,
-    /// Whether some of the call's input may already have been sent.
-    started: bool,
+    sent: Sent,
+}
+
+/// What the call had sent when it stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    Nothing,
+    /// Some of its input, perhaps.
+    Partly,
+    /// A change that its application has not answered.
+    Unanswered,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -162,19 +176,23 @@ enum StopReason {
 impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let seconds = INPUT_CALL_TIMEOUT.as_secs();
-        match (&self.reason, self.started) {
-            (StopReason::Cancelled, false) => f.write_str(INPUT_CANCELLED),
-            (StopReason::Deadline, false) => write!(
+        let what = match &self.reason {
+            StopReason::Target(message) => return write!(f, "{message} No input was sent."),
+            StopReason::Cancelled if self.sent == Sent::Nothing => {
+                return f.write_str(INPUT_CANCELLED)
+            }
+            StopReason::Cancelled => "was cancelled".to_string(),
+            StopReason::Deadline => format!("reached its {seconds}-second deadline"),
+        };
+        match self.sent {
+            Sent::Nothing => write!(f, "The call {what} before dispatch. No input was sent."),
+            Sent::Partly => write!(
                 f,
-                "The call reached its {seconds}-second deadline before dispatch. No input was sent."
+                "The call {what} after its input started; input may be partial, inspect before retrying."
             ),
-            (StopReason::Target(message), _) => write!(f, "{message} No input was sent."),
-            (StopReason::Cancelled, true) => f.write_str(
-                "The call was cancelled after its input started; input may be partial, inspect before retrying.",
-            ),
-            (StopReason::Deadline, true) => write!(
+            Sent::Unanswered => write!(
                 f,
-                "The call reached its {seconds}-second deadline after its input started; input may be partial, inspect before retrying."
+                "The call {what} before the application answered. The change may have been applied, or may still be applied later; inspect before retrying."
             ),
         }
     }
@@ -199,7 +217,7 @@ impl CallScope {
         self.deadline
     }
 
-    fn check_as(&self, started: bool) -> Result<(), Stopped> {
+    fn check_as(&self, sent: Sent) -> Result<(), Stopped> {
         let reason = if self.cancel.is_cancelled() || self.stop.is_cancelled() {
             StopReason::Cancelled
         } else if Instant::now() >= self.deadline {
@@ -207,12 +225,12 @@ impl CallScope {
         } else {
             return Ok(());
         };
-        Err(Stopped { reason, started })
+        Err(Stopped { reason, sent })
     }
 
     /// Whether the call may still start its input.
     pub(crate) fn check(&self) -> Result<(), Stopped> {
-        self.check_as(false)
+        self.check_as(Sent::Nothing)
     }
 
     async fn cancelled(&self) {
@@ -234,7 +252,7 @@ impl CallScope {
         };
         Err(Stopped {
             reason,
-            started: false,
+            sent: Sent::Nothing,
         })
     }
 
@@ -297,6 +315,19 @@ impl Permit {
         self.scope.check()
     }
 
+    /// The call's scope, for work that comes before or after the input.
+    pub(crate) fn scope(&self) -> CallScope {
+        self.scope.clone()
+    }
+
+    /// Refuse to start in the last `time` before the deadline, for input that
+    /// needs that long after it was sent.
+    pub(crate) fn reserve(mut self, time: Duration) -> Self {
+        let deadline = self.scope.deadline.checked_sub(time);
+        self.scope.deadline = deadline.unwrap_or_else(Instant::now);
+        self
+    }
+
     /// Replace the target, for a route that had to focus it again.
     pub(crate) fn with_target(self, target: Target) -> Self {
         Self { target, ..self }
@@ -310,7 +341,7 @@ impl Permit {
         if let Target::Checked(check) = &self.target {
             self.scope.run(check()).await?.map_err(|message| Stopped {
                 reason: StopReason::Target(message),
-                started: false,
+                sent: Sent::Nothing,
             })?;
             self.check()?;
         }
@@ -320,7 +351,10 @@ impl Permit {
             account.chars += text.chars().count();
             account.bytes += text.len();
         }
-        Ok(Dispatch { permit: self })
+        Ok(Dispatch {
+            permit: self,
+            started: AtomicBool::new(false),
+        })
     }
 }
 
@@ -329,16 +363,43 @@ impl Dispatch {
         self.permit.text()
     }
 
-    /// Whether the sink may still start, for one that can wait between its
-    /// commit and its first write.
-    pub(crate) fn check_start(&self) -> Result<(), Stopped> {
-        self.permit.check()
+    /// Whether the sink may run its next step, for one that can wait between
+    /// its commit and its first write.
+    pub(crate) fn check_step(&self) -> Result<(), Stopped> {
+        self.permit
+            .scope
+            .check_as(if self.started.load(Ordering::Relaxed) {
+                Sent::Partly
+            } else {
+                Sent::Nothing
+            })
+    }
+
+    /// Record that a step ran, so input may have been sent.
+    pub(crate) fn step_ran(&self) {
+        self.started.store(true, Ordering::Relaxed);
     }
 
     /// Whether the sink may send more. Call it between steps, where no key or
     /// button is held or where stopping releases it.
     pub(crate) fn checkpoint(&self) -> Result<(), Stopped> {
-        self.permit.scope.check_as(true)
+        self.permit.scope.check_as(Sent::Partly)
+    }
+
+    /// Wait for the application's answer to a change, unless the call stops
+    /// first. The application may still apply the change after that.
+    pub(crate) async fn answer<T>(&self, answer: impl Future<Output = T>) -> Result<T, Stopped> {
+        let scope = &self.permit.scope;
+        let reason = tokio::select! {
+            biased;
+            answered = answer => return Ok(answered),
+            () = scope.cancelled() => StopReason::Cancelled,
+            () = sleep_until(scope.deadline) => StopReason::Deadline,
+        };
+        Err(Stopped {
+            reason,
+            sent: Sent::Unanswered,
+        })
     }
 
     /// Completes when the call is cancelled or the server stops.
@@ -566,9 +627,39 @@ mod tests {
         let message = dispatch.checkpoint().unwrap_err().to_string();
         assert!(message.contains("may be partial"), "{message}");
         assert_eq!(
-            dispatch.check_start().unwrap_err().to_string(),
+            dispatch.check_step().unwrap_err().to_string(),
             INPUT_CANCELLED
         );
+        dispatch.step_ran();
+        let message = dispatch.check_step().unwrap_err().to_string();
+        assert!(message.contains("may be partial"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_reserve_refuses_only_input_that_would_start_too_late() {
+        let mut scope = testing::scope();
+        scope.deadline = Instant::now() + Duration::from_secs(5);
+        let late = text_permit(&scope, "x").reserve(Duration::from_secs(6));
+        let message = reason(late.commit().await).to_string();
+        assert!(message.contains("before dispatch. No input was sent."));
+        let early = text_permit(&scope, "x").reserve(Duration::from_secs(4));
+        assert!(early.commit().await.is_ok());
+        assert!(scope.check().is_ok(), "the call keeps its own deadline");
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_awaited_until_the_call_stops() {
+        let dispatch = testing::permit().commit().await.unwrap();
+        assert_eq!(dispatch.answer(async { 7 }).await, Ok(7));
+        let mut late = testing::permit().commit().await.unwrap();
+        testing::expire(&mut late.permit.scope);
+        dispatch.permit.scope.cancel.cancel();
+        for (dispatch, why) in [(dispatch, "was cancelled"), (late, "60-second deadline")] {
+            let stopped = dispatch.answer(std::future::pending::<()>()).await;
+            let message = stopped.unwrap_err().to_string();
+            assert!(message.contains(why), "{message}");
+            assert!(message.contains("may still be applied later; inspect"));
+        }
     }
 
     #[tokio::test]

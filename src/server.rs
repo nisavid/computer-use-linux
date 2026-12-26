@@ -46,7 +46,7 @@ use std::{
     pin::Pin,
     process::{Command, Output},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     task::Poll,
@@ -56,7 +56,7 @@ use tokio::{
     io::{AsyncRead, ReadBuf},
     process::Command as TokioCommand,
     signal::unix::{signal, Signal, SignalKind},
-    time::{sleep, timeout, timeout_at, Instant},
+    time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use xkeysym::key as xkey;
@@ -66,9 +66,9 @@ const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPE_TEXT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bound on lifting a key or button after an input program was killed.
 const INPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long an exiting server waits for input calls to stop and clean up. It
-/// covers a paste's settling delay and clipboard restore.
-const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an exiting server waits for input calls to stop and clean up. A
+/// test adds up the bounds of the steps that this covers.
+const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SCROLL_PAGES: f64 = 100.0;
 const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1813,7 +1813,7 @@ impl ComputerUseLinux {
                     scope.admit_action(),
                     self.input_target(window_and_focus(&window_target, focus.as_ref()), None),
                 );
-                return match press_key_chord(&session, &modifiers, key, permit).await {
+                return match press_key_chord(&session, &modifiers, key, permit, || {}).await {
                     Ok(()) => {
                         let notes = self.input_landing_notes(focus.as_ref(), false).await;
                         Json(with_notes(
@@ -2272,36 +2272,28 @@ pub async fn serve_mcp() -> Result<()> {
         signal = signals.next() => Err(signal),
     };
     calls.stop_token().cancel();
-    let signal = match served {
-        Ok(served) => {
-            // Clients often follow a closed stdin with SIGTERM. That signal
-            // still leaves the cleanup its time.
-            let mut signal = None;
-            let mut cleanup = std::pin::pin!(calls.wait_idle(EXIT_CLEANUP_TIMEOUT));
-            loop {
-                tokio::select! {
-                    _ = &mut cleanup => break,
-                    next = signals.next() => {
-                        if signal.replace(next).is_some() {
-                            break;
-                        }
-                    }
-                }
-            }
-            crate::command_runner::kill_live_process_groups();
-            match signal {
-                Some(signal) => signal,
-                None => return served,
+    let (served, mut signal) = match served {
+        Ok(served) => (served, None),
+        Err(signal) => (Ok(()), Some(signal)),
+    };
+    // Clients often follow a closed stdin with SIGTERM. That first signal still
+    // leaves the cleanup its time; a second one ends it.
+    let mut cleanup = std::pin::pin!(calls.wait_idle(EXIT_CLEANUP_TIMEOUT));
+    loop {
+        tokio::select! {
+            _ = &mut cleanup => break,
+            next = signals.next() => match signal {
+                None => signal = Some(next),
+                Some(_) => break,
             }
         }
-        Err(signal) => {
-            tokio::select! {
-                _ = calls.wait_idle(EXIT_CLEANUP_TIMEOUT) => {}
-                _ = signals.next() => {}
-            }
-            crate::command_runner::kill_live_process_groups();
-            signal
-        }
+    }
+    crate::command_runner::stop_helpers();
+    if KDE_CLIPBOARD_BORROWED.load(Ordering::SeqCst) {
+        report_unrestored_clipboard();
+    }
+    let Some(signal) = signal else {
+        return served;
     };
     die_by_signal(signal)
 }
@@ -3432,16 +3424,20 @@ impl ComputerUseLinux {
             && keysyms_for_text(&params.text).is_ok()
         {
             portal_attempted = true;
-            match self.ensure_portal_keyboard_session().await {
+            let session = self.ensure_portal_keyboard_session();
+            let session = match permit.scope().run(session).await {
+                Ok(session) => session,
+                Err(stopped) => {
+                    return Json(action_result_with_focus(
+                        "type_text",
+                        Err(stopped.into()),
+                        received,
+                        focus,
+                    ))
+                }
+            };
+            match session {
                 Ok(Some(session)) => {
-                    if let Err(stopped) = permit.check() {
-                        return Json(action_result_with_focus(
-                            "type_text",
-                            Err(stopped.into()),
-                            received,
-                            focus,
-                        ));
-                    }
                     // A consent dialog can move focus; verify it again.
                     if window_target.has_target() {
                         focus = match self.focus_target_for_input(&window_target).await {
@@ -3576,21 +3572,16 @@ impl ComputerUseLinux {
         cleanup: &Arc<Mutex<TypingCleanup>>,
         permit: Permit,
     ) -> Json<ActionOutput> {
-        let session = match permit.check() {
+        let scope = permit.scope();
+        let session = match scope.run(self.ensure_portal_keyboard_session()).await {
             Err(stopped) => Err(stopped.into()),
-            Ok(()) => {
-                let session = self.ensure_portal_keyboard_session().await;
-                match (permit.check(), session) {
-                    (Err(stopped), _) => Err(stopped.into()),
-                    (Ok(()), Ok(Some(session))) => Ok(session),
-                    (Ok(()), Ok(None)) => Err(KdeClipboardPasteError::before_text_input(
-                        "the remote desktop portal keyboard is unavailable".to_string(),
-                    )),
-                    (Ok(()), Err(error)) => Err(KdeClipboardPasteError::before_text_input(
-                        format!("{error:#}"),
-                    )),
-                }
-            }
+            Ok(Ok(Some(session))) => Ok(session),
+            Ok(Ok(None)) => Err(KdeClipboardPasteError::before_text_input(
+                "the remote desktop portal keyboard is unavailable".to_string(),
+            )),
+            Ok(Err(error)) => Err(KdeClipboardPasteError::before_text_input(format!(
+                "{error:#}"
+            ))),
         };
         let session = match session {
             Ok(session) => session,
@@ -3626,10 +3617,13 @@ impl ComputerUseLinux {
             self.input_target(window_and_focus(window_target, kde_focus.as_ref()), None),
         );
         match run_kde_clipboard_paste_text(&session, paste_shortcut, cleanup, permit).await {
-            Ok(message) => {
-                let notes = self.input_landing_notes(kde_focus.as_ref(), true).await;
+            Ok(()) => {
+                // A stop skips the notes, so that cleanup starts at once.
+                let notes = self.input_landing_notes(kde_focus.as_ref(), true);
+                let notes = scope.run(notes).await.unwrap_or_default();
+                let message = "Paste shortcut sent through KDE clipboard integration.";
                 Json(with_notes(
-                    successful_action_with_focus("type_text", &message, received, kde_focus),
+                    successful_action_with_focus("type_text", message, received, kde_focus),
                     notes,
                 ))
             }
@@ -5835,7 +5829,8 @@ fn typing_command_timeout(
         .filter(|remaining| !remaining.is_zero())
         .map(|remaining| remaining.min(preferred))
         .ok_or_else(|| {
-            "typing deadline reached; input may be partial, inspect before retrying".to_string()
+            "Too little time is left before the call's deadline to type the text. No input was sent."
+                .to_string()
         })
 }
 
@@ -5849,11 +5844,44 @@ struct TypingCleanup {
 struct KdeClipboardRestore {
     prepared: String,
     previous: String,
+    chord: PasteChord,
+}
+
+/// The application reads the clipboard some time after the paste chord, so the
+/// previous text must not come back too early.
+enum PasteChord {
+    Unsent,
+    /// Some of its keys may have been sent.
+    Sent,
+    Released(Instant),
+}
+
+/// Set while the clipboard may hold text that `type_text` put there.
+static KDE_CLIPBOARD_BORROWED: AtomicBool = AtomicBool::new(false);
+
+fn report_unrestored_clipboard() {
+    eprintln!("[computer-use-linux] The previous KDE clipboard contents were not restored.");
 }
 
 async fn finish_typing_cleanup(
     cleanup: Arc<Mutex<TypingCleanup>>,
 ) -> std::result::Result<(), String> {
+    finish_typing_cleanup_with(cleanup, |restore| async move {
+        restore_kde_clipboard_text(&restore.prepared, &restore.previous).await
+    })
+    .await
+}
+
+/// Release the keys, let a paste settle, and restore the clipboard once. Every
+/// end of a call comes through here: a result, an error, the deadline, a
+/// cancellation, and a server exit.
+async fn finish_typing_cleanup_with<Fut>(
+    cleanup: Arc<Mutex<TypingCleanup>>,
+    restore_clipboard: impl FnOnce(KdeClipboardRestore) -> Fut,
+) -> std::result::Result<(), String>
+where
+    Fut: Future<Output = std::result::Result<(), String>>,
+{
     let TypingCleanup { session, clipboard } = std::mem::take(&mut *cleanup.lock().unwrap());
     let mut errors = Vec::new();
     if let Some(session) = session {
@@ -5863,16 +5891,25 @@ async fn finish_typing_cleanup(
             .is_err()
         {
             session.invalidate_and_close();
-            errors.push("portal release cleanup timed out");
+            errors.push("portal release cleanup timed out".to_string());
         }
     }
     if let Some(restore) = clipboard {
-        if restore_kde_clipboard_text_in_cleanup(&restore.prepared, &restore.previous)
-            .await
-            .is_err()
-        {
-            errors.push("previous KDE clipboard contents could not be restored");
+        let released = match restore.chord {
+            PasteChord::Unsent => None,
+            PasteChord::Sent => Some(Instant::now()),
+            PasteChord::Released(at) => Some(at),
+        };
+        if let Some(released) = released {
+            sleep_until(released + kde_clipboard_restore_delay(&restore.prepared)).await;
         }
+        if let Err(error) = restore_clipboard(restore).await {
+            report_unrestored_clipboard();
+            errors.push(format!(
+                "previous KDE clipboard contents could not be restored: {error}"
+            ));
+        }
+        KDE_CLIPBOARD_BORROWED.store(false, Ordering::SeqCst);
     }
     if errors.is_empty() {
         Ok(())
@@ -5970,10 +6007,13 @@ async fn run_input_program(
         action,
         dispatch.cap(preferred_timeout),
         input,
-        || dispatch.check_start().map_err(std::io::Error::other),
+        || dispatch.check_step().map_err(std::io::Error::other),
         dispatch.cancelled(),
     )
     .await;
+    if !matches!(result, Err(CommandError::NotStarted(_))) {
+        dispatch.step_ran();
+    }
     if let (Err(CommandError::Unfinished(_)), Some(release)) = (&result, release) {
         let _ =
             output_with_timeout(release, "release keys or buttons", INPUT_RELEASE_TIMEOUT).await;
@@ -6044,7 +6084,9 @@ fn ydotool_success(output: Output) -> std::result::Result<Output, String> {
 fn command_error_message(action: &str, error: CommandError) -> String {
     match error {
         CommandError::NotStarted(error) => format!("failed to {action}: {error}"),
-        CommandError::Unfinished(error) => format!("{error:#}"),
+        CommandError::Unfinished(error) => {
+            format!("{error:#}; input may be partial, inspect before retrying")
+        }
     }
 }
 
@@ -6145,64 +6187,49 @@ fn literal_fallback_refused(reason: &str) -> String {
     )
 }
 
+/// Typing cleanup restores the clipboard, also when this is dropped midway.
 async fn run_kde_clipboard_paste_text(
     session: &PortalKeyboardSession,
     paste_shortcut: KdeClipboardPasteShortcut,
     cleanup: &Arc<Mutex<TypingCleanup>>,
     permit: Permit,
-) -> std::result::Result<String, KdeClipboardPasteError> {
-    permit.check()?;
-    let previous = kde_clipboard_contents().await;
-    permit.check()?;
+) -> std::result::Result<(), KdeClipboardPasteError> {
+    let previous = permit.scope().run(kde_clipboard_contents()).await?;
     let previous = previous.map_err(KdeClipboardPasteError::before_text_input)?;
     let text = permit.text().to_string();
+    KDE_CLIPBOARD_BORROWED.store(true, Ordering::SeqCst);
     cleanup.lock().unwrap().clipboard = Some(KdeClipboardRestore {
         prepared: text.clone(),
-        previous: previous.clone(),
+        previous,
+        chord: PasteChord::Unsent,
     });
-    // Keep ownership of a write that can take effect before its reply arrives;
-    // typing cleanup restores it conditionally.
+    // Wait for a write that can take effect before its reply arrives, so that
+    // the restore follows it.
     let write_result = kde_set_clipboard_contents(&text).await;
     permit.check()?;
     write_result.map_err(KdeClipboardPasteError::ambiguous_write)?;
 
-    let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
-    let paste_result = match press_key_chord(session, modifiers, key, permit).await {
-        Ok(()) => Ok(()),
-        // Typing cleanup restores the clipboard.
-        Err(ChordError { error, committed }) => match error.downcast::<Stopped>() {
-            Ok(stopped) => return Err(stopped.into()),
-            Err(error) => Err(kde_chord_error_message(&format!("{error:#}"), committed)),
-        },
+    let chord = |state| {
+        if let Some(restore) = &mut cleanup.lock().unwrap().clipboard {
+            restore.chord = state;
+        }
     };
-
-    // Restoring while the chord is still held could paste the restored text.
-    // On a timeout here, typing cleanup waits again; if that also times out, it
-    // invalidates the session and restores without waiting for it to close.
-    if timeout(TYPE_TEXT_CLEANUP_TIMEOUT, session.wait_for_input_idle())
-        .await
-        .is_err()
-    {
-        return match paste_result {
-            Ok(()) => Ok("Paste shortcut sent through KDE clipboard integration.".to_string()),
-            Err(error) => Err(KdeClipboardPasteError::portal_chord_error(error)),
-        };
-    }
-    sleep(kde_clipboard_restore_delay(&text)).await;
-    let restore_result = restore_kde_clipboard_text(&text, &previous).await;
-    if restore_result.is_ok() {
-        cleanup.lock().unwrap().clipboard = None;
-    }
-
-    match (paste_result, restore_result) {
-        (Ok(_), Ok(_)) => Ok("Paste shortcut sent through KDE clipboard integration.".to_string()),
-        (Err(error), Ok(_)) => Err(KdeClipboardPasteError::portal_chord_error(error)),
-        (Ok(_), Err(restore_error)) => Ok(format!(
-            "Paste shortcut sent through KDE clipboard integration. Warning: previous KDE clipboard contents could not be restored: {restore_error}"
-        )),
-        (Err(error), Err(restore_error)) => Err(KdeClipboardPasteError::portal_chord_error(
-            format!("{error}; previous KDE clipboard contents could not be restored: {restore_error}"),
-        )),
+    // Leave the paste its settling time before the deadline.
+    let permit = permit.reserve(kde_clipboard_restore_delay(&text) + TYPE_TEXT_CLEANUP_TIMEOUT);
+    let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
+    let on_commit = || chord(PasteChord::Sent);
+    match press_key_chord(session, modifiers, key, permit, on_commit).await {
+        Ok(()) => {
+            chord(PasteChord::Released(Instant::now()));
+            Ok(())
+        }
+        Err(ChordError { error, committed }) => Err(match error.downcast::<Stopped>() {
+            Ok(stopped) => stopped.into(),
+            Err(error) => KdeClipboardPasteError::portal_chord_error(kde_chord_error_message(
+                &format!("{error:#}"),
+                committed,
+            )),
+        }),
     }
 }
 
@@ -6218,7 +6245,9 @@ fn kde_chord_error_message(error: &str, committed: bool) -> String {
     }
 }
 
-/// Klipper has no compare-and-set method. Preserve a change already visible
+/// The read and the write each have their own bound, so a slow read cannot spend
+/// the write's. A read that times out restores nothing: without it, an external
+/// copy could be overwritten. Klipper has no compare-and-set method. Preserve a change already visible
 /// at restoration; the read and the following write are not atomic.
 async fn restore_kde_clipboard_text(
     prepared: &str,
@@ -6226,27 +6255,6 @@ async fn restore_kde_clipboard_text(
 ) -> std::result::Result<(), String> {
     if kde_clipboard_contents().await? == prepared {
         kde_set_clipboard_contents(previous).await?;
-    }
-    Ok(())
-}
-
-/// Cleanup bounds the Klipper read and the restoring write separately, so a
-/// slow read cannot spend the write's own bound. A read that times out
-/// restores nothing: without it, an external copy could be overwritten.
-async fn restore_kde_clipboard_text_in_cleanup(
-    prepared: &str,
-    previous: &str,
-) -> std::result::Result<(), String> {
-    let current = timeout(TYPE_TEXT_CLEANUP_TIMEOUT, kde_clipboard_contents())
-        .await
-        .map_err(|_| "Klipper read timed out".to_string())??;
-    if current == prepared {
-        timeout(
-            TYPE_TEXT_CLEANUP_TIMEOUT,
-            kde_set_clipboard_contents(previous),
-        )
-        .await
-        .map_err(|_| "Klipper write timed out".to_string())??;
     }
     Ok(())
 }
@@ -6351,44 +6359,29 @@ fn kde_clipboard_paste_chord(
 }
 
 async fn kde_clipboard_contents() -> std::result::Result<String, String> {
-    let connection = kde_clipboard_connection().await?;
-    let proxy = kde_clipboard_proxy(&connection).await?;
-    let output: String = kde_clipboard_dbus_operation(
-        "getClipboardContents",
-        proxy.call("getClipboardContents", &()),
-    )
-    .await?;
-    Ok(output)
+    kde_clipboard_dbus_operation("getClipboardContents", async {
+        let connection = ZbusConnection::session().await?;
+        let proxy = kde_clipboard_proxy(&connection).await?;
+        proxy.call("getClipboardContents", &()).await
+    })
+    .await
 }
 
 async fn kde_set_clipboard_contents(text: &str) -> std::result::Result<(), String> {
-    let connection = kde_clipboard_connection().await?;
-    let proxy = kde_clipboard_proxy(&connection).await?;
-    let _: () = kde_clipboard_dbus_operation(
-        "setClipboardContents",
-        proxy.call("setClipboardContents", &(text)),
-    )
-    .await?;
-    Ok(())
+    kde_clipboard_dbus_operation("setClipboardContents", async {
+        let connection = ZbusConnection::session().await?;
+        let proxy = kde_clipboard_proxy(&connection).await?;
+        proxy.call("setClipboardContents", &(text)).await
+    })
+    .await
 }
 
-async fn kde_clipboard_connection() -> std::result::Result<ZbusConnection, String> {
-    ZbusConnection::session()
-        .await
-        .map_err(|error| format!("failed to connect to session bus for KDE clipboard: {error}"))
-}
-
-async fn kde_clipboard_proxy(
-    connection: &ZbusConnection,
-) -> std::result::Result<ZbusProxy<'_>, String> {
-    kde_clipboard_dbus_operation(
-        "proxy creation",
-        ZbusProxy::new(
-            connection,
-            KDE_KLIPPER_SERVICE,
-            KDE_KLIPPER_PATH,
-            KDE_KLIPPER_INTERFACE,
-        ),
+async fn kde_clipboard_proxy(connection: &ZbusConnection) -> zbus::Result<ZbusProxy<'_>> {
+    ZbusProxy::new(
+        connection,
+        KDE_KLIPPER_SERVICE,
+        KDE_KLIPPER_PATH,
+        KDE_KLIPPER_INTERFACE,
     )
     .await
 }
@@ -6498,7 +6491,7 @@ async fn run_xdotool(
     match result {
         Ok(output) if output.status.success() => Attempt::Sent(output),
         Ok(output) => Attempt::Failed(command_output_error("xdotool", output)),
-        Err(CommandError::NotStarted(_)) => match dispatch.check_start() {
+        Err(CommandError::NotStarted(_)) => match dispatch.check_step() {
             Ok(()) => Attempt::Unsent(dispatch.unsent()),
             Err(stopped) => Attempt::Failed(stopped.to_string()),
         },
@@ -7075,7 +7068,9 @@ fn looks_like_desktop_app(name: &str, command: &str) -> bool {
 mod tests {
     use super::*;
     use crate::atspi_tree::{AccessibilityAction, Bounds};
+    use crate::command_runner::REAP_TIMEOUT;
     use crate::input_gate::{testing, INPUT_CALL_TIMEOUT, INPUT_CANCELLED};
+    use crate::remote_desktop::CHORD_STOP_GRACE;
     use crate::windows::{WindowBounds, GNOME_SHELL_EXTENSION_BACKEND};
     use std::os::unix::fs::PermissionsExt;
 
@@ -7220,8 +7215,153 @@ mod tests {
         })
         .await
         .expect("cancellation must end the program");
-        assert!(result.is_err());
+        assert_may_be_partial(result.unwrap_err());
         assert_eq!(xdotool.calls(), ["key ctrl+l", "up ctrl+l"]);
+    }
+
+    fn assert_may_be_partial(message: String) {
+        assert!(
+            message.contains("input may be partial, inspect"),
+            "{message}"
+        );
+        assert!(!message.contains("No input was sent"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_killed_or_late_input_program_reports_possible_partial_input() {
+        // Cancelled, and out of time.
+        let wtype = FakeInputProgram::new("-");
+        let scope = testing::scope();
+        let deadline = Instant::now() + INPUT_CALL_TIMEOUT;
+        let permit = scope.permit(scope.admit_text("text").unwrap(), Target::Unnamed);
+        let send = super::run_wtype_type_text_or_fallback_checked(
+            &wtype.program,
+            deadline,
+            permit,
+            |_| async { panic!("a started wtype must not be repeated") },
+        );
+        let (result, ()) = tokio::join!(send, cancel_after(&wtype, 1, &scope));
+        assert_may_be_partial(result.unwrap_err());
+
+        let xdotool = FakeInputProgram::new("key*");
+        let result = super::run_xdotool_or_fallback(
+            &xdotool.program,
+            &["key".to_string()],
+            &[],
+            Duration::from_millis(200),
+            testing::permit(),
+            |_| async { panic!("a started xdotool must not be repeated") },
+        )
+        .await;
+        assert_may_be_partial(result.unwrap_err());
+
+        let message = typing_command_timeout(Instant::now(), Duration::MAX).unwrap_err();
+        assert!(message.ends_with("No input was sent."), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_later_step_reports_possible_partial_input() {
+        let ydotool = FakeInputProgram::new("none");
+        let scope = testing::scope();
+        let dispatch = action_permit(&scope).commit().await.unwrap();
+        let step = ["click".to_string()];
+        let command = ydotool.ydotool();
+        command.run(&step, None, &dispatch).await.unwrap();
+        drop(scope.cancel_on_drop());
+        assert_may_be_partial(command.run(&step, None, &dispatch).await.unwrap_err());
+        assert_eq!(ydotool.calls(), ["click"]);
+    }
+
+    fn paste_cleanup(
+        text: &str,
+        session: Option<PortalKeyboardSession>,
+        chord: PasteChord,
+    ) -> Arc<Mutex<TypingCleanup>> {
+        Arc::new(Mutex::new(TypingCleanup {
+            session,
+            clipboard: Some(KdeClipboardRestore {
+                prepared: text.to_string(),
+                previous: "before".to_string(),
+                chord,
+            }),
+        }))
+    }
+
+    /// How long the cleanup takes until it restores the clipboard.
+    async fn restored_after(cleanup: Arc<Mutex<TypingCleanup>>) -> Duration {
+        let started = Instant::now();
+        let mut restored = None;
+        let _ = finish_typing_cleanup_with(cleanup, |restore| {
+            assert_eq!(restore.previous, "before");
+            restored = Some(started.elapsed());
+            async { Ok(()) }
+        })
+        .await;
+        restored.expect("the clipboard was not restored")
+    }
+
+    #[tokio::test]
+    async fn the_clipboard_comes_back_only_after_a_sent_paste_settled() {
+        let settle = kde_clipboard_restore_delay("x");
+        let head_start = Duration::from_millis(700);
+        // Counted from the release, not from the start of the cleanup.
+        let released = PasteChord::Released(Instant::now() - head_start);
+        let long = "x".repeat(TYPE_TEXT_MAX_CHARS);
+        let restored = tokio::join!(
+            restored_after(paste_cleanup("x", None, PasteChord::Unsent)),
+            restored_after(paste_cleanup("x", None, PasteChord::Sent)),
+            restored_after(paste_cleanup("x", None, released)),
+            restored_after(paste_cleanup(&long, None, PasteChord::Sent)),
+        );
+        for (actual, expected) in [
+            (restored.0, Duration::ZERO),
+            (restored.1, settle),
+            (restored.2, settle - head_start),
+            (restored.3, Duration::from_secs(4)),
+        ] {
+            let slack = Duration::from_millis(500);
+            let expected = expected.saturating_sub(Duration::from_millis(1))..expected + slack;
+            assert!(expected.contains(&actual), "{actual:?} not in {expected:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sent_paste_settles_even_when_its_key_release_times_out() {
+        let (_fixture, session) = crate::remote_desktop::owner_tests::busy_keyboard().await;
+        let cleanup = paste_cleanup("x", Some(session.clone()), PasteChord::Sent);
+        let restored = restored_after(cleanup).await;
+        assert!(restored >= TYPE_TEXT_CLEANUP_TIMEOUT + kde_clipboard_restore_delay("x"));
+        assert!(!session.is_valid());
+    }
+
+    #[tokio::test]
+    async fn a_failed_restore_is_tried_once_and_reported() {
+        let mut attempts = 0;
+        let cleanup = paste_cleanup("x", None, PasteChord::Unsent);
+        let error = finish_typing_cleanup_with(cleanup, |_| {
+            attempts += 1;
+            async { Err("Klipper is gone".to_string()) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(error.contains("could not be restored: Klipper is gone"));
+    }
+
+    #[test]
+    fn the_exit_wait_covers_the_longest_cleanup() {
+        let longest_text = "x".repeat(TYPE_TEXT_MAX_CHARS);
+        // A chord is stopped, its keys are released, the paste settles, and the
+        // clipboard is read and written.
+        let paste = CHORD_STOP_GRACE
+            + TYPE_TEXT_CLEANUP_TIMEOUT
+            + kde_clipboard_restore_delay(&longest_text)
+            + KDE_CLIPBOARD_DBUS_TIMEOUT * 2;
+        // A drag's program is killed, its button is released, and the drag's
+        // own release follows.
+        let drag = INPUT_RELEASE_TIMEOUT + INPUT_COMMAND_TIMEOUT + REAP_TIMEOUT * 3;
+        let margin = Duration::from_secs(1);
+        assert!(paste.max(drag) + margin <= EXIT_CLEANUP_TIMEOUT);
     }
 
     #[tokio::test]
@@ -7237,7 +7377,7 @@ mod tests {
             })
             .await
             .expect("cancellation must end the drag");
-            assert!(result.is_err());
+            assert_may_be_partial(result.unwrap_err());
             let calls = ydotool.calls();
             assert_eq!(calls.len(), sent + 1, "{calls:?}");
             assert_eq!(calls.last().unwrap(), "click 0x80");
@@ -7257,7 +7397,7 @@ mod tests {
         let command = ydotool.ydotool();
         let send = send_ydotool_steps(&command, steps(), action_permit(&scope));
         let (result, ()) = tokio::join!(send, cancel_after(&ydotool, 2, &scope));
-        assert!(result.is_err());
+        assert_may_be_partial(result.unwrap_err());
         assert_eq!(
             ydotool.calls(),
             [
@@ -7272,7 +7412,7 @@ mod tests {
         let command = ydotool.ydotool();
         let send = send_ydotool_steps(&command, steps(), action_permit(&scope));
         let (result, ()) = tokio::join!(send, cancel_after(&ydotool, 1, &scope));
-        assert!(result.is_err());
+        assert_may_be_partial(result.unwrap_err());
         assert_eq!(ydotool.calls(), ["mousemove --absolute -- 9 9"]);
     }
 
@@ -7451,7 +7591,7 @@ mod tests {
     async fn xdotool_text_reports_a_spent_deadline_before_cancellation() {
         // Both cases return before the xdotool command is built.
         for (deadline, expected) in [
-            (Instant::now(), "typing deadline reached"),
+            (Instant::now(), "Too little time is left"),
             (Instant::now() + INPUT_CALL_TIMEOUT, INPUT_CANCELLED),
         ] {
             let error = crate::input_gate::testing::with_permit(

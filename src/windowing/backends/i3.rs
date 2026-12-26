@@ -10,7 +10,9 @@ use tokio::process::Command as TokioCommand;
 pub const I3_BACKEND: &str = "i3";
 
 pub fn probe() -> BackendProbe {
-    match i3_msg_command().args(["-t", "get_tree"]).output() {
+    let mut command = i3_msg_command();
+    command.args(["-t", "get_tree"]);
+    match crate::command_runner::output_blocking(&mut command, "run i3-msg") {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let ok = matches!(
@@ -48,7 +50,7 @@ pub fn probe() -> BackendProbe {
             can_list_windows: false,
             can_focus_apps: false,
             can_focus_windows: false,
-            detail: error.to_string(),
+            detail: format!("{error:#}"),
         },
     }
 }
