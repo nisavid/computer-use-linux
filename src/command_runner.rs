@@ -4,11 +4,12 @@ use std::{
     future::Future,
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt as _},
-    process::{Command as StdCommand, Output, Stdio},
+    process::{Command as StdCommand, ExitStatus, Output, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
+    task::Poll,
     thread,
     time::Instant as StdInstant,
 };
@@ -194,9 +195,8 @@ pub(crate) fn output_blocking_with_timeout(
             }
         }
         if stdout_eof && stderr_eof {
-            match child.try_wait() {
+            match process_group.reap(|| child.try_wait()) {
                 Ok(Some(status)) => {
-                    process_group.disarm();
                     return Ok(Output {
                         status,
                         stdout: stdout_bytes,
@@ -358,7 +358,19 @@ async fn supervise_command(
                     .context("failed to read command stderr")
             };
             let ((), stdout, stderr) = tokio::try_join!(stdin, stdout, stderr)?;
-            let status = child.wait().await.context("failed to wait for command")?;
+            let mut wait = std::pin::pin!(child.wait());
+            let status = std::future::poll_fn(|context| {
+                let poll = || match wait.as_mut().poll(context) {
+                    Poll::Ready(status) => status.map(Some),
+                    Poll::Pending => Ok(None),
+                };
+                process_group
+                    .reap(poll)
+                    .transpose()
+                    .map_or(Poll::Pending, Poll::Ready)
+            })
+            .await
+            .context("failed to wait for command")?;
             Ok(Output {
                 status,
                 stdout,
@@ -374,10 +386,7 @@ async fn supervise_command(
     };
 
     let result = match completion {
-        Completion::Finished(Ok(output)) => {
-            process_group.disarm();
-            Ok(output)
-        }
+        Completion::Finished(Ok(output)) => Ok(output),
         Completion::Finished(Err(error)) => {
             terminate_command(
                 &mut child,
@@ -493,7 +502,9 @@ async fn terminate_command(
     stderr_reader: &mut JoinHandle<std::io::Result<Vec<u8>>>,
     stdin_writer: Option<&mut JoinHandle<std::io::Result<()>>>,
 ) {
+    // Retire the group before its leader is reaped.
     process_group.kill();
+    process_group.disarm();
     let _ = child.start_kill();
     let _ = tokio::time::timeout(REAP_TIMEOUT, child.wait()).await;
     stdout_reader.abort();
@@ -501,7 +512,6 @@ async fn terminate_command(
     if let Some(stdin_writer) = stdin_writer {
         stdin_writer.abort();
     }
-    process_group.disarm();
 }
 
 fn timeout_error(action: &str, timeout: Duration) -> anyhow::Error {
@@ -512,7 +522,8 @@ fn timeout_error(action: &str, timeout: Duration) -> anyhow::Error {
 }
 
 /// The process groups of this process's running helpers. An exit that skips
-/// destructors has to kill them itself.
+/// destructors has to kill them itself. Each entry's leader is still unreaped, so
+/// its id names no other group.
 static LIVE_PROCESS_GROUPS: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
 /// Set when the process is about to exit: a helper that starts now is killed.
 static EXITING: AtomicBool = AtomicBool::new(false);
@@ -549,6 +560,21 @@ impl ProcessGroupGuard {
                 libc::kill(-self.pgid, libc::SIGKILL);
             }
         }
+    }
+
+    /// Run `wait`, which reaps the leader if it returns a status. The entry goes
+    /// in the same step, because the id can be reused from then on.
+    fn reap(
+        &mut self,
+        wait: impl FnOnce() -> io::Result<Option<ExitStatus>>,
+    ) -> io::Result<Option<ExitStatus>> {
+        let mut groups = LIVE_PROCESS_GROUPS.lock().unwrap();
+        let status = wait()?;
+        if status.is_some() {
+            self.armed = false;
+            groups.remove(&self.pgid);
+        }
+        Ok(status)
     }
 
     fn disarm(&mut self) {
@@ -678,6 +704,84 @@ mod tests {
             panic!("the late child ran past the limit: {result:?}");
         };
         assert!(error.to_string().contains("timed out after 900 ms"));
+    }
+
+    fn is_zombie(pid: i32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| stat.rsplit(')').next().unwrap().starts_with(" Z"))
+    }
+
+    /// `stop_helpers` holds the registry while it signals. A leader that exits
+    /// then must stay unreaped, so that its id cannot name another group yet.
+    #[test]
+    fn a_sweep_never_sees_the_id_of_a_reaped_leader() {
+        fn run_blocking(script: String) -> Result<Output> {
+            let limit = Duration::from_secs(10);
+            output_blocking_with_timeout(
+                StdCommand::new("sh").args(["-c", &script]),
+                "run a leader",
+                limit,
+            )
+        }
+        fn run_async(script: String) -> Result<Output> {
+            let mut command = Command::new("sh");
+            command.args(["-c", &script]);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(output_with_timeout(
+                    command,
+                    "run a leader",
+                    Duration::from_secs(10),
+                ))
+        }
+        for (label, run) in [
+            ("blocking", run_blocking as fn(String) -> Result<Output>),
+            ("async", run_async),
+        ] {
+            let pid_path = temporary_pid_path(&format!("sweep-{label}"));
+            let go_path = pid_path.with_extension("go");
+            let script = format!(
+                "printf %s $$ > '{}'; until [ -e '{}' ]; do sleep 0.01; done",
+                pid_path.display(),
+                go_path.display()
+            );
+            let helper = thread::spawn(move || run(script));
+            let until = |ready: &dyn Fn() -> bool| {
+                let started = Instant::now();
+                while !ready() && started.elapsed() < Duration::from_secs(5) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                ready()
+            };
+            let pid = || fs::read_to_string(&pid_path).ok()?.parse::<i32>().ok();
+            assert!(
+                until(&|| pid().is_some()),
+                "{label}: the leader did not start"
+            );
+            let pid = pid().unwrap();
+            assert!(until(&|| LIVE_PROCESS_GROUPS
+                .lock()
+                .unwrap()
+                .contains(&pid)));
+
+            let sweep = LIVE_PROCESS_GROUPS.lock().unwrap();
+            fs::write(&go_path, "").unwrap();
+            let exited = until(&|| is_zombie(pid));
+            thread::sleep(Duration::from_millis(100));
+            let kept = is_zombie(pid) && sweep.contains(&pid);
+            drop(sweep);
+
+            assert!(helper.join().unwrap().unwrap().status.success());
+            assert!(
+                exited && kept,
+                "{label}: the leader was reaped during a sweep"
+            );
+            assert!(!LIVE_PROCESS_GROUPS.lock().unwrap().contains(&pid));
+            let _ = fs::remove_file(pid_path);
+            let _ = fs::remove_file(go_path);
+        }
     }
 
     #[tokio::test]
