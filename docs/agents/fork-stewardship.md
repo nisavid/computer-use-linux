@@ -25,9 +25,10 @@ The fork carries these runtime behavior changes:
   the clipboard some time after the chord. A failure, the deadline, a
   cancellation, and a server exit do not shorten that wait. A chord does not
   start when too little of the call's 60 seconds is left for that wait and the
-  release. Once its first key is sent, the deadline does not cut it: each key
-  has 3 seconds to be answered, so on a slow portal the call can take longer
-  than its 60 seconds and the cleanup. A chord that completes
+  release. Once its first key is sent, the deadline does not cut it, so on a
+  slow portal the call can take longer than its 60 seconds and the cleanup.
+  Each key press or release has 3 seconds to be answered; one that is not ends
+  the paste with an error. A chord that completes
   frees the input lock after its keys' releases are confirmed. A chord that fails or is
   dropped with keys held frees it when its release task ends. The task tries
   to send the held keys' releases in turn within one shared 1-second bound,
@@ -69,9 +70,9 @@ The fork carries these runtime behavior changes:
   and Shift down and repeating, and a killed wtype left nothing held. So the
   server lifts the keys after killing xdotool or ydotool, but not after wtype.
   If that fails, the call's error says that a key or button may still be held
-  down. A portal chord that was started completes after a cancellation, unless
-  the portal takes more than a second to answer. A `press_key` chord presses no
-  further key after the deadline; a KDE paste chord is finished.
+  down. After a cancellation, a portal chord that was started has up to one
+  second in total to complete. A `press_key` chord presses no further key after
+  the deadline; the deadline does not stop a KDE paste chord.
   Modifiers that the user held and that `xdotool --clearmodifiers` lifted stay
   up if it is killed. Releases and clipboard restoration need no permit and are
   bounded. Another backend takes over only from one that proved it sent
