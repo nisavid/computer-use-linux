@@ -80,7 +80,7 @@ CLOSED_STDERR_CASES = {f"exit-restore-fails{CLOSED_STDERR}", f"exit-second-signa
 # Fake portal never answers the press of a press_key call, and stdin closes.
 KEY_REPLY_WITHHELD = "key-reply-withheld"
 # Cleanup's clipboard read and write, in milliseconds.
-SLOW_CLIPBOARD_MS = {SLOW_CLEANUP_READ: (2200, 1500), EXIT_EOF_LATE_SIGTERM: (2600, None)}
+SLOW_CLIPBOARD_MS = {SLOW_CLEANUP_READ: (2200, 1500), EXIT_EOF_LATE_SIGTERM: (1900, None)}
 # The call spends most of its 60 seconds waiting for Start. A paste with too
 # little time left is refused: the latest start for a short text is 55.5 seconds.
 # One that just fits is finished: over a slow portal, it gets its first key's
@@ -602,7 +602,10 @@ def signal_during_cleanup(client, control, output, mode):
     if mode != "exit-second-signal":
         wait_for(lambda: True if signal_delivered(mcp, signal.SIGTERM) else None, 2, "signal pending")
         control.ReleaseBarrier(timeout=2)
-    require(time.monotonic() < held_at + KLIPPER_SECONDS,
+    # A server that ignores the second signal exits about KLIPPER_SECONDS after the
+    # hold. 0.5 seconds and the caller's limit of 2 stay below that.
+    allowed = 0.5 if mode == "exit-second-signal" else KLIPPER_SECONDS
+    require(time.monotonic() < held_at + allowed,
             "inconclusive: the test process was too slow to hold the cleanup")
     return signalled
 
