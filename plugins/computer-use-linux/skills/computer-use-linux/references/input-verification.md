@@ -49,8 +49,9 @@ about one application, explicitly target that application in every
    stops the new paste. Cleanup restores previous text only if the clipboard
    still contains the prepared value when it checks, preserving an external
    change made before that check; the check and the restoring write are not
-   atomic, and cleanup does not restore MIME data or history. Dispatch already in progress
-   finishes its cleanup. An ambiguous result does not authorize replay.
+   atomic, and cleanup does not restore MIME data or history. Cancelling text,
+   a drag, or a repeated click that is in progress stops it between steps and
+   releases what it pressed, so part of it may have landed. An ambiguous result does not authorize replay.
 
 Readiness reports describe available capabilities. Layout qualification is
 request-specific. Literal text uses a semantic KDE clipboard paste, portal

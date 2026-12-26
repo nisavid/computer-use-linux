@@ -46,14 +46,23 @@ The fork carries these runtime behavior changes:
   even when ydotool is available. For targeted literal `type_text`, focus is
   verified again after a portal request before dispatch or fallback. Every
   literal route, not only the KDE route, observes request cancellation before
-  dispatch; the non-KDE routes report an observed cancellation as "Text input
-  cancelled before dispatch." On both portal routes, the check is a one-shot
-  permit inside the helper that sends the keys, after its input-lock wait and
-  portal-owner lookup and before the first key: the non-KDE keysym helper
-  takes the KDE chord's permit in place of a last check in its caller, so a
-  wait added before dispatch cannot reopen the gap. Cancellation after the
-  first keysym does not stop the rest of the text; that stays a follow-up.
-  `scripts/paste_backend_test.py` covers these routes.
+  dispatch and reports it as "Input cancelled before dispatch. No input was
+  sent." `scripts/paste_backend_test.py` covers these routes.
+- Every input route (text, keys, pointer input, element actions, and
+  `set_value`) goes through the gate in `src/input_gate.rs`. A call gets a
+  scope with a 60-second deadline before it waits for the input lock. Each
+  sink takes a one-shot permit and commits it after its own waits, right
+  before its first irreversible write. The commit checks cancellation, the
+  deadline, and the named window's focus or element's owner, and the permit
+  owns the admitted text. A sink that sends several steps can stop between
+  them, and a running xdotool, ydotool, or wtype is killed. Releases and
+  clipboard restoration need no permit and are bounded. Another backend takes
+  over only from one that proved it sent nothing. Closing stdin, SIGTERM, and
+  SIGINT cancel every call, and the server waits up to 10 seconds for cleanup
+  and kills its remaining helper programs before it exits. Window changes and
+  screen capture do not use the gate. An AT-SPI mutation that was already sent
+  still waits for its reply without a bound. `tests/input_sinks.rs` lists the
+  functions that name a known sink, and `tests/server_exit.rs` covers the exit.
 - Input and window geometry, absolute pointer setup and drag use cached
   dimensions only (no screenshots), from an earlier explicit capture. Without
   them, optional feedback is omitted, the uinput absolute pointer is not
