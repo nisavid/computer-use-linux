@@ -75,7 +75,7 @@ GRANT_FOCUS_SCENARIOS = TARGETED_GRANT_SCENARIOS + tuple(CANCEL_REFOCUS_CALLS)
 SYSTEM_COMMAND_DIRECTORIES = ("/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin")
 GNOME_SCENARIOS = ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "gnome-late-chord") + tuple(name for name in GRANT_FOCUS_SCENARIOS if name.startswith("gnome-")) + tuple(name for name in FAILED_RELEASE_CALLS if name.startswith("gnome-"))
 # Scenarios that register the constructed window-control service.
-WINDOW_SCENARIOS = ("wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste") + GRANT_FOCUS_SCENARIOS + DRAG_SCENARIOS
+WINDOW_SCENARIOS = ("wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check") + GRANT_FOCUS_SCENARIOS + DRAG_SCENARIOS
 
 children: list[subprocess.Popen[bytes]] = []
 log_handles: list[Any] = []
@@ -308,7 +308,7 @@ class FixtureState:
         self.sessions: set[str] = set()
         self.focused_window = (
             OTHER_WINDOW
-            if os.environ.get("PASTE_FIXTURE_SCENARIO") in ("wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste")
+            if os.environ.get("PASTE_FIXTURE_SCENARIO") in ("wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check")
             else TARGET_WINDOW
         )
         self.other_field = OTHER_FIELD
@@ -648,9 +648,25 @@ class _KlipperObject(dbus.service.Object):
         super().__init__(bus_name, KLIPPER_PATH)
         self.state = state
 
-    @dbus.service.method(KLIPPER_IFACE, in_signature="", out_signature="s")
-    def getClipboardContents(self) -> str:
-        return self.state.clipboard_get()
+    @dbus.service.method(KLIPPER_IFACE, in_signature="", out_signature="s", async_callbacks=("reply", "error"))
+    def getClipboardContents(self, reply: Any, error: Any) -> None:
+        value = self.state.clipboard_get()
+        held = any(event["event"] == "clipboard_read_held" for event in self.state.trace)
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") != "targeted-slow-clipboard-check" or value != TEST_TEXT or held:
+            reply(value)
+            return
+
+        # The first read of the text is the check before the paste. The user
+        # changes windows while Klipper takes its time to answer.
+        def change_window() -> bool:
+            self.state.focused_window = OTHER_WINDOW
+            self.state.trace.append({"event": "user_focus_change", "focused_window": OTHER_WINDOW})
+            self.state.save()
+            return GLib.SOURCE_REMOVE
+        self.state.trace.append({"event": "clipboard_read_held"})
+        self.state.save()
+        GLib.timeout_add(200, change_window)
+        GLib.timeout_add(1500, lambda: (reply(value), GLib.SOURCE_REMOVE)[1])
 
     @dbus.service.method(KLIPPER_IFACE, in_signature="s", out_signature="", async_callbacks=("reply", "error"))
     def setClipboardContents(self, text: str, reply: Any, error: Any) -> None:
@@ -1115,6 +1131,8 @@ def run(binary: Path, evidence_path: Path | None) -> int:
         report["expected"]["clipboard"] = USER_CLIPBOARD
     if scenario == "targeted-copy-before-paste":
         report["expected"]["field"] = INITIAL_FIELD
+    if scenario == "targeted-slow-clipboard-check":
+        report["expected"].update({"field": INITIAL_FIELD, "focused_window": OTHER_WINDOW, "other_field": OTHER_FIELD})
     status = 1
     try:
         if scenario == "gnome-no-literal-backend":
@@ -1195,10 +1213,10 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                 failures.append({"field": "incidental screenshot requests", "expected": [], "observed": requests})
             if result.get("structuredContent", {}).get("ok") is not True:
                 failures.append({"field": "MCP targeted typing ok", "expected": True, "observed": result})
-        if scenario == "targeted-copy-before-paste":
+        if scenario in ("targeted-copy-before-paste", "targeted-slow-clipboard-check"):
             action = result.get("structuredContent", {})
             if any(event["event"] == "key" for event in observed["trace"]):
-                failures.append({"field": "keyboard dispatch", "expected": "none after another copy", "observed": observed["trace"]})
+                failures.append({"field": "keyboard dispatch", "expected": "none after a failed clipboard check", "observed": observed["trace"]})
             if action.get("ok") is not False or "No input was sent" not in str(action.get("message")):
                 failures.append({"field": "MCP refusal", "expected": "No input was sent", "observed": result})
         if scenario in ("cancel-prepared", "write-error", "portal-error", "release-delayed"):
@@ -1371,7 +1389,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="path to computer-use-linux MCP binary")
     parser.add_argument("--save-evidence", type=Path, help="optional path for synthetic-only JSON result")
-    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
+    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
     parser.add_argument("--backend", nargs=2, metavar=("STATE", "READY"), help=argparse.SUPPRESS)
     parser.add_argument("--inspect", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

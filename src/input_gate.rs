@@ -184,6 +184,9 @@ impl fmt::Display for Stopped {
                 return f.write_str(INPUT_CANCELLED)
             }
             StopReason::Cancelled => "was cancelled".to_string(),
+            StopReason::Deadline if self.sent == Sent::Nothing => {
+                format!("reached, or came too close to, its {seconds}-second deadline")
+            }
             StopReason::Deadline => format!("reached its {seconds}-second deadline"),
         };
         match self.sent {
@@ -658,7 +661,8 @@ mod tests {
         let mut scope = testing::scope();
         testing::expire(&mut scope);
         let message = reason(text_permit(&scope, "text").commit().await).to_string();
-        assert!(message.contains("60-second deadline before dispatch"));
+        assert!(message
+            .contains("reached, or came too close to, its 60-second deadline before dispatch"));
         assert!(message.ends_with("No input was sent."), "{message}");
         assert_eq!(account(&scope), TextAccount::default());
     }

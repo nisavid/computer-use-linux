@@ -100,6 +100,10 @@ const EXIT_CLEANUP_TIMEOUT: Duration = {
 const MAX_SCROLL_PAGES: f64 = 100.0;
 const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
+/// Limit on the clipboard check between the last focus check and the paste keys.
+/// It is short because the focus can change in the meantime. Without an answer in
+/// this time, the paste is refused.
+const KDE_CLIPBOARD_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 /// The refusal for a `get_app_state` whose snapshot a newer request replaced.
 const SUPERSEDED_APP_STATE_MESSAGE: &str = "This get_app_state request was superseded by a newer get_app_state request; use that request's result and snapshot_id, or call get_app_state again.";
 const KDE_KLIPPER_SERVICE: &str = "org.kde.klipper";
@@ -6312,7 +6316,10 @@ async fn run_kde_clipboard_paste_text(
 /// else while the target is checked. A copy made after this check, or one that
 /// Klipper may not report (such as a password manager's), can be pasted instead.
 async fn check_kde_clipboard_kept(prepared: String) -> std::result::Result<(), String> {
-    match kde_clipboard_contents().await {
+    let contents = timeout(KDE_CLIPBOARD_CHECK_TIMEOUT, kde_clipboard_contents())
+        .await
+        .unwrap_or_else(|_| Err("Klipper did not answer in time".to_string()));
+    match contents {
         Ok(current) if current == prepared => Ok(()),
         Ok(_) => Err("The clipboard changed before the paste.".to_string()),
         Err(error) => Err(format!(
@@ -7581,7 +7588,7 @@ mod tests {
             (cancelled, INPUT_CANCELLED),
             (
                 expired,
-                "The call reached its 60-second deadline before dispatch",
+                "The call reached, or came too close to, its 60-second deadline before dispatch",
             ),
         ] {
             let (press, scroll, click, drag, value, action, text) = {
@@ -7738,7 +7745,7 @@ Box::pin(server.type_text_in_scope(
         testing::expire_in(&mut late, TYPING_RELEASE_RESERVE);
         let cancelled = testing::scope();
         drop(cancelled.cancel_on_drop());
-        let spent = "The call reached its 60-second deadline before dispatch. No input was sent.";
+        let spent = "The call reached, or came too close to, its 60-second deadline before dispatch. No input was sent.";
         for (scope, expected) in [(late, spent), (cancelled, INPUT_CANCELLED)] {
             let permit = || scope.permit(scope.admit_text("text").unwrap(), Target::Unnamed);
             let xdotool = run_xdotool_type_text(&program.program, permit()).await;

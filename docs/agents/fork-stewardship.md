@@ -19,11 +19,12 @@ The fork carries these runtime behavior changes:
   permit path, not as physical keycodes. It observes request cancellation
   before its first paste key submission. The commit checks the named window's
   focus and then that Klipper still holds the text, because the user can copy
-  something else during that focus check; if it does not, the paste is refused
-  and the newer copy stays. A copy made after the check, or one that Klipper may
-  not report (such as a password manager's), can be pasted instead. It restores the previous clipboard
-  text only while Klipper still holds the pasted text, once, in the bounded
-  cleanup that ends every call, and only once the portal input lock is free.
+  something else during that focus check; if it does not, or does not answer
+  within half a second, the paste is refused; a newer copy stays. A copy made
+  after the check, or one that Klipper may not report (such as a password
+  manager's), can be pasted instead. It restores the previous clipboard text
+  only while Klipper still holds the pasted text, once, in the bounded cleanup
+  that ends every call, and only once the portal input lock is free.
   If the chord was committed, cleanup first waits 1.5 to 4 seconds, by the
   text's length, from the release of its keys, because the application reads
   the clipboard some time after the chord. A failure, the deadline, a
@@ -73,10 +74,10 @@ The fork carries these runtime behavior changes:
   is killed. In private test sessions, a killed xdotool or ydotool left a letter
   and Shift down and repeating, and a killed wtype left nothing held. So the
   server lifts the keys after killing xdotool or ydotool, but not after wtype.
-  It kills a typing program at the latest 4 seconds before the deadline, so that
-  lifting the keys fits before it, and starts none after that.
   If that fails, the call's error says that a key or button may still be held
-  down. After a cancellation, a portal chord that was started has up to one
+  down. The server kills a typing program at the latest 4 seconds before the
+  deadline, so that lifting the keys fits before it, and starts none after that.
+  After a cancellation, a portal chord that was started has up to one
   second in total to complete. A `press_key` chord presses no further key after
   the deadline; the deadline does not stop a KDE paste chord.
   Modifiers that the user held and that `xdotool --clearmodifiers` lifted stay

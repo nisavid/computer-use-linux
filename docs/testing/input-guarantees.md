@@ -73,6 +73,10 @@ The scenarios that cover the fork's literal-input guarantees are:
 - `targeted-copy-before-paste`: another application copies while the server checks
   the target's focus, after the clipboard write. The paste is refused with no key
   sent, and the newer copy stays on the clipboard.
+- `targeted-slow-clipboard-check`: Klipper takes 1.5 seconds to answer the
+  clipboard check before the paste, and the user changes windows meanwhile. The
+  paste is refused with no key sent, the other window's field stays as it was,
+  and the previous clipboard is restored.
 - `paste`, `clipboard-changed`, `write-error`, `portal-error`,
   `cancel-prepared`, `cancel-dispatched`, and `targeted-no-screenshot`: KDE
   paste, cleanup, and targeted input without screenshots.
