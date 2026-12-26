@@ -468,7 +468,11 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn expire(scope: &mut CallScope) {
-        scope.deadline = Instant::now();
+        expire_in(scope, Duration::ZERO);
+    }
+
+    pub(crate) fn expire_in(scope: &mut CallScope, time: Duration) {
+        scope.deadline = Instant::now() + time;
     }
 
     /// Run `sink` with a real permit whose scope is cancelled as soon as

@@ -67,6 +67,12 @@ const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPE_TEXT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bound on lifting a key or button after an input program was killed.
 const INPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+/// The time before the call's deadline by which a typing program is killed. Its
+/// reap, the release of its keys, and the release program's reap follow, with a
+/// second to spare: at the deadline, a release that still runs is dropped.
+const TYPING_RELEASE_RESERVE: Duration = INPUT_RELEASE_TIMEOUT
+    .saturating_add(REAP_TIMEOUT.saturating_mul(2))
+    .saturating_add(Duration::from_secs(1));
 const EXIT_CLEANUP_MARGIN: Duration = Duration::from_secs(1);
 /// How long an exiting server waits for input calls to stop and clean up: the
 /// longer of the two longest cleanups, plus a margin.
@@ -3420,7 +3426,7 @@ impl ComputerUseLinux {
             move || progress.lock().unwrap().paste_started(),
             async move {
                 Ok(server
-                    .type_text_inner(params, deadline, operation_cleanup, permit)
+                    .type_text_inner(params, operation_cleanup, permit)
                     .await)
             },
             async move {
@@ -3436,7 +3442,6 @@ impl ComputerUseLinux {
     async fn type_text_inner(
         &self,
         params: TypeTextParams,
-        deadline: Instant,
         cleanup: Arc<Mutex<TypingCleanup>>,
         mut permit: Permit,
     ) -> Json<ActionOutput> {
@@ -3552,7 +3557,7 @@ impl ComputerUseLinux {
         // ydotool's raw scancodes get re-mapped by X11 and mangle symbols and
         // digits (`_` → `%`, `1` → `+`) even on a plain US layout (issue #58).
         if self.should_prefer_xdotool_keyboard() {
-            let result = run_xdotool_type_text(deadline, permit).await;
+            let result = run_xdotool_type_text(Path::new("xdotool"), permit).await;
             let mut output = with_focus_context(
                 input_command_output("type_text", result, received),
                 focus.clone(),
@@ -3564,13 +3569,11 @@ impl ComputerUseLinux {
             return Json(output);
         }
         if self.should_prefer_wtype_keyboard() {
-            let result = run_wtype_type_text_or_fallback_checked(
-                Path::new("wtype"),
-                deadline,
-                permit,
-                |_| async { Err(literal_fallback_refused("wtype became unavailable")) },
-            )
-            .await;
+            let result =
+                run_wtype_type_text_or_fallback_checked(Path::new("wtype"), permit, |_| async {
+                    Err(literal_fallback_refused("wtype became unavailable"))
+                })
+                .await;
             let mut output = with_focus_context(
                 input_command_output("type_text", result, received),
                 focus.clone(),
@@ -3591,7 +3594,7 @@ impl ComputerUseLinux {
                 focus,
             ));
         }
-        let result = run_ydotool_type_text(deadline, permit)
+        let result = run_ydotool_type_text(permit)
             .await
             .map(|output| vec![output]);
         let mut output = action_result_with_focus("type_text", result, received, focus.clone());
@@ -5866,23 +5869,6 @@ fn typing_error(message: String) -> ActionOutput {
     }
 }
 
-fn typing_command_timeout(
-    deadline: Instant,
-    preferred: Duration,
-) -> std::result::Result<Duration, String> {
-    // Reserve command_runner's one-second reap, with a second to spare, and the
-    // release that follows a killed program.
-    deadline
-        .saturating_duration_since(Instant::now())
-        .checked_sub(Duration::from_secs(2) + INPUT_RELEASE_TIMEOUT)
-        .filter(|remaining| !remaining.is_zero())
-        .map(|remaining| remaining.min(preferred))
-        .ok_or_else(|| {
-            "Too little time is left before the call's deadline to type the text. No input was sent."
-                .to_string()
-        })
-}
-
 #[derive(Default)]
 struct TypingCleanup {
     session: Option<PortalKeyboardSession>,
@@ -6180,16 +6166,12 @@ fn command_error_message(action: &str, error: CommandError) -> String {
     }
 }
 
-async fn run_ydotool_type_text(
-    deadline: Instant,
-    permit: Permit,
-) -> std::result::Result<Output, String> {
+async fn run_ydotool_type_text(permit: Permit) -> std::result::Result<Output, String> {
     permit.check()?;
     let ydotool = YdotoolCommand::ready().await;
     permit.check()?;
     let ydotool = ydotool?;
-    let command_timeout = typing_command_timeout(deadline, ydotool_type_timeout(permit.text()))?;
-    let dispatch = permit.commit().await?;
+    let dispatch = permit.reserve(TYPING_RELEASE_RESERVE).commit().await?;
     // `ydotool type` presses only the main key block, evdev codes 1 to 57.
     let release = ["key", "-d", "1"]
         .map(str::to_string)
@@ -6199,7 +6181,7 @@ async fn run_ydotool_type_text(
     run_input_program(
         ydotool.command(&["type", "--file", "-"]),
         "run ydotool type",
-        command_timeout,
+        ydotool_type_timeout(dispatch.text()),
         Some(dispatch.text().as_bytes().to_vec()),
         Some(ydotool.command(&release)),
         &dispatch,
@@ -6614,20 +6596,20 @@ where
 }
 
 async fn run_xdotool_type_text(
-    deadline: Instant,
+    program: &Path,
     permit: Permit,
 ) -> std::result::Result<InputCommandResult, String> {
     let delay_ms = xdotool_type_delay_ms();
     let text = permit.text();
     let args = xdotool_type_args_with_delay(text, delay_ms);
     let release = xdotool_text_release_args(text);
-    let command_timeout = typing_command_timeout(deadline, xdotool_type_timeout(text, delay_ms))?;
+    let command_timeout = xdotool_type_timeout(text, delay_ms);
     run_xdotool_or_fallback(
-        Path::new("xdotool"),
+        program,
         &args,
         &release,
         command_timeout,
-        permit,
+        permit.reserve(TYPING_RELEASE_RESERVE),
         |_| async { Err(literal_fallback_refused("xdotool is unavailable")) },
     )
     .await
@@ -6658,7 +6640,6 @@ fn xdotool_text_release_args(text: &str) -> Vec<String> {
 
 async fn run_wtype_type_text_or_fallback_checked<F, Fut>(
     program: &Path,
-    deadline: Instant,
     permit: Permit,
     fallback: F,
 ) -> std::result::Result<InputCommandResult, String>
@@ -6680,13 +6661,12 @@ where
 
     let mut command = TokioCommand::new(program);
     command.arg("-");
-    let command_timeout = typing_command_timeout(deadline, ydotool_type_timeout(permit.text()))?;
-    let dispatch = permit.commit().await?;
+    let dispatch = permit.reserve(TYPING_RELEASE_RESERVE).commit().await?;
     // The compositor drops a killed wtype's virtual keyboard with its keys.
     let output = run_input_program(
         command,
         "run wtype",
-        command_timeout,
+        ydotool_type_timeout(dispatch.text()),
         Some(dispatch.text().as_bytes().to_vec()),
         None,
         &dispatch,
@@ -7184,7 +7164,6 @@ mod tests {
     async fn run_wtype_type_text_or_fallback_checked<F, Fut>(
         program: &Path,
         text: &str,
-        deadline: Instant,
         is_cancelled: &impl Fn() -> bool,
         fallback: F,
     ) -> std::result::Result<InputCommandResult, String>
@@ -7193,7 +7172,7 @@ mod tests {
         Fut: Future<Output = std::result::Result<Output, String>>,
     {
         testing::with_permit(text, is_cancelled, |permit| {
-            super::run_wtype_type_text_or_fallback_checked(program, deadline, permit, |_| async {
+            super::run_wtype_type_text_or_fallback_checked(program, permit, |_| async {
                 fallback().await.map(|output| vec![output])
             })
         })
@@ -7349,14 +7328,11 @@ mod tests {
         // Cancelled, and out of time.
         let wtype = FakeInputProgram::new("-");
         let scope = testing::scope();
-        let deadline = Instant::now() + INPUT_CALL_TIMEOUT;
         let permit = scope.permit(scope.admit_text("text").unwrap(), Target::Unnamed);
-        let send = super::run_wtype_type_text_or_fallback_checked(
-            &wtype.program,
-            deadline,
-            permit,
-            |_| async { panic!("a started wtype must not be repeated") },
-        );
+        let send =
+            super::run_wtype_type_text_or_fallback_checked(&wtype.program, permit, |_| async {
+                panic!("a started wtype must not be repeated")
+            });
         let (result, ()) = tokio::join!(send, cancel_after(&wtype, 1, &scope));
         assert_may_be_partial(result.unwrap_err());
 
@@ -7371,9 +7347,43 @@ mod tests {
         )
         .await;
         assert_may_be_partial(result.unwrap_err());
+    }
 
-        let message = typing_command_timeout(Instant::now(), Duration::MAX).unwrap_err();
-        assert!(message.ends_with("No input was sent."), "{message}");
+    #[tokio::test]
+    async fn a_late_target_check_leaves_time_to_release_the_keys() {
+        // Typing and its release both hang, so each is killed.
+        let xdotool = FakeInputProgram::new("*");
+        let mut scope = testing::scope();
+        testing::expire_in(&mut scope, Duration::from_millis(6_800));
+        let deadline = scope.deadline();
+        let target = Target::checked(|| async {
+            sleep(Duration::from_millis(2_400)).await;
+            Ok(())
+        });
+        let permit = scope.permit(scope.admit_text("a").unwrap(), target);
+        let program = xdotool.program.clone();
+        let input = Arc::new(tokio::sync::Mutex::new(()));
+        let (_, result) = run_bounded_typing_input(
+            input.lock_owned().await,
+            deadline,
+            || false,
+            async move { run_xdotool_type_text(&program, permit).await },
+            async { Ok(()) },
+        )
+        .await;
+        let message = result.unwrap().operation.err().unwrap();
+        assert!(
+            message.contains("a key or button may still be held down"),
+            "{message}"
+        );
+        assert_may_be_partial(message);
+        assert_eq!(
+            xdotool.calls(),
+            [
+                "type --clearmodifiers --delay 12 -- a",
+                "keyup --delay 0 U0061"
+            ]
+        );
     }
 
     #[tokio::test]
@@ -7697,7 +7707,6 @@ Box::pin(server.type_text_in_scope(
         let error = run_wtype_type_text_or_fallback_checked(
             Path::new("/bin/false"),
             "text",
-            Instant::now() + INPUT_CALL_TIMEOUT,
             &|| true,
             || async { panic!("unexpected fallback") },
         )
@@ -7708,22 +7717,26 @@ Box::pin(server.type_text_in_scope(
     }
 
     #[tokio::test]
-    async fn xdotool_text_reports_a_spent_deadline_before_cancellation() {
-        // Both cases return before the xdotool command is built.
-        for (deadline, expected) in [
-            (Instant::now(), "Too little time is left"),
-            (Instant::now() + INPUT_CALL_TIMEOUT, INPUT_CANCELLED),
-        ] {
-            let error = crate::input_gate::testing::with_permit(
-                "text",
-                || true,
-                |permit| run_xdotool_type_text(deadline, permit),
+    async fn typing_with_too_little_time_or_cancelled_runs_nothing() {
+        let program = FakeInputProgram::new("none");
+        let mut late = testing::scope();
+        testing::expire_in(&mut late, TYPING_RELEASE_RESERVE);
+        let cancelled = testing::scope();
+        drop(cancelled.cancel_on_drop());
+        let spent = "The call reached its 60-second deadline before dispatch. No input was sent.";
+        for (scope, expected) in [(late, spent), (cancelled, INPUT_CANCELLED)] {
+            let permit = || scope.permit(scope.admit_text("text").unwrap(), Target::Unnamed);
+            let xdotool = run_xdotool_type_text(&program.program, permit()).await;
+            let wtype = super::run_wtype_type_text_or_fallback_checked(
+                &program.program,
+                permit(),
+                |_| async { panic!("unexpected fallback") },
             )
-            .await
-            .err()
-            .unwrap();
-            assert!(error.starts_with(expected), "{error}");
+            .await;
+            assert_eq!(xdotool.err().unwrap(), expected);
+            assert_eq!(wtype.err().unwrap(), expected);
         }
+        assert!(program.calls().is_empty());
     }
 
     #[test]
@@ -9751,7 +9764,6 @@ Box::pin(server.type_text_in_scope(
                 run_wtype_type_text_or_fallback_checked(
                     &program,
                     "inert text",
-                    Instant::now() + INPUT_CALL_TIMEOUT,
                     &|| cancelled.get(),
                     || async { panic!("unexpected fallback") },
                 )
@@ -9845,13 +9857,9 @@ Box::pin(server.type_text_in_scope(
             .expect("make fake wtype executable");
         let text = "Zwölf Yaks aßen Öl über München";
 
-        let result = run_wtype_type_text_or_fallback_checked(
-            &wtype,
-            text,
-            Instant::now() + INPUT_CALL_TIMEOUT,
-            &|| false,
-            || async { panic!("available wtype must not fall back") },
-        )
+        let result = run_wtype_type_text_or_fallback_checked(&wtype, text, &|| false, || async {
+            panic!("available wtype must not fall back")
+        })
         .await
         .expect("wtype should succeed");
 
@@ -9865,7 +9873,6 @@ Box::pin(server.type_text_in_scope(
         let result = run_wtype_type_text_or_fallback_checked(
             Path::new("/definitely/missing/wtype"),
             "text",
-            Instant::now() + INPUT_CALL_TIMEOUT,
             &|| false,
             || async {
                 TokioCommand::new("sh")
@@ -9895,19 +9902,13 @@ Box::pin(server.type_text_in_scope(
         std::fs::set_permissions(&wtype, std::fs::Permissions::from_mode(0o700))
             .expect("make fake wtype executable");
 
-        let result = run_wtype_type_text_or_fallback_checked(
-            &wtype,
-            "text",
-            Instant::now() + INPUT_CALL_TIMEOUT,
-            &|| false,
-            || async {
-                std::fs::write(&fallback_marker, "ran").unwrap();
-                TokioCommand::new("true")
-                    .output()
-                    .await
-                    .map_err(|error| error.to_string())
-            },
-        )
+        let result = run_wtype_type_text_or_fallback_checked(&wtype, "text", &|| false, || async {
+            std::fs::write(&fallback_marker, "ran").unwrap();
+            TokioCommand::new("true")
+                .output()
+                .await
+                .map_err(|error| error.to_string())
+        })
         .await;
 
         assert!(result.is_err());
@@ -9983,11 +9984,6 @@ Box::pin(server.type_text_in_scope(
         assert!(validate_type_text(&p.text).is_err());
         let schema = serde_json::to_value(schemars::schema_for!(TypeTextParams)).unwrap();
         assert_eq!(schema["properties"]["text"]["maxLength"], 1000);
-        assert!(typing_command_timeout(Instant::now(), Duration::MAX).is_err());
-        assert!(
-            typing_command_timeout(Instant::now() + INPUT_CALL_TIMEOUT, Duration::MAX).unwrap()
-                <= Duration::from_secs(57)
-        );
     }
 
     #[tokio::test]

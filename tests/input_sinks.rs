@@ -244,7 +244,7 @@ const SINKS: &[Sink] = &[
     (
         "\"xdotool\"",
         &[
-            ("src/server.rs::run_xdotool_type_text", Gated),
+            ("src/server.rs::type_text_inner", Gated),
             ("src/server.rs::click_in_scope", Gated),
             ("src/server.rs::scroll_in_scope", Gated),
             ("src/server.rs::press_key_in_scope", Gated),

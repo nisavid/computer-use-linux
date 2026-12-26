@@ -69,6 +69,8 @@ The fork carries these runtime behavior changes:
   is killed. In private test sessions, a killed xdotool or ydotool left a letter
   and Shift down and repeating, and a killed wtype left nothing held. So the
   server lifts the keys after killing xdotool or ydotool, but not after wtype.
+  It kills a typing program at the latest 4 seconds before the deadline, so that
+  lifting the keys fits before it, and starts none after that.
   If that fails, the call's error says that a key or button may still be held
   down. After a cancellation, a portal chord that was started has up to one
   second in total to complete. A `press_key` chord presses no further key after
