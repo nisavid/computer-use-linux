@@ -6,6 +6,9 @@ use crate::atspi_tree::{
 };
 use crate::diagnostics::{doctor_report, setup_accessibility_report, DoctorReport, SetupReport};
 use crate::gnome_extension::{setup_window_targeting_report, WindowTargetingSetupReport};
+use crate::input_gate::{
+    CallScope, Permit, TEXT_INPUT_CANCELLED, TYPE_TEXT_MAX_CHARS, TYPE_TEXT_TIMEOUT,
+};
 use crate::remote_desktop::{
     click as portal_click, drag as portal_drag, keysyms_for_text, press_key_chord,
     press_key_chord_if, scroll as portal_scroll, start_portal_keyboard_session,
@@ -54,15 +57,11 @@ use xkeysym::key as xkey;
 use zbus::{Connection as ZbusConnection, Proxy as ZbusProxy};
 
 const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-const TYPE_TEXT_MAX_CHARS: usize = 1000;
-const TYPE_TEXT_MAX_BYTES: usize = 4000;
-const TYPE_TEXT_TIMEOUT: Duration = Duration::from_secs(60);
 const TYPE_TEXT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_SCROLL_PAGES: f64 = 100.0;
 const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 const KDE_PASTE_CANCELLED: &str = "Text input cancelled before paste dispatch.";
-const TEXT_INPUT_CANCELLED: &str = "Text input cancelled before dispatch.";
 /// The refusal for a `get_app_state` whose snapshot a newer request replaced.
 const SUPERSEDED_APP_STATE_MESSAGE: &str = "This get_app_state request was superseded by a newer get_app_state request; use that request's result and snapshot_id, or call get_app_state again.";
 const KDE_KLIPPER_SERVICE: &str = "org.kde.klipper";
@@ -1958,10 +1957,9 @@ impl ComputerUseLinux {
         Parameters(params): Parameters<TypeTextParams>,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Json<ActionOutput> {
-        let cancellation = context.ct.child_token();
-        let _cancel_on_drop = cancellation.clone().drop_guard();
-        self.run_type_text(params, move || cancellation.is_cancelled())
-            .await
+        let scope = CallScope::new(&context.ct);
+        let _cancel_on_drop = scope.cancel_on_drop();
+        self.type_text_in_scope(params, scope).await
     }
 
     #[tool(
@@ -3200,14 +3198,15 @@ impl ComputerUseLinux {
         }
     }
 
-    async fn run_type_text(
+    async fn type_text_in_scope(
         &self,
         params: TypeTextParams,
-        is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
+        mut scope: CallScope,
     ) -> Json<ActionOutput> {
-        if let Err(message) = validate_type_text(&params.text) {
-            return Json(typing_error(message));
-        }
+        let admission = match scope.admit_text(&params.text) {
+            Ok(admission) => admission,
+            Err(message) => return Json(typing_error(message)),
+        };
         // An empty KDE clipboard write may leave the previous clipboard in
         // place for the paste chord, so empty text reaches no input route.
         if params.text.is_empty() {
@@ -3220,7 +3219,8 @@ impl ComputerUseLinux {
             });
         }
         let input_guard = Arc::clone(&self.input_operation_lock).lock_owned().await;
-        let deadline = Instant::now() + TYPE_TEXT_TIMEOUT;
+        let deadline = scope.start_deadline(TYPE_TEXT_TIMEOUT);
+        let permit = scope.permit(admission);
         let server = self.clone();
         let cleanup = Arc::new(Mutex::new(TypingCleanup::default()));
         let operation_cleanup = Arc::clone(&cleanup);
@@ -3229,7 +3229,7 @@ impl ComputerUseLinux {
             deadline,
             async move {
                 Ok(server
-                    .type_text_inner(params, deadline, operation_cleanup, &is_cancelled)
+                    .type_text_inner(params, deadline, operation_cleanup, permit)
                     .await)
             },
             finish_typing_cleanup(cleanup),
@@ -3243,7 +3243,7 @@ impl ComputerUseLinux {
         params: TypeTextParams,
         deadline: Instant,
         cleanup: Arc<Mutex<TypingCleanup>>,
-        is_cancelled: &(impl Fn() -> bool + Sync),
+        permit: Permit,
     ) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
         let window_target = params.window_target();
@@ -3267,7 +3267,7 @@ impl ComputerUseLinux {
                     focus,
                     received,
                     &cleanup,
-                    is_cancelled,
+                    permit,
                 )
                 .await;
         }
@@ -3278,7 +3278,7 @@ impl ComputerUseLinux {
                 portal_attempted = true;
                 match self.ensure_portal_keyboard_session().await {
                     Ok(Some(session)) => {
-                        if is_cancelled() {
+                        if permit.is_cancelled() {
                             return Json(action_result_with_focus(
                                 "type_text",
                                 Err(TEXT_INPUT_CANCELLED.to_string()),
@@ -3304,7 +3304,7 @@ impl ComputerUseLinux {
                         // The focus check and the helper's lock and owner waits
                         // can all wait; the helper observes cancellation after
                         // them, before the first keysym is sent.
-                        match type_text_with_keysyms(&session, &keysyms, || !is_cancelled()).await {
+                        match type_text_with_keysyms(&session, &keysyms, permit).await {
                             Ok(false) => {
                                 return Json(action_result_with_focus(
                                     "type_text",
@@ -3360,36 +3360,7 @@ impl ComputerUseLinux {
         // ydotool's raw scancodes get re-mapped by X11 and mangle symbols and
         // digits (`_` → `%`, `1` → `+`) even on a plain US layout (issue #58).
         if self.should_prefer_xdotool_keyboard() {
-            let delay_ms = xdotool_type_delay_ms();
-            let args = xdotool_type_args_with_delay(&params.text, delay_ms);
-            let command_timeout = match typing_command_timeout(
-                deadline,
-                xdotool_type_timeout(&params.text, delay_ms),
-            ) {
-                Ok(value) => value,
-                Err(message) => {
-                    return Json(action_result_with_focus(
-                        "type_text",
-                        Err(message),
-                        received,
-                        focus,
-                    ))
-                }
-            };
-            let result = async {
-                if is_cancelled() {
-                    return Err(TEXT_INPUT_CANCELLED.to_string());
-                }
-                run_xdotool_or_fallback_with_timeout_checked(
-                    Path::new("xdotool"),
-                    &args,
-                    command_timeout,
-                    is_cancelled,
-                    || async { Err(literal_fallback_refused("xdotool is unavailable")) },
-                )
-                .await
-            }
-            .await;
+            let result = run_xdotool_type_text(&params.text, deadline, permit).await;
             let used_xdotool = result
                 .as_ref()
                 .is_ok_and(|result| result.backend == KeyboardCommandBackend::Xdotool);
@@ -3411,14 +3382,14 @@ impl ComputerUseLinux {
         if self.should_prefer_wtype_keyboard() {
             let text = params.text.clone();
             let result = async {
-                if is_cancelled() {
+                if permit.is_cancelled() {
                     return Err(TEXT_INPUT_CANCELLED.to_string());
                 }
                 run_wtype_type_text_or_fallback_checked(
                     Path::new("wtype"),
                     &text,
                     deadline,
-                    is_cancelled,
+                    permit,
                     || async { Err(literal_fallback_refused("wtype became unavailable")) },
                 )
                 .await
@@ -3455,7 +3426,7 @@ impl ComputerUseLinux {
         }
         let text = params.text.clone();
         let result = async {
-            run_ydotool_type_text(&text, deadline, is_cancelled)
+            run_ydotool_type_text(&text, deadline, permit)
                 .await
                 .map(|output| vec![output])
         }
@@ -3479,13 +3450,13 @@ impl ComputerUseLinux {
         focus: Option<WindowFocusResult>,
         received: Option<serde_json::Value>,
         cleanup: &Arc<Mutex<TypingCleanup>>,
-        is_cancelled: &(impl Fn() -> bool + Sync),
+        permit: Permit,
     ) -> Json<ActionOutput> {
-        let session = if is_cancelled() {
+        let session = if permit.is_cancelled() {
             Err(KdeClipboardPasteError::cancelled())
         } else {
             match self.ensure_portal_keyboard_session().await {
-                _ if is_cancelled() => Err(KdeClipboardPasteError::cancelled()),
+                _ if permit.is_cancelled() => Err(KdeClipboardPasteError::cancelled()),
                 Ok(Some(session)) => Ok(session),
                 Ok(None) => Err(KdeClipboardPasteError::before_text_input(
                     "the remote desktop portal keyboard is unavailable".to_string(),
@@ -3525,9 +3496,7 @@ impl ComputerUseLinux {
         };
         let paste_shortcut = kde_clipboard_paste_shortcut(window_target, kde_focus.as_ref()).await;
         let _clipboard_guard = self.kde_clipboard_lock.lock().await;
-        match run_kde_clipboard_paste_text(&session, text, paste_shortcut, cleanup, is_cancelled)
-            .await
-        {
+        match run_kde_clipboard_paste_text(&session, text, paste_shortcut, cleanup, permit).await {
             Ok(message) => {
                 let notes = self.input_landing_notes(kde_focus.as_ref(), true).await;
                 Json(with_notes(
@@ -5667,14 +5636,6 @@ fn typing_error(message: String) -> ActionOutput {
     }
 }
 
-fn validate_type_text(text: &str) -> std::result::Result<(), String> {
-    if text.len() > TYPE_TEXT_MAX_BYTES || text.chars().count() > TYPE_TEXT_MAX_CHARS {
-        Err(format!("text exceeds the {TYPE_TEXT_MAX_CHARS}-character / {TYPE_TEXT_MAX_BYTES}-byte limit; send smaller requests"))
-    } else {
-        Ok(())
-    }
-}
-
 fn typing_command_timeout(
     deadline: Instant,
     preferred: Duration,
@@ -5829,13 +5790,13 @@ async fn run_ydotool(args: &[String]) -> std::result::Result<Output, String> {
 async fn run_ydotool_type_text(
     text: &str,
     deadline: Instant,
-    is_cancelled: &(impl Fn() -> bool + Sync),
+    permit: Permit,
 ) -> std::result::Result<Output, String> {
-    if is_cancelled() {
+    if permit.is_cancelled() {
         return Err(TEXT_INPUT_CANCELLED.to_string());
     }
     let support = ydotool::ensure_supported_async().await;
-    if is_cancelled() {
+    if permit.is_cancelled() {
         return Err(TEXT_INPUT_CANCELLED.to_string());
     }
     let support = support?;
@@ -5843,13 +5804,19 @@ async fn run_ydotool_type_text(
     let mut command = TokioCommand::new(&support.executable);
     command.args(["type", "--file", "-"]);
     command.env("YDOTOOL_SOCKET", socket);
+    let command_timeout = typing_command_timeout(deadline, ydotool_type_timeout(text))?;
+    let Some(dispatch) = permit.commit() else {
+        return Err(format!(
+            "failed to run ydotool type: {TEXT_INPUT_CANCELLED}"
+        ));
+    };
     let output = crate::command_runner::output_with_stdin_checked(
         command,
         "run ydotool type",
-        typing_command_timeout(deadline, ydotool_type_timeout(text))?,
+        command_timeout,
         text.as_bytes().to_vec(),
         || {
-            if is_cancelled() {
+            if dispatch.is_cancelled() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     TEXT_INPUT_CANCELLED,
@@ -5942,13 +5909,13 @@ async fn run_kde_clipboard_paste_text(
     text: &str,
     paste_shortcut: KdeClipboardPasteShortcut,
     cleanup: &Arc<Mutex<TypingCleanup>>,
-    is_cancelled: &(impl Fn() -> bool + Sync),
+    permit: Permit,
 ) -> std::result::Result<String, KdeClipboardPasteError> {
-    if is_cancelled() {
+    if permit.is_cancelled() {
         return Err(KdeClipboardPasteError::cancelled());
     }
     let previous = kde_clipboard_contents().await;
-    if is_cancelled() {
+    if permit.is_cancelled() {
         return Err(KdeClipboardPasteError::cancelled());
     }
     let previous = previous.map_err(KdeClipboardPasteError::before_text_input)?;
@@ -5959,7 +5926,7 @@ async fn run_kde_clipboard_paste_text(
     // Keep ownership of a write that can take effect before its reply arrives;
     // typing cleanup restores it conditionally.
     let write_result = kde_set_clipboard_contents(text).await;
-    if is_cancelled() {
+    if permit.is_cancelled() {
         return Err(KdeClipboardPasteError::cancelled());
     }
     write_result.map_err(KdeClipboardPasteError::ambiguous_write)?;
@@ -5967,7 +5934,7 @@ async fn run_kde_clipboard_paste_text(
     let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
     let mut committed = false;
     let chord = press_key_chord_if(session, modifiers, key, || {
-        committed = !is_cancelled();
+        committed = permit.commit().is_some();
         committed
     })
     .await;
@@ -6360,11 +6327,32 @@ where
     }
 }
 
+async fn run_xdotool_type_text(
+    text: &str,
+    deadline: Instant,
+    permit: Permit,
+) -> std::result::Result<KeyboardCommandResult, String> {
+    let delay_ms = xdotool_type_delay_ms();
+    let args = xdotool_type_args_with_delay(text, delay_ms);
+    let command_timeout = typing_command_timeout(deadline, xdotool_type_timeout(text, delay_ms))?;
+    let Some(dispatch) = permit.commit() else {
+        return Err(TEXT_INPUT_CANCELLED.to_string());
+    };
+    run_xdotool_or_fallback_with_timeout_checked(
+        Path::new("xdotool"),
+        &args,
+        command_timeout,
+        &|| dispatch.is_cancelled(),
+        || async { Err(literal_fallback_refused("xdotool is unavailable")) },
+    )
+    .await
+}
+
 async fn run_wtype_type_text_or_fallback_checked<F, Fut>(
     program: &Path,
     text: &str,
     deadline: Instant,
-    is_cancelled: &impl Fn() -> bool,
+    permit: Permit,
     fallback: F,
 ) -> std::result::Result<KeyboardCommandResult, String>
 where
@@ -6387,13 +6375,17 @@ where
 
     let mut command = TokioCommand::new(program);
     command.arg("-");
+    let command_timeout = typing_command_timeout(deadline, ydotool_type_timeout(text))?;
+    let Some(dispatch) = permit.commit() else {
+        return Err(format!("failed to run wtype: {TEXT_INPUT_CANCELLED}"));
+    };
     let output = crate::command_runner::output_with_stdin_checked(
         command,
         "run wtype",
-        typing_command_timeout(deadline, ydotool_type_timeout(text))?,
+        command_timeout,
         text.as_bytes().to_vec(),
         || {
-            if is_cancelled() {
+            if dispatch.is_cancelled() {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     TEXT_INPUT_CANCELLED,
@@ -6874,6 +6866,83 @@ mod tests {
     use crate::atspi_tree::{AccessibilityAction, Bounds};
     use crate::windows::{WindowBounds, GNOME_SHELL_EXTENSION_BACKEND};
     use std::os::unix::fs::PermissionsExt;
+
+    // The typing tests below predate `input_gate`. These adapters keep their
+    // calls as written while a real permit reaches the code under test.
+    fn validate_type_text(text: &str) -> std::result::Result<(), String> {
+        CallScope::new(&Default::default())
+            .admit_text(text)
+            .map(|_| ())
+    }
+
+    impl ComputerUseLinux {
+        async fn run_type_text(
+            &self,
+            params: TypeTextParams,
+            is_cancelled: impl Fn() -> bool,
+        ) -> Json<ActionOutput> {
+            assert!(!is_cancelled(), "this adapter only starts live calls");
+            self.type_text_in_scope(params, CallScope::new(&Default::default()))
+                .await
+        }
+    }
+
+    async fn run_wtype_type_text_or_fallback_checked<F, Fut>(
+        program: &Path,
+        text: &str,
+        deadline: Instant,
+        is_cancelled: &impl Fn() -> bool,
+        fallback: F,
+    ) -> std::result::Result<KeyboardCommandResult, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = std::result::Result<Output, String>>,
+    {
+        crate::input_gate::testing::with_permit(text, is_cancelled, |permit| {
+            super::run_wtype_type_text_or_fallback_checked(
+                program, text, deadline, permit, fallback,
+            )
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn wtype_cancelled_at_commit_reports_the_command_and_runs_nothing() {
+        // Never executed: /bin/false would report an exit status instead.
+        let error = run_wtype_type_text_or_fallback_checked(
+            Path::new("/bin/false"),
+            "text",
+            Instant::now() + TYPE_TEXT_TIMEOUT,
+            &|| true,
+            || async { panic!("unexpected fallback") },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            error,
+            "failed to run wtype: Text input cancelled before dispatch."
+        );
+    }
+
+    #[tokio::test]
+    async fn xdotool_text_reports_a_spent_deadline_before_cancellation() {
+        // Both cases return before the xdotool command is built.
+        for (deadline, expected) in [
+            (Instant::now(), "typing deadline reached"),
+            (Instant::now() + TYPE_TEXT_TIMEOUT, TEXT_INPUT_CANCELLED),
+        ] {
+            let error = crate::input_gate::testing::with_permit(
+                "text",
+                || true,
+                |permit| run_xdotool_type_text("text", deadline, permit),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(error.starts_with(expected), "{error}");
+        }
+    }
 
     #[test]
     fn process_discovery_omits_arguments_and_preserves_matching() {

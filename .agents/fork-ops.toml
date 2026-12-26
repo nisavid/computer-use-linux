@@ -271,6 +271,20 @@ notes = "Process discovery exposes names rather than full argv. type_text bounds
 
 [[local_surfaces]]
 kind = "other"
+path = "src/input_gate.rs"
+domain = "runtime"
+portability_hint = "fork-specific"
+notes = "Per-call input scope (cancellation, deadline, text limits and account) and the one-shot permit that each type_text route's sink takes. Only type_text uses it; tests/input_sinks.rs lists the functions that name a known sink or a known ungated helper."
+
+[[local_surfaces]]
+kind = "other"
+path = "tests/input_sinks.rs"
+domain = "validation"
+portability_hint = "fork-specific"
+notes = "Source check that fails when a function it does not list uses a name it does: a known text, key, pointer, or element-action sink, or a known ungated input helper. The names are kept by hand, so a helper without a row is missed. Its header states the other limits."
+
+[[local_surfaces]]
+kind = "other"
 path = "src/remote_desktop.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
