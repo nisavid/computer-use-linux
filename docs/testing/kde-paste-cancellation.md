@@ -42,11 +42,13 @@ creates a fresh evidence directory.
   with Escape queued behind it. `start-hangs-eof` closes stdin instead.
 - `exit-eof`, `exit-sigterm`, and `exit-eof-sigterm` end the server right after
   the paste chord. `exit-eof-late-sigterm` slows the restoration and sends
-  SIGTERM 5.6 seconds after closing stdin, when only cleanup is still running.
-  `exit-second-signal` sends SIGTERM twice, and
-  `exit-restore-fails` fails the clipboard read that precedes restoration. Both
-  also run with the suffix `-closed-stderr`, where the server's stderr is a pipe
-  whose read end is closed.
+  SIGTERM at least 5.3 seconds after closing stdin, when only cleanup is still
+  running. `exit-second-signal` sends SIGTERM twice. In these two and in
+  `exit-eof-sigterm`, fake Klipper holds a reply that the cleanup waits for until
+  the last signal was sent, so that the cleanup cannot end first.
+  `exit-restore-fails` fails the clipboard read that precedes restoration. It and
+  `exit-second-signal` also run with the suffix `-closed-stderr`, where the
+  server's stderr is a pipe whose read end is closed.
 - `key-reply-withheld` never answers the press of a `press_key` call and closes
   stdin while the call waits.
 - `late-refused` answers `Start` so late that a paste could not settle before
