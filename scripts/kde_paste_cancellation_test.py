@@ -56,13 +56,18 @@ SLOW_CLEANUP_READ = "slow-cleanup-read"
 # still free the input queue, and a closed stdin must end the server.
 START_HANGS = "start-hangs"
 START_HANGS_EOF = "start-hangs-eof"
-# These end the server, or its cleanup, right after the paste chord. After closed
-# stdin, rmcp drains its responses for up to five seconds. The late case makes
-# cleanup outlast that and sends SIGTERM in between.
+# These end the server, or its cleanup, during or right after the paste chord.
+# After closed stdin, rmcp drains its responses for up to five seconds. The late
+# case makes cleanup outlast that and sends SIGTERM in between.
 EXIT_EOF_LATE_SIGTERM = "exit-eof-late-sigterm"
+# In this case the portal never answers the V press. The server gives up on it
+# after 3 seconds, but releases the keys about 1 second after a signal. A release
+# within this time of the press therefore shows that it handled the first signal.
+SECOND_SIGNAL = "exit-second-signal"
+ACKNOWLEDGED_SECONDS = 2.5
 EXIT_CASES = {
     "exit-eof", "exit-sigterm", "exit-eof-sigterm", EXIT_EOF_LATE_SIGTERM,
-    "exit-second-signal", "exit-restore-fails",
+    SECOND_SIGNAL, "exit-restore-fails",
 }
 LATE_SIGTERM_SECONDS = 5.3
 # These cases then send SIGTERM while Klipper holds a reply of the cleanup, so
@@ -71,12 +76,12 @@ LATE_SIGTERM_SECONDS = 5.3
 CLEANUP_BARRIERS = {
     "exit-eof-sigterm": "clipboard_read_reply",
     EXIT_EOF_LATE_SIGTERM: "clipboard_write_reply",
-    "exit-second-signal": "clipboard_read_reply",
+    SECOND_SIGNAL: "clipboard_read_reply",
 }
 KLIPPER_SECONDS = 3
 # With this suffix, the server's stderr is a pipe that nobody reads any more.
 CLOSED_STDERR = "-closed-stderr"
-CLOSED_STDERR_CASES = {f"exit-restore-fails{CLOSED_STDERR}", f"exit-second-signal{CLOSED_STDERR}"}
+CLOSED_STDERR_CASES = {f"exit-restore-fails{CLOSED_STDERR}", f"{SECOND_SIGNAL}{CLOSED_STDERR}"}
 # Fake portal never answers the press of a press_key call, and stdin closes.
 KEY_REPLY_WITHHELD = "key-reply-withheld"
 # Cleanup's clipboard read and write, in milliseconds.
@@ -279,7 +284,7 @@ class Portal(dbus.service.Object):
     def notify_key(self, session, route, number, state, reply):
         self.state.key(session, route, number, state)
         pressed = [route, int(number), int(state)]
-        if self.state.mode == PASTE_REPLY_TIMEOUT and pressed == PASTE_KEYS[1]:
+        if self.state.mode in (PASTE_REPLY_TIMEOUT, SECOND_SIGNAL) and pressed == PASTE_KEYS[1]:
             # The key has already changed the synthetic field. Keep the
             # reply pending while continuing to serve release notifications.
             self.withheld_v_reply = reply
@@ -588,6 +593,14 @@ def signal_delivered(process, number):
     return not any(mask >> (number - 1) & 1 for mask in pending)
 
 
+def first_signal_handled(output):
+    """Wait for the key release that acknowledges the first signal."""
+    wait_for(lambda: True if snapshot(output)["keys"] == PASTE_KEYS else None, 8, "keys not released")
+    times = [event["time"] for event in fixture_events(output) if event["event"] == "keyboard"]
+    require(times[2] - times[1] < ACKNOWLEDGED_SECONDS,
+            f"no release acknowledged the first signal in time: {times[2] - times[1]:.2f} seconds")
+
+
 def signal_during_cleanup(client, control, output, mode):
     """Send the last signal while Klipper holds the cleanup; return when."""
     mcp = client.process
@@ -595,34 +608,36 @@ def signal_during_cleanup(client, control, output, mode):
     kind = CLEANUP_BARRIERS[mode]
     held_at = wait_for(lambda: snapshot(output)["barrier_time"], 8, f"{kind} was not held")
     require(snapshot(output)["barrier_kind"] == kind, "the cleanup was held elsewhere")
-    # Only lower bounds: rmcp's five seconds have to pass, and two signals at
-    # once would count as one. The barrier keeps the cleanup from ending first.
-    least = LATE_SIGTERM_SECONDS if mode == EXIT_EOF_LATE_SIGTERM else 0.2
-    time.sleep(max(0, ended + least - time.monotonic()))
+    if mode == EXIT_EOF_LATE_SIGTERM:
+        # rmcp's five seconds have to pass. The barrier keeps the cleanup from
+        # ending first.
+        time.sleep(max(0, ended + LATE_SIGTERM_SECONDS - time.monotonic()))
     signalled = time.monotonic()
     mcp.send_signal(signal.SIGTERM)
-    if mode != "exit-second-signal":
+    if mode != SECOND_SIGNAL:
         wait_for(lambda: True if signal_delivered(mcp, signal.SIGTERM) else None, 2, "signal pending")
         control.ReleaseBarrier(timeout=2)
     # A server that ignores the second signal exits about KLIPPER_SECONDS after the
     # hold. 0.5 seconds and the caller's limit of 2 stay below that.
-    allowed = 0.5 if mode == "exit-second-signal" else KLIPPER_SECONDS
+    allowed = 0.5 if mode == SECOND_SIGNAL else KLIPPER_SECONDS
     require(time.monotonic() < held_at + allowed,
             "inconclusive: the test process was too slow to hold the cleanup")
     return signalled
 
 
 def end_after_chord(client, control, output, mode, closed_stderr):
-    """End the server right after the chord; return 0 if its cleanup was right."""
+    """End the server once the paste's keys are sent; return 0 if its cleanup was right."""
     mcp = client.process
-    wait_for(
-        lambda: True if snapshot(output)["keys"] == PASTE_KEYS else None, 8, "no paste chord",
-    )
+    sent = PASTE_KEYS[:2] if mode == SECOND_SIGNAL else PASTE_KEYS
+    wait_for(lambda: True if snapshot(output)["keys"] == sent else None, 8, "no paste chord")
     require(snapshot(output)["clipboard"] == PREPARED, "the clipboard was restored too early")
     if mode.startswith("exit-eof"):
         mcp.stdin.close()
     else:
         mcp.send_signal(signal.SIGTERM)
+    if mode == SECOND_SIGNAL:
+        # Two pending SIGTERMs would count as one.
+        first_signal_handled(output)
     if mode in CLEANUP_BARRIERS:
         signalled = signal_during_cleanup(client, control, output, mode)
     status = mcp.wait(timeout=15)
@@ -635,10 +650,10 @@ def end_after_chord(client, control, output, mode, closed_stderr):
     require(PREPARED not in log and ORIGINAL not in log, "clipboard text reached stderr")
     # One read before the write, one before the chord, and the cleanup's.
     reads = sum(event["event"] == "clipboard_read" for event in fixture_events(output))
-    if mode in ("exit-second-signal", "exit-restore-fails"):
+    if mode in (SECOND_SIGNAL, "exit-restore-fails"):
         require(final["clipboard"] == PREPARED, "the clipboard was restored")
         require(closed_stderr or log.count(NOT_RESTORED) == 1, "expected one line about the clipboard")
-        if mode == "exit-second-signal":
+        if mode == SECOND_SIGNAL:
             # Klipper never answers, so a cleanup that goes on takes KLIPPER_SECONDS.
             require(reads == 3 and snapshot(output)["pending"], "the cleanup was not held")
             require(time.monotonic() - signalled < 2, "the second signal did not end the cleanup")

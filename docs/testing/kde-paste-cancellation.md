@@ -43,9 +43,14 @@ creates a fresh evidence directory.
 - `exit-eof`, `exit-sigterm`, and `exit-eof-sigterm` end the server right after
   the paste chord. `exit-eof-late-sigterm` slows the restoration and sends
   SIGTERM at least 5.3 seconds after closing stdin, when only cleanup is still
-  running. `exit-second-signal` sends SIGTERM twice. In these two and in
-  `exit-eof-sigterm`, fake Klipper holds a reply that the cleanup waits for until
-  the last signal was sent, so that the cleanup cannot end first.
+  running. `exit-second-signal` sends SIGTERM twice, the first while the portal
+  withholds the reply to the V press. The server then releases the keys about a
+  second later, before its own 3-second limit on the reply. That release shows
+  that it handled the first signal, and only then does the fixture send the
+  second, because two pending SIGTERMs would count as one. In
+  `exit-eof-sigterm`, `exit-eof-late-sigterm`, and `exit-second-signal`, fake
+  Klipper holds a reply that the cleanup waits for until the last signal was
+  sent, so that the cleanup cannot end first.
   `exit-restore-fails` fails the clipboard read that precedes restoration. It and
   `exit-second-signal` also run with the suffix `-closed-stderr`, where the
   server's stderr is a pipe whose read end is closed.
@@ -179,9 +184,10 @@ restoration, at least 1.5 seconds after the last key release. Exit `1` with
 refusal case: it requires no keys and an immediate restoration.
 
 The exit cases require one released chord, the synthetic paste, the expected
-exit status, and no clipboard text on stderr. `exit-second-signal` and
-`exit-restore-fails` require the prepared text to stay on the clipboard and one
-stderr line that says so. The latter also requires a single restore attempt. The
+exit status, and no clipboard text on stderr. `exit-second-signal` also requires
+the key release within 2.5 seconds of the V press. It and `exit-restore-fails`
+require the prepared text to stay on the clipboard and one stderr line that says
+so. The latter also requires a single restore attempt. The
 `-closed-stderr` variants require the same, apart from the line itself.
 
 For `key-reply-withheld`, exit `0` requires the key's release, exit status 0,
