@@ -5870,8 +5870,8 @@ fn typing_command_timeout(
     deadline: Instant,
     preferred: Duration,
 ) -> std::result::Result<Duration, String> {
-    // Reserve command_runner's one-second reap, bounded busy-file retries, and
-    // the release that follows a killed program.
+    // Reserve command_runner's one-second reap, with a second to spare, and the
+    // release that follows a killed program.
     deadline
         .saturating_duration_since(Instant::now())
         .checked_sub(Duration::from_secs(2) + INPUT_RELEASE_TIMEOUT)

@@ -104,7 +104,8 @@ pub(crate) enum CommandError {
 }
 
 /// Run a program that `check_spawn` can refuse before each spawn attempt, and
-/// that is killed with its process group when `stop` completes.
+/// that is killed with its process group when `stop` completes. The timeout
+/// counts from here, so retries of a busy spawn use it up too.
 pub(crate) async fn run_command(
     mut command: Command,
     action: &str,
@@ -113,6 +114,7 @@ pub(crate) async fn run_command(
     check_spawn: impl Fn() -> io::Result<()>,
     stop: impl Future<Output = ()>,
 ) -> Result<Output, CommandError> {
+    let deadline = Instant::now() + timeout;
     command
         .kill_on_drop(true)
         .process_group(0)
@@ -126,7 +128,7 @@ pub(crate) async fn run_command(
     let child = spawn_retrying_busy_checked(&mut command, check_spawn)
         .await
         .map_err(CommandError::NotStarted)?;
-    supervise_child(child, action, timeout, input, stop)
+    supervise_child(child, action, deadline, timeout, input, stop)
         .await
         .map_err(CommandError::Unfinished)
 }
@@ -248,6 +250,7 @@ pub(crate) fn output_blocking_with_timeout(
 async fn supervise_child(
     mut child: Child,
     action: &str,
+    deadline: Instant,
     timeout: Duration,
     input: Option<Vec<u8>>,
     stop: impl Future<Output = ()>,
@@ -277,7 +280,6 @@ async fn supervise_child(
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let (result_tx, mut result_rx) = oneshot::channel();
-    let deadline = Instant::now() + timeout;
     let action = action.to_string();
     tokio::spawn(async move {
         supervise_command(
@@ -652,6 +654,30 @@ mod tests {
         );
         drop(writer);
         let _ = fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn the_time_before_a_spawn_counts_against_the_timeout() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 0.5"]);
+        let limit = Duration::from_millis(900);
+        let result = run_command(
+            command,
+            "run a late child",
+            limit,
+            None,
+            || {
+                // Stands in for the pauses between busy-file retries.
+                thread::sleep(limit);
+                Ok(())
+            },
+            std::future::pending(),
+        )
+        .await;
+        let Err(CommandError::Unfinished(error)) = result else {
+            panic!("the late child ran past the limit: {result:?}");
+        };
+        assert!(error.to_string().contains("timed out after 900 ms"));
     }
 
     #[tokio::test]
