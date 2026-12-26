@@ -65,6 +65,9 @@ The fork carries these runtime behavior changes:
   is killed. In private test sessions, a killed xdotool or ydotool left a letter
   and Shift down and repeating, and a killed wtype left nothing held. So the
   server lifts the keys after killing xdotool or ydotool, but not after wtype.
+  If that fails, the call's error says that a key or button may still be held
+  down. A portal chord that was started completes after a cancellation, but it
+  presses no further key after the deadline.
   Modifiers that the user held and that `xdotool --clearmodifiers` lifted stay
   up if it is killed. Releases and clipboard restoration need no permit and are
   bounded. Another backend takes over only from one that proved it sent

@@ -1849,11 +1849,13 @@ impl ComputerUseLinux {
                         ))
                     }
                     Err(failure) => {
-                        if !failure.error.is::<Stopped>() {
+                        // A stop says itself what was sent.
+                        let stopped = failure.error.is::<Stopped>();
+                        if !stopped {
                             self.clear_portal_keyboard_session(&session);
                         }
                         let mut message = format!("{:#}", failure.error);
-                        if failure.committed {
+                        if failure.committed && !stopped {
                             message.push_str("; input may be partial, inspect before retrying");
                         }
                         Json(action_result_with_focus(
@@ -7272,8 +7274,6 @@ mod tests {
         assert_eq!(xdotool.calls(), ["key ctrl+l", "up ctrl+l"]);
     }
 
-    fn assert_may_be_partial(message: String) {
-        assert!(
     #[tokio::test]
     async fn a_failed_release_is_reported_with_the_interruption() {
         // The release exits with an error, reports one but exits with success,
@@ -7301,6 +7301,8 @@ mod tests {
         }
     }
 
+    fn assert_may_be_partial(message: String) {
+        assert!(
             message.contains("input may be partial, inspect"),
             "{message}"
         );

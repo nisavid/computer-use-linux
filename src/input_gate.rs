@@ -386,6 +386,18 @@ impl Dispatch {
         self.permit.scope.check_as(Sent::Partly)
     }
 
+    /// Whether the deadline still allows more input. For a sink that completes
+    /// a step also after a cancellation.
+    pub(crate) fn check_deadline(&self) -> Result<(), Stopped> {
+        if Instant::now() < self.permit.scope.deadline {
+            return Ok(());
+        }
+        Err(Stopped {
+            reason: StopReason::Deadline,
+            sent: Sent::Partly,
+        })
+    }
+
     /// Wait for the application's answer to a change, unless the call stops
     /// first. The application may still apply the change after that.
     pub(crate) async fn answer<T>(&self, answer: impl Future<Output = T>) -> Result<T, Stopped> {

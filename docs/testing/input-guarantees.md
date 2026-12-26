@@ -57,6 +57,9 @@ The scenarios that cover the fork's literal-input guarantees are:
   `gnome-cancel-refocus-key`, and `gnome-cancel-refocus-click`: a call
   cancelled while it lists the windows for that check activates no window, and
   the next call sends its key before the list is answered.
+- `gnome-late-chord`: a chord whose modifier the portal acknowledges only after
+  the call's deadline presses no further key and releases the modifier. It
+  takes about a minute.
 - `release-delayed`: clipboard restoration waits for the paste chord's
   release task to end; here the task's 1-second key-release bound leaves
   Control's release unsent, and the fake portal's session close releases
