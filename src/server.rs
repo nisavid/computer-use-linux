@@ -43,17 +43,22 @@ use std::{
     ffi::OsString,
     future::Future,
     path::Path,
+    pin::Pin,
     process::{Command, Output},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, ReadBuf},
     process::Command as TokioCommand,
+    signal::unix::{signal, Signal, SignalKind},
     time::{sleep, timeout, timeout_at, Instant},
 };
+use tokio_util::sync::CancellationToken;
 use xkeysym::key as xkey;
 use zbus::{Connection as ZbusConnection, Proxy as ZbusProxy};
 
@@ -61,6 +66,9 @@ const INPUT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPE_TEXT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bound on lifting a key or button after an input program was killed.
 const INPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long an exiting server waits for input calls to stop and clean up. It
+/// covers a paste's settling delay and clipboard restore.
+const EXIT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SCROLL_PAGES: f64 = 100.0;
 const YDOTOOL_TYPE_CHARS_PER_SECOND: u64 = 20;
 const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
@@ -2242,13 +2250,119 @@ async fn execute_shell(params: RunShellParams) -> RunShellOutput {
         }
     }
 }
+
+/// Serve until the client closes stdin or a signal ends the process.
+///
+/// Both first cancel the live input calls and let them release keys and restore
+/// the clipboard. A signal then ends the process as it would without a handler.
 pub async fn serve_mcp() -> Result<()> {
-    ComputerUseLinux::default()
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
+    let server = ComputerUseLinux::default();
+    let calls = server.input_calls.clone();
+    let mut signals = ExitSignals::new()?;
+    let (stdin, stdout) = rmcp::transport::stdio();
+    let stdin = StopAtEof {
+        reader: stdin,
+        stop: calls.stop_token(),
+    };
+    let served = tokio::select! {
+        served = async {
+            server.serve((stdin, stdout)).await?.waiting().await?;
+            Ok(())
+        } => Ok(served),
+        signal = signals.next() => Err(signal),
+    };
+    calls.stop_token().cancel();
+    let signal = match served {
+        Ok(served) => {
+            // Clients often follow a closed stdin with SIGTERM. That signal
+            // still leaves the cleanup its time.
+            let mut signal = None;
+            let mut cleanup = std::pin::pin!(calls.wait_idle(EXIT_CLEANUP_TIMEOUT));
+            loop {
+                tokio::select! {
+                    _ = &mut cleanup => break,
+                    next = signals.next() => {
+                        if signal.replace(next).is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            crate::command_runner::kill_live_process_groups();
+            match signal {
+                Some(signal) => signal,
+                None => return served,
+            }
+        }
+        Err(signal) => {
+            tokio::select! {
+                _ = calls.wait_idle(EXIT_CLEANUP_TIMEOUT) => {}
+                _ = signals.next() => {}
+            }
+            crate::command_runner::kill_live_process_groups();
+            signal
+        }
+    };
+    die_by_signal(signal)
+}
+
+/// Cancels the live input calls as soon as the client closes stdin. rmcp alone
+/// would let them run on for up to 5 seconds.
+struct StopAtEof<R> {
+    reader: R,
+    stop: CancellationToken,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for StopAtEof<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let filled = buffer.filled().len();
+        let polled = Pin::new(&mut self.reader).poll_read(context, buffer);
+        let ended = match &polled {
+            Poll::Pending => false,
+            Poll::Ready(Ok(())) => buffer.filled().len() == filled && buffer.remaining() > 0,
+            Poll::Ready(Err(_)) => true,
+        };
+        if ended {
+            self.stop.cancel();
+        }
+        polled
+    }
+}
+
+struct ExitSignals {
+    terminate: Signal,
+    interrupt: Signal,
+}
+
+impl ExitSignals {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            terminate: signal(SignalKind::terminate()).context("failed to watch SIGTERM")?,
+            interrupt: signal(SignalKind::interrupt()).context("failed to watch SIGINT")?,
+        })
+    }
+
+    async fn next(&mut self) -> SignalKind {
+        tokio::select! {
+            _ = self.terminate.recv() => SignalKind::terminate(),
+            _ = self.interrupt.recv() => SignalKind::interrupt(),
+        }
+    }
+}
+
+/// End the process by `signal`'s default action, so that its parent sees the
+/// same exit status as from a server without a handler. Returning instead would
+/// wait for the blocked stdin read.
+fn die_by_signal(signal: SignalKind) -> ! {
+    unsafe {
+        libc::signal(signal.as_raw_value(), libc::SIG_DFL);
+        libc::raise(signal.as_raw_value());
+    }
+    std::process::exit(128 + signal.as_raw_value());
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -7299,6 +7413,21 @@ mod tests {
             "an oversized value is not echoed"
         );
         assert!(output.message.contains("65536-byte limit"));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_stdin_stops_the_calls_but_a_message_does_not() {
+        use tokio::io::AsyncReadExt;
+        let stop = CancellationToken::new();
+        let mut reader = StopAtEof {
+            reader: &b"message"[..],
+            stop: stop.clone(),
+        };
+        let mut buffer = [0; 7];
+        reader.read_exact(&mut buffer).await.unwrap();
+        assert!(!stop.is_cancelled());
+        assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
+        assert!(stop.is_cancelled());
     }
 
     #[tokio::test]

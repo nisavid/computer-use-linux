@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use std::{
+    collections::BTreeSet,
     future::Future,
     io::{self, Read},
     os::{fd::AsRawFd, unix::process::CommandExt as _},
     process::{Command as StdCommand, Output, Stdio},
+    sync::Mutex,
     thread,
     time::Instant as StdInstant,
 };
@@ -510,6 +512,19 @@ fn timeout_error(action: &str, timeout: Duration) -> anyhow::Error {
     )
 }
 
+/// The process groups of this process's running helpers. An exit that skips
+/// destructors has to kill them itself.
+static LIVE_PROCESS_GROUPS: Mutex<BTreeSet<i32>> = Mutex::new(BTreeSet::new());
+
+/// Kill every helper that this module is still running, with its descendants.
+pub(crate) fn kill_live_process_groups() {
+    for pgid in LIVE_PROCESS_GROUPS.lock().unwrap().iter() {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
 struct ProcessGroupGuard {
     pgid: i32,
     armed: bool,
@@ -517,6 +532,7 @@ struct ProcessGroupGuard {
 
 impl ProcessGroupGuard {
     fn new(pgid: i32) -> Self {
+        LIVE_PROCESS_GROUPS.lock().unwrap().insert(pgid);
         Self { pgid, armed: true }
     }
 
@@ -529,7 +545,9 @@ impl ProcessGroupGuard {
     }
 
     fn disarm(&mut self) {
-        self.armed = false;
+        if std::mem::take(&mut self.armed) {
+            LIVE_PROCESS_GROUPS.lock().unwrap().remove(&self.pgid);
+        }
     }
 }
 
@@ -553,7 +571,7 @@ impl Drop for CancelOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::PathBuf, sync::Mutex, time::Instant};
+    use std::{fs, path::PathBuf, time::Instant};
 
     /// A script whose own write handle is still open: `exec` must fail with
     /// ETXTBSY until the handle closes.

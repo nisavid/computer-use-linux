@@ -67,6 +67,19 @@ impl InputCalls {
             _active: Arc::new(ActiveCall(self.active.clone())),
         }
     }
+
+    /// The token that stops every call.
+    pub(crate) fn stop_token(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
+    /// Wait until no call holds a scope, so that cleanup has finished. Returns
+    /// false if that takes longer than `limit`.
+    pub(crate) async fn wait_idle(&self, limit: Duration) -> bool {
+        let mut active = self.active.subscribe();
+        let idle = async { active.wait_for(|active| *active == 0).await.is_ok() };
+        tokio::time::timeout(limit, idle).await.unwrap_or(false)
+    }
 }
 
 /// One tool call's cancellation, deadline, and text account.
@@ -457,6 +470,35 @@ mod tests {
         assert!(step.check().is_ok());
         request.cancel();
         assert!(scope.check().is_err() && step.check().is_err());
+    }
+
+    #[tokio::test]
+    async fn stopping_the_server_cancels_running_and_later_calls() {
+        let calls = InputCalls::default();
+        let running = calls.begin(&CancellationToken::new());
+        assert!(running.check().is_ok());
+        calls.stop_token().cancel();
+        let later = calls.begin(&CancellationToken::new());
+        for scope in [running, later] {
+            let error = scope.check().unwrap_err();
+            assert_eq!(error.to_string(), INPUT_CANCELLED);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_server_is_idle_once_the_last_scope_clone_drops() {
+        let calls = InputCalls::default();
+        assert!(calls.wait_idle(Duration::ZERO).await);
+        let scope = calls.begin(&CancellationToken::new());
+        let dispatch = text_permit(&scope, "text").commit().await.unwrap();
+        let cleanup = dispatch.scope();
+        drop((scope, dispatch));
+        assert!(!calls.wait_idle(Duration::from_millis(10)).await);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(cleanup);
+        });
+        assert!(calls.wait_idle(Duration::from_secs(5)).await);
     }
 
     #[tokio::test]
