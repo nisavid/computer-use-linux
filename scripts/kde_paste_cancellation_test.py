@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -51,10 +52,38 @@ EMPTY_TEXT = "empty-text"
 # After an ambiguous write, cleanup's read and restoring write are each slow;
 # together they exceed one cleanup bound, but each fits its own.
 SLOW_CLEANUP_READ = "slow-cleanup-read"
-SLOW_READ_MS = 2200
-SLOW_WRITE_MS = 1500
+# Fake portal never answers the typing request's Start. A cancelled call must
+# still free the input queue, and a closed stdin must end the server.
+START_HANGS = "start-hangs"
+START_HANGS_EOF = "start-hangs-eof"
+# These end the server, or its cleanup, right after the paste chord. After closed
+# stdin, rmcp drains its responses for up to five seconds. The late case makes
+# cleanup outlast that and sends SIGTERM in between.
+EXIT_EOF_LATE_SIGTERM = "exit-eof-late-sigterm"
+EXIT_SIGNALS = {
+    "exit-eof": (None,),
+    "exit-sigterm": (signal.SIGTERM,),
+    "exit-eof-sigterm": (None, signal.SIGTERM),
+    EXIT_EOF_LATE_SIGTERM: (None, signal.SIGTERM),
+    "exit-second-signal": (signal.SIGTERM, signal.SIGTERM),
+    "exit-restore-fails": (signal.SIGTERM,),
+}
+LATE_SIGTERM_SECONDS = 5.6
+# Cleanup's clipboard read and write, in milliseconds.
+SLOW_CLIPBOARD_MS = {SLOW_CLEANUP_READ: (2200, 1500), EXIT_EOF_LATE_SIGTERM: (2600, 2600)}
+# The call spends most of its 60 seconds waiting for Start. A paste with too
+# little time left is refused. One that just fits, over a slow portal, is still
+# settling when the deadline passes.
+LATE_REFUSED = "late-refused"
+LATE_SENT = "late-sent"
+LATE_START_MS = {LATE_REFUSED: 56_500, LATE_SENT: 53_000}
+SLOW_KEY_MS = 1500
+CALL_SECONDS = 60
+# The shortest time between the last key release and the clipboard restore.
+SETTLE_SECONDS = 1.5
+NOT_RESTORED = "The previous KDE clipboard contents were not restored."
 # Each refusal case must end without keyboard input or raw-helper launches.
-REFUSAL_CASES = {"read-error", "write-error", "start-denied", SLOW_CLEANUP_READ}
+REFUSAL_CASES = {"read-error", "write-error", "start-denied", SLOW_CLEANUP_READ, LATE_REFUSED}
 
 
 def require(condition, message):
@@ -116,6 +145,14 @@ class State:
         self.barrier_kind = kind
         self.barrier_time = time.monotonic()
         self.record(f"{kind}_held", **fields)
+
+    def release_barrier(self):
+        reply = self.pending_reply
+        require(reply is not None, "fixture reply is not pending")
+        self.pending_reply = None
+        self.record(f"{self.barrier_kind}_released")
+        reply()
+        return GLib.SOURCE_REMOVE
 
     def key(self, session, route, number, state):
         require(str(session) in self.sessions, "unknown portal session")
@@ -208,6 +245,11 @@ class Portal(dbus.service.Object):
         )
         code = 2 if denied else 0
         results = {} if code else {"devices": dbus.UInt32(1, variant_level=1)}
+        if self.state.mode in LATE_START_MS and self.state.starts == 1:
+            hold = True
+            GLib.timeout_add(LATE_START_MS[self.state.mode], self.state.release_barrier)
+        elif self.state.mode in (START_HANGS, START_HANGS_EOF) and self.state.starts == 1:
+            hold = True
         return self.respond(sender, options, results, start_code=code, hold=hold)
 
     @dbus.service.method(
@@ -238,6 +280,9 @@ class Portal(dbus.service.Object):
         ):
             self.state.hold_reply("first_ctrl_reply", reply, session=str(session))
             return
+        if self.state.mode == LATE_SENT and route == "sym":
+            GLib.timeout_add(SLOW_KEY_MS, lambda: reply() and False)
+            return
         reply()
 
 
@@ -252,7 +297,9 @@ class Klipper(dbus.service.Object):
     def getClipboardContents(self, reply, error):
         self.state.record("clipboard_read", value=self.state.clipboard)
         value = self.state.clipboard
-        if self.state.mode == "read-error":
+        if self.state.mode == "read-error" or (
+            self.state.mode == "exit-restore-fails" and self.state.keys
+        ):
             error(dbus.exceptions.DBusException(
                 "fixture read failure", name="org.computeruse.Fixture.ReadFailed",
             ))
@@ -260,13 +307,13 @@ class Klipper(dbus.service.Object):
         if self.state.mode == "cancel-read" and self.state.barrier_kind is None:
             self.state.hold_reply("clipboard_read_reply", lambda: reply(value), value=value)
             return
-        if self.state.mode == SLOW_CLEANUP_READ and value == PREPARED:
+        if self.state.mode in SLOW_CLIPBOARD_MS and value == PREPARED:
             def slow_read():
                 self.state.record("slow_clipboard_read_reply", value=value)
                 reply(value)
                 return GLib.SOURCE_REMOVE
 
-            GLib.timeout_add(SLOW_READ_MS, slow_read)
+            GLib.timeout_add(SLOW_CLIPBOARD_MS[self.state.mode][0], slow_read)
             return
         reply(value)
 
@@ -278,14 +325,14 @@ class Klipper(dbus.service.Object):
             self.state.record("clipboard_write", value="", ignored=True)
             reply()
             return
-        if self.state.mode == SLOW_CLEANUP_READ and value == ORIGINAL:
+        if self.state.mode in SLOW_CLIPBOARD_MS and value == ORIGINAL:
             def slow_write():
                 self.state.clipboard = str(value)
                 self.state.record("clipboard_write", value=str(value), slow=True)
                 reply()
                 return GLib.SOURCE_REMOVE
 
-            GLib.timeout_add(SLOW_WRITE_MS, slow_write)
+            GLib.timeout_add(SLOW_CLIPBOARD_MS[self.state.mode][1], slow_write)
             return
         self.state.clipboard = str(value)
         if self.state.mode == "cancel-prepared" and value == PREPARED:
@@ -308,11 +355,7 @@ class Control(dbus.service.Object):
 
     @dbus.service.method(CONTROL, in_signature="", out_signature="")
     def ReleaseBarrier(self):
-        reply = self.state.pending_reply
-        require(reply is not None, "fixture reply is not pending")
-        self.state.pending_reply = None
-        self.state.record(f"{self.state.barrier_kind}_released")
-        reply()
+        self.state.release_barrier()
 
 
 def serve(address, output, mode):
@@ -478,6 +521,57 @@ def check_paste_effect(events, after_probe):
     require(writes[-1][0] < escape_index(events), "queued Escape dispatched before clipboard restoration")
 
 
+def check_settled(events):
+    """The previous text must not come back before the paste has settled."""
+    released = max(event["time"] for event in events
+                   if event["event"] == "keyboard" and event["route"] == "sym" and event["state"] == 0)
+    restores = [event["time"] for event in events
+                if event["event"] == "clipboard_write" and event["value"] == ORIGINAL]
+    if len(restores) != 1 or restores[0] - released < SETTLE_SECONDS:
+        print(f"RED: clipboard_restored_before_paste_settled {[at - released for at in restores]}",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+def end_after_chord(client, output, mode):
+    """End the server right after the chord; return 0 if its cleanup was right."""
+    mcp = client.process
+    wait_for(
+        lambda: True if snapshot(output)["keys"] == PASTE_KEYS else None, 8, "no paste chord",
+    )
+    require(snapshot(output)["clipboard"] == PREPARED, "the clipboard was restored too early")
+    started = time.monotonic()
+    for index, action in enumerate(EXIT_SIGNALS[mode]):
+        if index:
+            time.sleep(LATE_SIGTERM_SECONDS if mode == EXIT_EOF_LATE_SIGTERM else 0.2)
+            require(mcp.poll() is None, "the server exited before the next signal")
+        if action is None:
+            mcp.stdin.close()
+        else:
+            mcp.send_signal(action)
+    status = mcp.wait(timeout=15)
+    elapsed = time.monotonic() - started
+    expected = 0 if mode == "exit-eof" else -signal.SIGTERM
+    require(status == expected, f"unexpected exit status {status}")
+    final = snapshot(output)
+    require(final["keys"] == PASTE_KEYS and not final["held"], "expected one released chord")
+    require(final["field"] == PASTED_FIELD, "the paste did not land")
+    log = (output / "mcp.stderr").read_text(encoding="utf-8")
+    require(PREPARED not in log and ORIGINAL not in log, "clipboard text reached stderr")
+    reads = sum(event["event"] == "clipboard_read" for event in fixture_events(output))
+    if mode in ("exit-second-signal", "exit-restore-fails"):
+        require(final["clipboard"] == PREPARED, "the clipboard was restored")
+        require(log.count(NOT_RESTORED) == 1, "expected one line about the clipboard")
+        if mode == "exit-second-signal":
+            require(reads == 1 and elapsed < 1, "the second signal did not end the cleanup")
+        else:
+            require(reads == 2, f"expected one restore attempt, saw {reads - 1}")
+        return 0
+    require(NOT_RESTORED not in log, "a restored clipboard was reported as not restored")
+    return check_settled(fixture_events(output))
+
+
 def escape_index(events):
     return next(
         index for index, event in enumerate(events)
@@ -589,11 +683,40 @@ def scenario(binary, output, mode):
                     require(initialized.get("result", {}).get("protocolVersion"), "initialize failed")
                     client.send(method="notifications/initialized")
                     client.tool(2, "type_text", text="" if mode == EMPTY_TEXT else PREPARED)
+                    if mode in EXIT_SIGNALS:
+                        return end_after_chord(client, output, mode)
+                    if mode in (START_HANGS, START_HANGS_EOF):
+                        wait_for(lambda: snapshot(output)["barrier_time"], 8, "portal Start was not held")
+                    if mode == START_HANGS_EOF:
+                        mcp.stdin.close()
+                        require(mcp.wait(timeout=8) == 0, "unexpected exit status")
+                        final = snapshot(output)
+                        require(
+                            final["pending"] and not final["keys"] and final["clipboard"] == ORIGINAL,
+                            "the stopped call went on",
+                        )
+                        return 0
+                    if mode == START_HANGS:
+                        client.send(method="notifications/cancelled", params={"requestId": 2})
+                        client.tool(4, "press_key", key="Escape")
+                        try:
+                            queued = client.receive(4, time.monotonic() + 5)
+                        except TimeoutError:
+                            print("RED: unanswered_portal_start_kept_the_input_queue", file=sys.stderr)
+                            return 1
+                        final = snapshot(output)
+                        require(
+                            action_ok(queued) and final["pending"] and final["keys"] == ESCAPE_KEYS,
+                            "expected only the queued key",
+                        )
+                        return 0
                     if mode in CANCELLATION_CASES:
                         cancel_at_barrier(client, control, output, mode)
                     # A cancelled request may have no response; observe cleanup and
                     # serialization through the fixture and a subsequent request.
-                    typing = None if mode in CANCELLATION_CASES else client.receive(2, time.monotonic() + 10)
+                    typing = None if mode in CANCELLATION_CASES else client.receive(
+                        2, time.monotonic() + (CALL_SECONDS + 15 if mode in LATE_START_MS else 10),
+                    )
                     # A typing response follows its cleanup; cancelled requests have none.
                     restored = EXTERNAL if mode == CLIPBOARD_CHANGED else ORIGINAL
                     wait_for(
@@ -637,7 +760,18 @@ def scenario(binary, output, mode):
             action_ok(typing) and before_probe["keys"] == PASTE_KEYS,
             "uncancelled route did not dispatch one constructed paste",
         )
-        return 0
+        return check_settled(fixture_events(output))
+    if mode == LATE_SENT:
+        events = fixture_events(output)
+        require(before_probe["keys"] == PASTE_KEYS, "expected one paste chord")
+        require(action_ok(typing), "the call did not report its paste")
+        check_paste_effect(events, after_probe)
+        called = next(event["time"] for event in map(json.loads, (output / "client.jsonl").read_text(
+            encoding="utf-8").splitlines()) if event["message"].get("id") == 2)
+        restored_at = next(event["time"] for event in events
+                           if event["event"] == "clipboard_write" and event["value"] == ORIGINAL)
+        require(restored_at - called > CALL_SECONDS, "the paste settled before the deadline")
+        return check_settled(events)
     if mode == CLIPBOARD_CHANGED:
         events = fixture_events(output)
         writes = [event["value"] for event in events if event["event"] == "clipboard_write"]
@@ -672,9 +806,11 @@ def scenario(binary, output, mode):
             "refused request sent keyboard input",
         )
         expected_writes = {"read-error": [], "start-denied": [], "write-error": [PREPARED, ORIGINAL],
-                           SLOW_CLEANUP_READ: [PREPARED, ORIGINAL]}
+                           SLOW_CLEANUP_READ: [PREPARED, ORIGINAL], LATE_REFUSED: [PREPARED, ORIGINAL]}
         require(writes == expected_writes[mode], f"unexpected clipboard writes {writes}")
         require("No input was sent" in action.get("message", ""), "refusal omitted its outcome")
+        if mode == LATE_REFUSED:
+            require("before dispatch" in action["message"], "expected a deadline refusal")
         if mode == SLOW_CLEANUP_READ:
             require(
                 any(event["event"] == "slow_clipboard_read_reply" for event in events),
@@ -687,7 +823,7 @@ def scenario(binary, output, mode):
         return 0
     if mode == "cancel-dispatched":
         check_paste_effect(fixture_events(output), after_probe)
-        return 0
+        return check_settled(fixture_events(output))
     if mode == PASTE_REPLY_TIMEOUT:
         events = fixture_events(output)
         require(
@@ -702,7 +838,7 @@ def scenario(binary, output, mode):
         if "Some or all paste input may have landed. Inspect the target before retrying." not in message:
             print("RED: applied_paste_error_omitted_uncertainty", file=sys.stderr)
             return 1
-        return 0
+        return check_settled(events)
     if mode in START_CASES:
         start_codes = [
             event["code"] for event in fixture_events(output)
@@ -735,7 +871,9 @@ def main():
     require(len(selection) <= 1, "select one paste case")
     mode = selection[0] if selection else "cancel-prepared"
     require(
-        mode in CANCELLATION_CASES | REFUSAL_CASES | {PASTE_REPLY_TIMEOUT, CLIPBOARD_CHANGED, EMPTY_TEXT},
+        mode in CANCELLATION_CASES | REFUSAL_CASES | EXIT_SIGNALS.keys() | {
+            PASTE_REPLY_TIMEOUT, CLIPBOARD_CHANGED, EMPTY_TEXT, START_HANGS, START_HANGS_EOF, LATE_SENT,
+        },
         f"unknown paste case {mode}",
     )
     for kind, host in [("mnt", host_mount), ("pid", host_pid), ("net", host_net)]:

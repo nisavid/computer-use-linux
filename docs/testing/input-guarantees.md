@@ -38,11 +38,14 @@ The scenarios that cover the fork's literal-input guarantees are:
 - `gnome-portal-with-raw`: a GNOME session types through portal keysyms even
   when a raw ydotool backend is available.
 - `gnome-no-literal-backend`: with no portal or wtype, `type_text` refuses and
-  sends no raw input.
+  sends no raw input. When the host has wtype installed, the fixture runs
+  itself again in a nested Bubblewrap namespace that hides it.
 - `gnome-forced-raw`: `COMPUTER_USE_LINUX_FORCE_YDOTOOL_KEYBOARD=1` still sends
   one raw typing command.
 - `gnome-cancel-start` and `gnome-cancel-raw-probe`: cancellation during the
   portal `Start` or the raw capability probe sends no input.
+- `gnome-start-hangs`: cancelling a call whose portal `Start` is never answered
+  sends no text, and the next call still gets the input queue.
 - `wtype-after-portal-denial`: after a denied portal request moves focus, the
   target window is focused and verified again before wtype runs.
 - `gnome-portal-focus-after-grant`: after a granted portal request moves
@@ -87,6 +90,9 @@ returned, which must be refused without element indices, and `snapshot_id`:
 an index or selector naming a replaced snapshot must be refused by every
 element tool before any input or window raise, including an earlier result
 that finished first once a later-started `get_app_state` commits, while the
-current id, no id, and an `element_identifier` still act. The fork's AT-SPI bus
+current id, no id, and an `element_identifier` still act. In
+`unanswered-change`, an application never answers an action, a click, or a
+`set_value`: cancelling that call must let the queued one run, and nothing may
+be repeated. The fork's AT-SPI bus
 connection can time out before the owner lookup's own deadline, so
 `owner-timeout` accepts either bound as long as the action refuses.

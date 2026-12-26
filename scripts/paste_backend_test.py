@@ -45,7 +45,9 @@ OTHER_WINDOW = 1002
 OTHER_FIELD = "OTHER_ORIGINAL"
 # Targeted GNOME scenarios whose portal Start grants after moving focus away.
 GRANT_FOCUS_SCENARIOS = ("gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant")
-GNOME_SCENARIOS = ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe") + GRANT_FOCUS_SCENARIOS
+# Directories that the server may append to its PATH.
+SYSTEM_COMMAND_DIRECTORIES = ("/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin")
+GNOME_SCENARIOS = ("gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe") + GRANT_FOCUS_SCENARIOS
 # Scenarios that register the constructed window-control service.
 WINDOW_SCENARIOS = ("wtype-after-portal-denial", "targeted-no-screenshot") + GRANT_FOCUS_SCENARIOS
 
@@ -504,6 +506,10 @@ class _PortalObject(dbus.service.Object):
                 trace_event="StartResponse",
             )
             return dbus.ObjectPath(request)
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") == "gnome-start-hangs":
+            starts = sum(event["event"] == "Start" for event in self.state.trace)
+            if starts == 1:
+                return dbus.ObjectPath(request)
         self._schedule_response(
             request,
             dbus.Dictionary({"devices": dbus.UInt32(1, variant_level=1)}, signature="sv"),
@@ -773,7 +779,7 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
     if not initialized.get("protocolVersion"):
         raise RuntimeError("MCP initialize response omitted protocolVersion")
     client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    if env["PASTE_FIXTURE_SCENARIO"] in ("cancel-prepared", "cancel-dispatched", "gnome-cancel-start", "gnome-cancel-raw-probe", "gnome-cancel-focus-after-grant"):
+    if env["PASTE_FIXTURE_SCENARIO"] in ("cancel-prepared", "cancel-dispatched", "gnome-cancel-start", "gnome-start-hangs", "gnome-cancel-raw-probe", "gnome-cancel-focus-after-grant"):
         cancel_arguments: dict[str, Any] = {"text": TEST_TEXT}
         if env["PASTE_FIXTURE_SCENARIO"] in WINDOW_SCENARIOS:
             cancel_arguments["window_id"] = TARGET_WINDOW
@@ -781,7 +787,7 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
         state_path = root / "fixture-state.json"
         if env["PASTE_FIXTURE_SCENARIO"] == "cancel-prepared":
             wait_until("prepared clipboard", lambda: json.loads(state_path.read_text())["clipboard"] == TEST_TEXT)
-        elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-start":
+        elif env["PASTE_FIXTURE_SCENARIO"] in ("gnome-cancel-start", "gnome-start-hangs"):
             wait_until("portal Start request", lambda: any(event["event"] == "Start" for event in json.loads(state_path.read_text())["trace"]))
         elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-raw-probe":
             trace_path = root / "raw-cli.jsonl"
@@ -841,7 +847,12 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
                     pass
         else:
             client.receive(3)
-        if env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-start":
+        if env["PASTE_FIXTURE_SCENARIO"] == "gnome-start-hangs":
+            # The first Start never gets its response; the next call must
+            # still get the input queue.
+            queued = client.rpc(4, "tools/call", {"name": "type_text", "arguments": {"text": TEST_TEXT}})
+            assert queued["structuredContent"]["ok"], queued
+        elif env["PASTE_FIXTURE_SCENARIO"] == "gnome-cancel-start":
             # A prompt cancellation response must not conceal a detached
             # input operation that resumes after the delayed portal reply.
             wait_until("delayed portal Start response", lambda: any(event["event"] == "StartResponse" for event in json.loads(state_path.read_text())["trace"]))
@@ -954,11 +965,9 @@ def run(binary: Path, evidence_path: Path | None) -> int:
     try:
         if scenario == "gnome-no-literal-backend":
             # Check the private child's PATH plus directories the server may
-            # append. Refuse to start if a wtype file is visible; callers can
-            # hide it in the disposable mount namespace before rerunning.
+            # append. mask_system_wtype hid any wtype that the host has.
             wtype_paths = [root / "bin" / "wtype"] + [
-                Path(directory) / "wtype"
-                for directory in ("/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin")
+                Path(directory) / "wtype" for directory in SYSTEM_COMMAND_DIRECTORIES
             ]
             report["unavailable_literal_backends"] = {
                 "portal": "service omitted on private bus with no activation directories",
@@ -966,7 +975,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                 "raw_identity_channel": "none; fixture exposes only its recording datagram socket",
             }
             if any(path.is_file() for path in wtype_paths):
-                raise RuntimeError("hide wtype in the disposable namespace before this scenario")
+                raise RuntimeError("wtype is still visible in the disposable namespace")
         bus = start_child(root, "dbus-daemon", ["/usr/bin/dbus-daemon", "--nofork", f"--config-file={bus_conf}"], clean)
         wait_until("private D-Bus socket", lambda: (root / "runtime" / "bus").is_socket())
 
@@ -1088,6 +1097,10 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                 if raw_dispatch or observed["raw_datagrams"] or any(event["event"] in ("key", "literal_keysym") for event in observed["trace"]):
                     failures.append({"field": "cancelled Start dispatch", "expected": "no keyboard or raw input",
                                      "observed": {"portal_trace": observed["trace"], "raw_dispatch": raw_dispatch, "datagrams": observed["raw_datagrams"]}})
+            elif scenario == "gnome-start-hangs":
+                if raw_dispatch or observed["raw_datagrams"] or "".join(event["text"] for event in observed["trace"] if event["event"] == "literal_keysym") != TEST_TEXT:
+                    failures.append({"field": "cancelled Start dispatch", "expected": "only the next call's text",
+                                     "observed": {"portal_trace": observed["trace"], "raw_dispatch": raw_dispatch, "datagrams": observed["raw_datagrams"]}})
             elif scenario == "gnome-cancel-raw-probe":
                 if result.get("structuredContent", {}).get("ok") is not False:
                     failures.append({"field": "MCP ok after raw-probe cancellation", "expected": False, "observed": result})
@@ -1153,11 +1166,26 @@ def run(binary: Path, evidence_path: Path | None) -> int:
     return status
 
 
+def mask_system_wtype() -> None:
+    """Run this scenario again where every wtype of the host is /dev/null."""
+    visible = {
+        str((Path(directory) / "wtype").resolve())
+        for directory in SYSTEM_COMMAND_DIRECTORIES
+        if (Path(directory) / "wtype").is_file()
+    }
+    if visible:
+        masks = [part for path in sorted(visible) for part in ("--ro-bind", "/dev/null", path)]
+        os.execv("/usr/bin/bwrap", [
+            "bwrap", "--dev-bind", "/", "/", *masks, "--die-with-parent", "--",
+            sys.executable, *(["-I"] if sys.flags.isolated else []), *sys.argv,
+        ])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="path to computer-use-linux MCP binary")
     parser.add_argument("--save-evidence", type=Path, help="optional path for synthetic-only JSON result")
-    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant"), default="paste")
+    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant"), default="paste")
     parser.add_argument("--backend", nargs=2, metavar=("STATE", "READY"), help=argparse.SUPPRESS)
     parser.add_argument("--inspect", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -1170,6 +1198,8 @@ def main() -> int:
         return 0
     if args.binary is None:
         parser.error("--binary is required")
+    if args.scenario == "gnome-no-literal-backend":
+        mask_system_wtype()
     os.environ["PASTE_FIXTURE_SCENARIO"] = args.scenario
     binary = args.binary.expanduser().resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
