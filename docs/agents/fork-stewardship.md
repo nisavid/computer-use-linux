@@ -71,7 +71,9 @@ The fork carries these runtime behavior changes:
   than 200 milliseconds. If a reply about the main key or a typed character took
   that long, the call ends with an error, because the key may have repeated, and
   its session is closed. A modifier does not repeat, so its late replies do not
-  count; one that never comes does.
+  count; one that never comes does. If the desktop itself stalls between a key's
+  press and its release, the key can repeat although the call reports success,
+  so check the result where it matters.
 - xdg-desktop-portal also answers for a key before its backend has handled it.
   On KDE, a portal chord or typed text therefore asks the backend itself for a
   property (`src/remote_desktop/kde_backend.rs`), because the backend handles
