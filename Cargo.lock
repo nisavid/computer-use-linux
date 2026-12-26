@@ -130,6 +130,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-util",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",

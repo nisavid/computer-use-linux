@@ -5,6 +5,20 @@ use std::{
     sync::Mutex,
 };
 use zbus::{message::Type, Message, MessageStream};
+
+/// Keeps the calls below as written while a real permit reaches the sink.
+async fn type_text_with_keysyms(
+    session: &PortalKeyboardSession,
+    keysyms: &[i32],
+    permit_dispatch: impl Fn() -> bool,
+) -> Result<bool> {
+    crate::input_gate::testing::with_permit(
+        "a",
+        || !permit_dispatch(),
+        |permit| super::type_text_with_keysyms(session, keysyms, permit),
+    )
+    .await
+}
 const SESSION: &str = "/org/freedesktop/portal/desktop/session/test/session";
 struct TestBus {
     child: Child,

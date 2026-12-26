@@ -1,4 +1,4 @@
-use crate::{command_runner, diagnostics::hydrate_session_bus_env};
+use crate::{command_runner, diagnostics::hydrate_session_bus_env, input_gate::Permit};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use std::{
@@ -819,23 +819,26 @@ pub async fn drag(
 }
 
 /// Returns false when the caller declines dispatch after portal preparation.
-/// The permit runs once, after the input-lock wait and the portal-owner
+/// The permit commits once, after the input-lock wait and the portal-owner
 /// check and before the first key press, so cancellation that arrives
 /// during those waits is still observed.
-pub async fn type_text_with_keysyms(
+pub(crate) async fn type_text_with_keysyms(
     session: &PortalKeyboardSession,
     keysyms: &[i32],
-    permit_dispatch: impl FnOnce() -> bool,
+    permit: Permit,
 ) -> Result<bool> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_valid()?;
     let proxy = remote_desktop_proxy(&session.connection).await?;
     let mut release_guard = KeyboardReleaseGuard::new(session, input_guard);
-    let mut permit_dispatch = Some(permit_dispatch);
+    let mut permit = Some(permit);
     for keysym in keysyms {
         session.ensure_valid()?;
         // Commit once, after validation and before arming the first release.
-        if permit_dispatch.take().is_some_and(|permit| !permit()) {
+        if permit
+            .take()
+            .is_some_and(|permit| permit.commit().is_none())
+        {
             return Ok(false);
         }
         release_guard.push(PortalKey::Keysym(*keysym));
