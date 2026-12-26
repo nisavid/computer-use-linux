@@ -24,7 +24,6 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_COMMAND_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const BLOCKING_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const MAX_BLOCKING_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_BLOCKING_DRAIN_BYTES: usize = 64 * 1024;
 /// `exec` fails with ETXTBSY while any process holds a write handle on the
 /// program file. That happens when a helper binary is being replaced, and in
@@ -450,9 +449,9 @@ fn drain_nonblocking(reader: &mut impl Read, output: &mut Vec<u8>) -> io::Result
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(true),
             Ok(length) => {
-                if output.len().saturating_add(length) > MAX_BLOCKING_OUTPUT_BYTES {
+                if output.len().saturating_add(length) > MAX_COMMAND_OUTPUT_BYTES {
                     return Err(io::Error::other(format!(
-                        "command output exceeded {MAX_BLOCKING_OUTPUT_BYTES} bytes"
+                        "command output exceeded {MAX_COMMAND_OUTPUT_BYTES} bytes"
                     )));
                 }
                 output.extend_from_slice(&buffer[..length]);
@@ -883,6 +882,19 @@ mod tests {
                 .await
                 .unwrap_err();
 
+        assert!(format!("{error:#}").contains("output exceeded"));
+    }
+
+    #[test]
+    fn blocking_command_output_has_the_same_bound() {
+        let head = |bytes: usize| {
+            let mut command = StdCommand::new("head");
+            command.args(["-c", &bytes.to_string(), "/dev/zero"]);
+            output_blocking_with_timeout(&mut command, "read zeros", Duration::from_secs(5))
+        };
+        let output = head(MAX_COMMAND_OUTPUT_BYTES).expect("output within the bound");
+        assert_eq!(output.stdout.len(), MAX_COMMAND_OUTPUT_BYTES);
+        let error = head(MAX_COMMAND_OUTPUT_BYTES + 1).unwrap_err();
         assert!(format!("{error:#}").contains("output exceeded"));
     }
 
