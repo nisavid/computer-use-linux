@@ -203,6 +203,15 @@ impl PortalConnection {
         }
         Ok(())
     }
+    /// Whether the session still has the KDE portal backend that it was tied to,
+    /// if any. Asks the bus, because the portal also answers for a session whose
+    /// backend has gone. If the bus cannot say, this returns `false`.
+    async fn keeps_backend(&self) -> bool {
+        match &self.backend {
+            Some(backend) => backend.is_on_bus().await && self.is_current(),
+            None => true,
+        }
+    }
     fn is_current(&self) -> bool {
         self.current.load(Ordering::Acquire)
     }
@@ -256,7 +265,7 @@ pub struct PortalPointerSession {
     desktop_layout: Option<Vec<LogicalMonitor>>,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
-    /// Set when the portal did not confirm a release that was owed.
+    /// Set when nothing confirmed a release that was owed.
     unreleased: Arc<AtomicBool>,
 }
 
@@ -266,7 +275,7 @@ pub struct PortalKeyboardSession {
     session_handle: OwnedObjectPath,
     input_lock: Arc<AsyncMutex<()>>,
     valid: Arc<AtomicBool>,
-    /// Set when the portal did not confirm a release that was owed.
+    /// Set when nothing confirmed a release that was owed.
     unreleased: Arc<AtomicBool>,
 }
 
@@ -297,7 +306,8 @@ pub enum PortalKey {
     Keycode(i32),
 }
 
-const UNRELEASED_WARNING: &str = "a key or button may still be held down, because the remote desktop portal did not confirm its release";
+const UNRELEASED_WARNING: &str =
+    "a key or button may still be held down, because nothing confirmed its release";
 
 struct PointerReleaseGuard {
     connection: PortalConnection,
@@ -761,8 +771,20 @@ pub(crate) async fn click(
 ) -> Result<()> {
     let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
     session.ensure_current_layout().await?;
+    let point = session.map_absolute_point(x, y)?;
+    click_at(session, input_guard, point, button, click_count, permit).await
+}
+
+/// Click at a mapped point: a stream and a position in it.
+async fn click_at(
+    session: &PortalPointerSession,
+    input_guard: OwnedMutexGuard<()>,
+    (stream_id, x, y): (u32, f64, f64),
+    button: PointerButton,
+    click_count: u32,
+    permit: Permit,
+) -> Result<()> {
     let proxy = remote_desktop_proxy(&session.connection).await?;
-    let (stream_id, x, y) = session.map_absolute_point(x, y)?;
     let dispatch = permit.commit().await?;
     let mut release_guard = PointerReleaseGuard::new(session, input_guard, dispatch.scope());
     notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
@@ -789,15 +811,27 @@ pub(crate) async fn scroll(
     } else {
         session.ensure_open()?;
     }
-    let proxy = remote_desktop_proxy(&session.connection).await?;
     let target_point = target_point
         .map(|(x, y)| session.map_absolute_point(x, y))
         .transpose()?;
+    scroll_at(session, target_point, direction, steps, permit).await
+}
+
+/// Scroll at a mapped point, a stream and a position in it, or at the pointer.
+async fn scroll_at(
+    session: &PortalPointerSession,
+    target_point: Option<(u32, f64, f64)>,
+    direction: ScrollDirection,
+    steps: i32,
+    permit: Permit,
+) -> Result<()> {
+    let proxy = remote_desktop_proxy(&session.connection).await?;
     let dispatch = permit.commit().await?;
     if let Some((stream_id, x, y)) = target_point {
         notify_pointer_motion_absolute(&proxy, &session.session_handle, stream_id, x, y).await?;
         dispatch.checkpoint()?;
     }
+    session.ensure_valid()?;
 
     let (axis, steps) = portal_scroll_axis_steps(direction, steps, portal_scroll_polarity());
     notify_pointer_axis_discrete(&proxy, &session.session_handle, axis, steps).await
@@ -919,6 +953,7 @@ async fn drag_between(
         start_y,
     )
     .await?;
+    session.ensure_valid()?;
     dispatch.checkpoint()?;
     release_guard.press(&proxy, BTN_LEFT).await?;
     tokio::time::sleep(Duration::from_millis(35)).await;
@@ -1150,7 +1185,10 @@ impl PointerReleaseGuard {
         pressed
     }
 
-    /// Release the button. The release stays owed unless the portal answered it.
+    /// Release the button. The release stays owed unless the portal answered it
+    /// and the session's KDE backend was still there afterwards. KWin releases the
+    /// keys of a backend that has gone, but a window can miss the release of its
+    /// button.
     async fn release(&mut self, proxy: &Proxy<'_>) -> Result<()> {
         let Some(button) = self.button else {
             return Ok(());
@@ -1159,6 +1197,9 @@ impl PointerReleaseGuard {
         let released =
             notify_pointer_button(proxy, &self.session_handle, button, POINTER_BUTTON_RELEASED)
                 .await;
+        if released.is_ok() && !self.connection.keeps_backend().await {
+            bail!("nothing confirms the release of a mouse button, because the remote desktop portal session may have ended");
+        }
         self.unanswered = is_unanswered(&released);
         released?;
         self.disarm();
@@ -1189,7 +1230,9 @@ impl Drop for PointerReleaseGuard {
                     notify_pointer_button(&proxy, &session_handle, button, POINTER_BUTTON_RELEASED)
                         .await
                 };
-                let release = async { release.await.is_ok() && !unanswered };
+                let release = async {
+                    release.await.is_ok() && !unanswered && connection.keeps_backend().await
+                };
                 release_and_close(&connection, &session_handle, &unreleased, release).await;
                 drop(input_guard);
                 drop(scope);
@@ -1296,8 +1339,11 @@ impl KeyboardReleaseGuard {
         let Some(backend) = &self.backend else {
             return Ok(());
         };
+        // If the call is dropped during the question, nothing was confirmed.
+        let unanswered = std::mem::replace(&mut self.unanswered, true);
         match backend.read().await {
             Answer::Handled => {
+                self.unanswered = unanswered;
                 self.unconfirmed = false;
                 Ok(())
             }
@@ -1309,7 +1355,6 @@ impl KeyboardReleaseGuard {
                 bail!("The KDE portal backend stopped during the input")
             }
             Answer::Never | Answer::Missing => {
-                self.unanswered = true;
                 bail!("The KDE portal backend did not confirm that it released the keys")
             }
         }
@@ -2540,8 +2585,9 @@ async fn close_portal_session(
 /// Set `unreleased` unless both worked, because neither is proof on its own. The
 /// portal answers for a key before its backend has handled it. The close waits
 /// for the backend, but on KDE all sessions share one input device, so it
-/// releases a held key or button only if no other session is open, and other
-/// applications' sessions are not visible from here.
+/// releases a held key only if no other session is open, and other applications'
+/// sessions are not visible from here. Nor does it show that a window got the
+/// release of a button.
 async fn release_and_close(
     connection: &PortalConnection,
     session: &OwnedObjectPath,

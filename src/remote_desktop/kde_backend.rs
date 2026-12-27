@@ -38,7 +38,8 @@ pub(super) enum Answer {
     Handled,
     /// The backend answers, but not in a way that shows that.
     Never,
-    /// The backend has left the bus, and KWin has released its keys.
+    /// The backend has left the bus, and KWin has released its keys. That does
+    /// not hold for a mouse button: a window can miss its release.
     Gone,
     /// No usable answer in time, or the bus could not say whether it has left.
     Missing,
@@ -65,6 +66,14 @@ impl KdeBackend {
                 _ => Answer::Missing,
             },
         }
+    }
+
+    /// Whether the bus says that the backend is still connected.
+    pub(super) async fn is_on_bus(&self) -> bool {
+        matches!(
+            owner(&self.bus, self.owner.inner().into()).await,
+            Ok(Some(_))
+        )
     }
 
     async fn answer(&self) -> zbus::Result<Option<Answer>> {

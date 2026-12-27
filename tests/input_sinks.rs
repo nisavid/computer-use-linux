@@ -80,7 +80,7 @@ const SINKS: &[Sink] = &[
     (
         "release_guard.press(",
         &[
-            ("src/remote_desktop.rs::click", Gated),
+            ("src/remote_desktop.rs::click_at", Gated),
             ("src/remote_desktop.rs::drag_between", Gated),
             ("src/remote_desktop.rs::send_key_chord", Gated),
         ],
@@ -119,8 +119,8 @@ const SINKS: &[Sink] = &[
     (
         "notify_pointer_",
         &[
-            ("src/remote_desktop.rs::click", Gated),
-            ("src/remote_desktop.rs::scroll", Gated),
+            ("src/remote_desktop.rs::click_at", Gated),
+            ("src/remote_desktop.rs::scroll_at", Gated),
             ("src/remote_desktop.rs::drag_between", Gated),
             ("src/remote_desktop.rs::press", Gated),
             // These release a held button.
@@ -139,6 +139,8 @@ const SINKS: &[Sink] = &[
         ],
     ),
     ("scroll(", &[("src/server.rs::scroll_in_scope", Gated)]),
+    ("click_at(", &[("src/remote_desktop.rs::click", Gated)]),
+    ("scroll_at(", &[("src/remote_desktop.rs::scroll", Gated)]),
     (
         "drag(",
         &[

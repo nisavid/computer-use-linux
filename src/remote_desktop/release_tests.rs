@@ -14,6 +14,8 @@ use zbus::{message::Type, Message, MessageStream};
 const CONTROL: i32 = 0xffe3;
 const V: i32 = 0x76;
 const CLOSE: (i32, u32) = (0, 2);
+const MOTION: (i32, u32) = (0, 10);
+const SCROLL: (i32, u32) = (0, 11);
 
 enum Answer {
     After(Duration),
@@ -26,7 +28,7 @@ const NOW: Answer = After(Duration::ZERO);
 
 type Events = Arc<Mutex<Vec<((i32, u32), Instant)>>>;
 
-/// Records each key or button event, and a session close as `CLOSE`.
+/// Records each key or button event, and the calls that the constants above name.
 struct ScriptedPortal {
     _bus: TestBus,
     connection: PortalConnection,
@@ -49,7 +51,8 @@ impl ScriptedPortal {
                 let member = message.header().member().unwrap().to_string();
                 let event = match member.as_str() {
                     "Close" => CLOSE,
-                    "NotifyPointerMotionAbsolute" => (0, 10),
+                    "NotifyPointerMotionAbsolute" => MOTION,
+                    "NotifyPointerAxisDiscrete" => SCROLL,
                     _ => {
                         type Body = (OwnedObjectPath, HashMap<String, OwnedVariant>, i32, u32);
                         let (_, _, code, state): Body = message.body().deserialize().unwrap();
@@ -712,7 +715,7 @@ async fn the_kde_backend_is_not_asked_on_other_desktops() {
 }
 
 #[tokio::test]
-async fn a_backend_that_left_the_bus_holds_nothing() {
+async fn a_backend_that_left_the_bus_holds_no_key() {
     for late in [false, true] {
         let mut portal = ScriptedPortal::start(move |event| match event {
             V_DOWN if late => After(SLOW),
@@ -821,6 +824,55 @@ async fn a_cancelled_chord_completes_but_does_not_wait_long_for_replies() {
 }
 
 #[tokio::test]
+async fn a_chord_cancelled_while_the_backend_is_asked_keeps_the_warning() {
+    // The grace after the cancellation ends during the last question.
+    let mut portal = ScriptedPortal::start(|event| match event {
+        V_DOWN => After(Duration::from_millis(700)),
+        _ => NOW,
+    })
+    .await;
+    let backend = Backend::start(&mut portal, [Reads::Value, Reads::Nothing]).await;
+    let session = keyboard(&portal.connection);
+    let scope = scope();
+    let modifiers = [PortalKey::Keysym(CONTROL)];
+    let key = PortalKey::Keysym(V);
+    let permit = key_permit(&scope);
+    let cancel = || drop(scope.cancel_on_drop());
+    let result = press_key_chord(&session, &modifiers, key, false, permit, cancel).await;
+    let message = result.unwrap_err().press_key_message();
+    assert!(message.contains("was stopped"), "{message}");
+    assert_eq!(backend.unread(), 0);
+    session.wait_for_input_idle().await;
+    assert_eq!(
+        portal.events(),
+        [CONTROL_DOWN, V_DOWN, V_UP, V_UP, CONTROL_UP, CLOSE]
+    );
+    assert_eq!(session.release_warning(), Some(UNRELEASED_WARNING));
+}
+
+#[tokio::test]
+async fn an_answer_from_the_backend_does_not_hide_an_earlier_unanswered_event() {
+    for (unanswered, warning) in [(false, None), (true, Some(UNRELEASED_WARNING))] {
+        let mut portal = ScriptedPortal::start(|_| NOW).await;
+        let _backend = Backend::start(&mut portal, [Reads::Value]).await;
+        let session = keyboard(&portal.connection);
+        let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
+        let scope = scope();
+        let dispatch = key_permit(&scope).commit().await.unwrap();
+        let mut guard = KeyboardReleaseGuard::new(&session, input_guard, dispatch.scope());
+        guard.backend = portal.connection.backend.clone();
+        guard.unconfirmed = true;
+        // The session closes in both cases.
+        guard.late = true;
+        guard.unanswered = unanswered;
+        guard.settle().await.unwrap();
+        drop(guard);
+        session.wait_for_input_idle().await;
+        assert_eq!(session.release_warning(), warning);
+    }
+}
+
+#[tokio::test]
 async fn the_deadline_stops_a_chord_between_keys_unless_its_time_was_reserved() {
     let modifiers = [1, 2, 3, 4, 5, 6].map(PortalKey::Keysym);
     for reserved in [false, true] {
@@ -905,4 +957,175 @@ async fn a_button_warns_when_its_release_is_lost_but_not_when_its_press_was_refu
         session.wait_for_input_idle().await;
         assert_eq!((result.is_ok(), session.release_warning()), (sent, warning));
     }
+}
+
+/// Runs `input` and lets the backend exit while the portal has not yet answered
+/// the event numbered `step`. Returns the error, the warning, and the events. The
+/// portal answers every release, and the close if `closes`.
+async fn lose_backend_at<F: Future<Output = Result<()>>>(
+    step: usize,
+    monitored: bool,
+    closes: bool,
+    input: impl FnOnce(PortalPointerSession, OwnedMutexGuard<()>) -> F,
+) -> (String, Option<&'static str>, Vec<(i32, u32)>) {
+    let mut seen = 0;
+    let mut portal = ScriptedPortal::start(move |event| {
+        seen += 1;
+        match event {
+            CLOSE if !closes => Never,
+            _ if seen == step + 1 => After(SLOW),
+            _ => NOW,
+        }
+    })
+    .await;
+    let backend = Backend::start(&mut portal, []).await;
+    if !monitored {
+        portal.connection._monitor.0.abort();
+    }
+    let session = pointer(&portal.connection);
+    let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
+    let leave = async {
+        wait_until(|| portal.events().len() > step).await;
+        backend.exit().await;
+    };
+    let (result, ()) = tokio::join!(input(session.clone(), input_guard), leave);
+    session.wait_for_input_idle().await;
+    let error = result.map_or_else(|error| error.to_string(), |()| "no error".into());
+    (error, session.release_warning(), portal.events())
+}
+
+const DOWN: (i32, u32) = (BTN_LEFT, POINTER_BUTTON_PRESSED);
+const UP: (i32, u32) = (BTN_LEFT, POINTER_BUTTON_RELEASED);
+const ENDED: &str = "no longer valid";
+const UNCONFIRMED: &str = "nothing confirms the release of a mouse button";
+
+// The cleanup sends the release again after one that proved nothing.
+
+#[tokio::test]
+async fn a_drag_warns_if_the_backend_leaves_before_the_release_is_confirmed() {
+    const LOST_AT_END: &[(i32, u32)] = &[MOTION, DOWN, MOTION, UP, UP, CLOSE];
+    for (step, monitored, expected, reason) in [
+        (0, true, &[MOTION][..], ENDED),
+        (1, true, &[MOTION, DOWN, UP, CLOSE], ENDED),
+        (2, true, LOST_AT_END, UNCONFIRMED),
+        (3, true, LOST_AT_END, UNCONFIRMED),
+        // The bus knows, although the monitor has not run.
+        (1, false, LOST_AT_END, UNCONFIRMED),
+        (3, false, LOST_AT_END, UNCONFIRMED),
+    ] {
+        let drag = |session, guard| async move {
+            let (start, end) = ((1, 1.0, 1.0), (1, 9.0, 9.0));
+            drag_between(&session, guard, start, end, permit()).await
+        };
+        for closes in [true, false] {
+            let (error, warning, events) = lose_backend_at(step, monitored, closes, drag).await;
+            assert_eq!(events, expected, "step {step}");
+            assert!(error.contains(reason), "step {step}: {error}");
+            let pressed = events.contains(&DOWN);
+            assert_eq!(warning, pressed.then_some(UNRELEASED_WARNING));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_click_warns_if_the_backend_leaves_before_the_release_is_confirmed() {
+    const LOST: &[(i32, u32)] = &[MOTION, DOWN, UP, UP, CLOSE];
+    for (step, monitored, expected, reason) in [
+        (0, true, &[MOTION][..], ENDED),
+        (1, true, LOST, UNCONFIRMED),
+        (2, true, LOST, UNCONFIRMED),
+        (1, false, LOST, UNCONFIRMED),
+        (2, false, LOST, UNCONFIRMED),
+    ] {
+        let click = |session, guard| async move {
+            let (point, button) = ((1, 1.0, 1.0), PointerButton::Left);
+            click_at(&session, guard, point, button, 2, permit()).await
+        };
+        for closes in [true, false] {
+            let (error, warning, events) = lose_backend_at(step, monitored, closes, click).await;
+            assert_eq!(events, expected, "step {step}");
+            assert!(error.contains(reason), "step {step}: {error}");
+            let pressed = events.contains(&DOWN);
+            assert_eq!(warning, pressed.then_some(UNRELEASED_WARNING));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_click_with_its_backend_there_gives_no_warning() {
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    let _backend = Backend::start(&mut portal, []).await;
+    let session = pointer(&portal.connection);
+    let input_guard = Arc::clone(&session.input_lock).lock_owned().await;
+    let (point, button) = ((1, 1.0, 1.0), PointerButton::Left);
+    click_at(&session, input_guard, point, button, 2, permit())
+        .await
+        .unwrap();
+    session.wait_for_input_idle().await;
+    assert_eq!(portal.events(), [MOTION, DOWN, UP, DOWN, UP]);
+    assert_eq!(session.release_warning(), None);
+}
+
+#[tokio::test]
+async fn a_bus_that_cannot_say_does_not_show_that_the_backend_is_there() {
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    assert!(portal.connection.keeps_backend().await);
+    let _backend = Backend::start(&mut portal, []).await;
+    assert!(portal.connection.keeps_backend().await);
+    portal._bus.signal(libc::SIGSTOP);
+    let keeps = portal.connection.keeps_backend().await;
+    portal._bus.signal(libc::SIGCONT);
+    assert!(!keeps);
+    // A replaced backend no longer serves the session, although it still runs.
+    let _new = Backend::run(&portal._bus, []).await;
+    wait_until(|| !portal.connection.is_current()).await;
+    assert!(!portal.connection.keeps_backend().await);
+}
+
+#[tokio::test]
+async fn a_scroll_that_loses_the_backend_during_its_motion_does_not_scroll() {
+    let scroll = |session, _guard| async move {
+        let point = Some((1, 1.0, 1.0));
+        scroll_at(&session, point, ScrollDirection::Down, 1, permit()).await
+    };
+    let (error, warning, events) = lose_backend_at(0, true, true, scroll).await;
+    assert_eq!(events, [MOTION]);
+    assert!(error.contains(ENDED), "{error}");
+    assert_eq!(warning, None);
+}
+
+#[tokio::test]
+async fn a_scroll_without_a_point_checks_its_session_after_the_target() {
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    let backend = Backend::start(&mut portal, []).await;
+    let session = pointer(&portal.connection);
+    // The backend exits while the target is checked.
+    let backend = Arc::new(Mutex::new(Some(backend)));
+    let current = Arc::clone(&portal.connection.current);
+    let check = move || {
+        let (backend, current) = (Arc::clone(&backend), Arc::clone(&current));
+        Box::pin(async move {
+            let backend = backend.lock().unwrap().take();
+            backend.expect("one check too many").exit().await;
+            wait_until(|| !current.load(Ordering::Acquire)).await;
+            Ok(())
+        }) as futures_util::future::BoxFuture<'static, _>
+    };
+    let scope = scope();
+    let permit = scope.permit(scope.admit_action(), Target::Checked(Arc::new(check)));
+    let result = scroll_at(&session, None, ScrollDirection::Down, 1, permit).await;
+    assert_eq!(portal.events(), []);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(ENDED), "{error}");
+}
+
+#[tokio::test]
+async fn a_scroll_at_a_point_moves_the_pointer_first() {
+    let portal = ScriptedPortal::start(|_| NOW).await;
+    let session = pointer(&portal.connection);
+    let point = Some((1, 1.0, 1.0));
+    scroll_at(&session, point, ScrollDirection::Down, 1, permit())
+        .await
+        .unwrap();
+    assert_eq!(portal.events(), [MOTION, SCROLL]);
 }
