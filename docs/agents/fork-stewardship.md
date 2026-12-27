@@ -65,15 +65,21 @@ The fork carries these runtime behavior changes:
   A held key repeats, so the main key's release is sent at most 200 milliseconds
   after its press, answered or not. If the press was still unanswered, the
   release is sent again once both have been answered. Without a reply to a
-  modifier's press, the main key is not pressed. A paste checks the focus and the
-  clipboard again between the modifier's reply and the main key. Any other chord
-  checks the focus again there only if a reply to a modifier's press took more
-  than 200 milliseconds. If a reply about the main key or a typed character took
-  that long, the call ends with an error, because the key may have repeated, and
-  its session is closed. A modifier does not repeat, so its late replies do not
-  count; one that never comes does. If the desktop itself stalls between a key's
-  press and its release, the key can repeat although the call reports success,
-  so check the result where it matters.
+  modifier's press, the main key is not pressed. A paste checks the focus and
+  then the clipboard again between the modifier's reply and the main key. That
+  clipboard check has only 200 milliseconds; without an answer by then, the
+  modifier is released, the text is not pasted, and the previous clipboard is
+  restored as described above. The focus is not checked after it, so a window
+  change in the last moments before the main key, such as V, typically about 30
+  milliseconds but longer if Klipper answers slowly, can still send the paste to
+  the other window. Any other chord checks the focus again there only if a reply
+  to a modifier's press took more than 200 milliseconds. If a reply about the
+  main key or a typed character took that long, the call ends with an error,
+  because the key may have repeated, and its session is closed. A modifier does
+  not repeat, so its late replies do not count; one that never comes does. If
+  the desktop itself stalls between a key's press and its release, the key can
+  repeat although the call reports success, so check the result where it
+  matters.
 - xdg-desktop-portal also answers for a key before its backend has handled it.
   On KDE, a portal chord or typed text therefore asks the backend itself for a
   property (`src/remote_desktop/kde_backend.rs`), because the backend handles

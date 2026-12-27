@@ -104,6 +104,9 @@ const KDE_CLIPBOARD_DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 /// It is short because the focus can change in the meantime. Without an answer in
 /// this time, the paste is refused.
 const KDE_CLIPBOARD_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
+/// The same limit once the paste chord's modifiers are down. The target's focus
+/// is not checked again between this check and the main key.
+const KDE_CLIPBOARD_RECHECK_TIMEOUT: Duration = Duration::from_millis(200);
 /// The refusal for a `get_app_state` whose snapshot a newer request replaced.
 const SUPERSEDED_APP_STATE_MESSAGE: &str = "This get_app_state request was superseded by a newer get_app_state request; use that request's result and snapshot_id, or call get_app_state again.";
 const KDE_KLIPPER_SERVICE: &str = "org.kde.klipper";
@@ -6288,9 +6291,17 @@ async fn run_kde_clipboard_paste_text(
     };
     // Start only with the settling time left before the deadline. A started
     // chord is not cut by it, so on a slow portal the paste can settle later.
+    let state = Arc::clone(cleanup);
     let permit = permit
         .reserve(kde_clipboard_restore_delay(&text) + TYPE_TEXT_CLEANUP_TIMEOUT)
-        .with_last_check(move || check_kde_clipboard_kept(text.clone()));
+        .with_last_check(move || {
+            let limit = if state.lock().unwrap().paste_started() {
+                KDE_CLIPBOARD_RECHECK_TIMEOUT
+            } else {
+                KDE_CLIPBOARD_CHECK_TIMEOUT
+            };
+            check_kde_clipboard_kept(text.clone(), limit)
+        });
     let (modifiers, key) = kde_clipboard_paste_chord(paste_shortcut);
     let on_commit = || chord(PasteChord::Sent);
     match press_key_chord(session, modifiers, key, true, permit, on_commit).await {
@@ -6304,6 +6315,11 @@ async fn run_kde_clipboard_paste_text(
                 chord(PasteChord::Unsent);
             }
             Err(match failure.error.downcast::<Stopped>() {
+                // A check after the modifiers refused the main key.
+                Ok(stopped) if failure.committed && !failure.key_sent => KdeClipboardPasteError {
+                    message: format!("{stopped} The text was not pasted."),
+                    clear_portal_keyboard_session: false,
+                },
                 Ok(stopped) => stopped.into(),
                 Err(error) => KdeClipboardPasteError::portal_chord_error(kde_chord_error_message(
                     &format!("{error:#}"),
@@ -6318,8 +6334,11 @@ async fn run_kde_clipboard_paste_text(
 /// Check that Klipper still holds the text to paste: the user can copy something
 /// else while the target is checked. A copy made after this check, or one that
 /// Klipper may not report (such as a password manager's), can be pasted instead.
-async fn check_kde_clipboard_kept(prepared: String) -> std::result::Result<(), String> {
-    let contents = timeout(KDE_CLIPBOARD_CHECK_TIMEOUT, kde_clipboard_contents())
+async fn check_kde_clipboard_kept(
+    prepared: String,
+    limit: Duration,
+) -> std::result::Result<(), String> {
+    let contents = timeout(limit, kde_clipboard_contents())
         .await
         .unwrap_or_else(|_| Err("Klipper did not answer in time".to_string()));
     match contents {

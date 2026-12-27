@@ -72,6 +72,8 @@ HELD_WARNING = "a key or button may still be held down"
 # KDE pastes through a portal that answers each key a second late, that never
 # answers a key, and whose session has ended.
 PORTAL_FAULTS = ("slow-paste", "frozen-paste", "ended-paste")
+# Between the server's limits for its clipboard checks after and before Control.
+SLOW_KLIPPER_MS = 350
 KDE_BACKEND = "org.freedesktop.impl.portal.desktop.kde"
 # How many calls KDE's portal backend answers itself. The portal answers every key,
 # also when the backend is frozen before the paste or during it. In the other KDE
@@ -703,6 +705,9 @@ class _KlipperObject(dbus.service.Object):
     @dbus.service.method(KLIPPER_IFACE, in_signature="", out_signature="s", async_callbacks=("reply", "error"))
     def getClipboardContents(self, reply: Any, error: Any) -> None:
         value = self.state.clipboard_get()
+        if os.environ.get("PASTE_FIXTURE_SCENARIO") == "slow-klipper-paste":
+            GLib.timeout_add(SLOW_KLIPPER_MS, lambda: (reply(value), GLib.SOURCE_REMOVE)[1])
+            return
         held = any(event["event"] == "clipboard_read_held" for event in self.state.trace)
         if os.environ.get("PASTE_FIXTURE_SCENARIO") != "targeted-slow-clipboard-check" or value != TEST_TEXT or held:
             reply(value)
@@ -1182,7 +1187,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
         report["expected"]["held_keys"] = held
         if not scenario.endswith("paste"):
             report["expected"]["field"] = INITIAL_FIELD
-    if scenario in ("cancel-prepared", "write-error", "ended-paste", "frozen-paste", "backend-frozen"):
+    if scenario in ("cancel-prepared", "write-error", "ended-paste", "frozen-paste", "slow-klipper-paste", "backend-frozen"):
         report["expected"]["field"] = INITIAL_FIELD
     if scenario == "backend-restarts":
         report["expected"]["field"] = f"LEFT_{TEST_TEXT * 2}_RIGHT"
@@ -1278,7 +1283,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
                 failures.append({"field": "keyboard dispatch", "expected": "none after a failed clipboard check", "observed": observed["trace"]})
             if action.get("ok") is not False or "No input was sent" not in str(action.get("message")):
                 failures.append({"field": "MCP refusal", "expected": "No input was sent", "observed": result})
-        if scenario in ("cancel-prepared", "write-error", "portal-error", "release-delayed", *PORTAL_FAULTS, "backend-frozen", "backend-freezes"):
+        if scenario in ("cancel-prepared", "write-error", "portal-error", "release-delayed", *PORTAL_FAULTS, "slow-klipper-paste", "backend-frozen", "backend-freezes"):
             if scenario in ("cancel-prepared", "write-error") and any(event["event"] == "key" for event in observed["trace"]):
                 failures.append({"field": "keyboard dispatch", "expected": "none after cancellation", "observed": "key events"})
             if result.get("structuredContent", {}).get("ok"):
@@ -1294,13 +1299,13 @@ def run(binary: Path, evidence_path: Path | None) -> int:
             ups = [event["code"] for event in observed["trace"] if event["event"] == "key" and event["state"] == 0]
             if ups[:1] != [65507]:
                 failures.append({"field": "releases", "expected": "Control's, while V's is still unanswered", "observed": ups})
-        if scenario in ("release-delayed", *PORTAL_FAULTS, "backend-frozen", "backend-freezes"):
+        if scenario in ("release-delayed", *PORTAL_FAULTS, "slow-klipper-paste", "backend-frozen", "backend-freezes"):
             message = str(result.get("structuredContent", {}).get("message"))
             stderr = (root / "logs" / "mcp-server.log").read_text()
             expected = 1 if scenario in ("release-delayed", "frozen-paste", "backend-freezes") else 0
             if (message.count(HELD_WARNING), stderr.count(HELD_WARNING)) != (expected, expected):
                 failures.append({"field": "held-key warnings in the result and on stderr", "expected": expected, "observed": {"message": message, "stderr": stderr}})
-            reason = {"slow-paste": "answered a key late", "frozen-paste": "The text was not pasted", "ended-paste": "Invalid session",
+            reason = {"slow-paste": "answered a key late", "frozen-paste": "The text was not pasted", "slow-klipper-paste": "The text was not pasted", "ended-paste": "Invalid session",
                       "backend-frozen": "No input was sent", "backend-freezes": "did not confirm that it released the keys"}.get(scenario, "")
             if reason not in message:
                 failures.append({"field": "MCP message", "expected": reason, "observed": message})
@@ -1308,7 +1313,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
             down, up = ([event["time"] for event in observed["trace"] if event["event"] == "key" and (event["code"], event["state"]) == (118, state)] for state in (1, 0))
             if len(down) != 1 or not up or up[0] - down[0] >= REPEAT_DELAY_SECONDS:
                 failures.append({"field": "time that V was down", "expected": f"under {REPEAT_DELAY_SECONDS} seconds", "observed": {"down": down, "up": up}})
-        if scenario == "frozen-paste":
+        if scenario in ("frozen-paste", "slow-klipper-paste"):
             keys = [(event["code"], event["state"]) for event in observed["trace"] if event["event"] == "key"]
             if keys != [(65507, 1), (65507, 0)]:
                 failures.append({"field": "keys", "expected": "only Control, released again", "observed": keys})
@@ -1485,7 +1490,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="path to computer-use-linux MCP binary")
     parser.add_argument("--save-evidence", type=Path, help="optional path for synthetic-only JSON result")
-    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", *PORTAL_FAULTS, "backend-frozen", "backend-freezes", "backend-restarts", "gnome-slow-type", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
+    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", *PORTAL_FAULTS, "slow-klipper-paste", "backend-frozen", "backend-freezes", "backend-restarts", "gnome-slow-type", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
     parser.add_argument("--backend", nargs=2, metavar=("STATE", "READY"), help=argparse.SUPPRESS)
     parser.add_argument("--inspect", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

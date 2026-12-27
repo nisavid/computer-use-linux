@@ -64,6 +64,10 @@ The scenarios that cover the fork's literal-input guarantees are:
   is released before it can repeat, and the result is an error.
 - `frozen-paste`: the portal answers no key. Only Control is pressed, its release
   is sent, and the result warns that a key may still be held down.
+- `slow-klipper-paste`: Klipper takes 0.35 seconds to answer each read. The check
+  before Control allows that; the one after it does not. V is not pressed, Control
+  is released, the result says that the text was not pasted, and the previous
+  clipboard is restored.
 - `ended-paste`: sharing ended before the paste. The first key is refused, and the
   paste fails without that warning.
 - `backend-frozen` and `backend-freezes`: KDE's portal backend does not answer the

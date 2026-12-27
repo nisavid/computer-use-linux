@@ -703,6 +703,23 @@ async fn a_backend_that_stops_answering_after_the_last_key_warns() {
 }
 
 #[tokio::test]
+async fn typing_stops_at_a_character_that_the_portal_never_answers() {
+    let (a, b) = (0x61, 0x62);
+    let portal = ScriptedPortal::start(move |event| match event {
+        (code, 1) if code == a => Never,
+        _ => NOW,
+    })
+    .await;
+    let session = keyboard(&portal.connection);
+    let error = type_ab(&session).await.unwrap_err().to_string();
+    assert!(error.contains("may be partial"), "{error}");
+    session.wait_for_input_idle().await;
+    let events = portal.events();
+    assert!(events.contains(&(a, 0)), "{events:?}");
+    assert!(events.iter().all(|(code, _)| *code != b), "{events:?}");
+}
+
+#[tokio::test]
 async fn the_kde_backend_is_not_asked_on_other_desktops() {
     let mut portal = ScriptedPortal::start(|_| NOW).await;
     let other = PortalConnection::open(portal._bus.connect().await, false);
