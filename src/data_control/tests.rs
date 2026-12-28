@@ -419,13 +419,20 @@ async fn a_reader_that_leaves_or_stalls_is_a_failed_delivery() {
     assert!(offer.is_current());
 }
 
+/// The reader is gone before the client learns of its request.
+fn ask_and_leave(compositor: &FakeCompositor, mime_type: &str) {
+    compositor.freeze();
+    drop(compositor.request(mime_type));
+    compositor.thaw();
+}
+
 #[tokio::test]
 async fn an_empty_format_is_not_delivered_to_a_reader_that_left() {
     let compositor = FakeCompositor::start(Protocols::Ext);
     let offer = open(&compositor).offer(formats(&[("x-example-empty", b"")]), None);
     let mut offer = offer.unwrap();
     compositor.wait_for_mime_types(&["x-example-empty"]);
-    drop(compositor.request("x-example-empty"));
+    ask_and_leave(&compositor, "x-example-empty");
     let status = offer.wait_until(WAIT, |status| {
         status.formats[0].delivered + status.formats[0].failed == 1
     });
@@ -815,7 +822,7 @@ async fn a_late_mark_ends_the_text_for_good() {
 async fn a_mark_that_was_not_taken_ends_the_text() {
     let compositor = FakeCompositor::start(Protocols::Ext);
     let mut offer = guarded(&compositor, false);
-    drop(compositor.request(MARK));
+    ask_and_leave(&compositor, MARK);
     let status = offer.wait_until(WAIT, |status| status.access == Access::Refused);
     assert_eq!(status.await.unwrap().formats[0].failed, 1);
     assert_eq!(read_all(compositor.request("text/plain")), b"");
