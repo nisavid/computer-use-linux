@@ -115,8 +115,12 @@ The fork carries these runtime behavior changes:
   `UnknownObject`, the server can read the exit before the answer takes effect
   and still end that working session. If one had left since before the session
   was created, the session counts as lost, because a backend that restarted does
-  not know its old sessions. If the bus could not say which process owns the
-  name, the session is not used. Any other answer, or none in time, ties the
+  not know its old sessions. That the earlier exit is seen in time relies on the
+  server's single-threaded runtime and on the monitor being polled before setup
+  reads the replacement's answer, an order that Tokio does not guarantee, so
+  this must be revisited if the runtime becomes multi-threaded. If the bus could
+  not say which process owns the name, the session is not used. Any other
+  answer, or none in time, ties the
   session to KDE's backend. If another one serves it after all, KDE's answers
   and its exit show nothing about the keys: a frozen serving backend can go
   unnoticed, KDE's leaving can wrongly count as a release, with no held-key
