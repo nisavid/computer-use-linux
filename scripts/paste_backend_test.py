@@ -76,9 +76,12 @@ PORTAL_FAULTS = ("slow-paste", "frozen-paste", "ended-paste")
 SLOW_KLIPPER_MS = 350
 KDE_BACKEND = "org.freedesktop.impl.portal.desktop.kde"
 # How many calls KDE's portal backend answers itself. The portal answers every key,
-# also when the backend is frozen before the paste or during it. In the other KDE
-# scenarios no KDE backend runs, as when another one serves the session.
+# also when the backend is frozen before the paste or during it. In "other-backend",
+# KDE's backend runs too, but another one serves the session. In the other KDE
+# scenarios no KDE backend runs.
 BACKEND_ANSWERS = {"paste": 2, "backend-frozen": 0, "backend-freezes": 1, "backend-restarts": 4}
+# These paste twice.
+TWO_PASTES = ("backend-restarts", "other-backend")
 SLOW_REPLY_MS = 1000
 # A key that is down for less than this does not repeat on KDE by default.
 REPEAT_DELAY_SECONDS = 0.6
@@ -438,6 +441,7 @@ class ResponseObject:
 
 
 import dbus
+import dbus.lowlevel
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
@@ -457,6 +461,13 @@ class _SessionObject(dbus.service.Object):
         super().__init__(bus_name, path)
         self.state = state
         self.path = path
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, interface: str, name: str) -> dbus.UInt32:
+        """A property of the KDE portal backend's object for the session."""
+        self.state.trace.append({"event": "session_read", "name": f"{interface}.{name}"})
+        self.state.save()
+        return dbus.UInt32(0)
 
     @dbus.service.method(SESSION_IFACE, in_signature="", out_signature="", async_callbacks=("reply", "error"))
     def Close(self, reply: Any, error: Any) -> None:
@@ -482,6 +493,35 @@ class _SessionObject(dbus.service.Object):
             close()
 
 
+class _OtherBackend:
+    """KDE's portal backend while another one serves the session. It has no object
+    for the session, answers no other question, and leaves during the first paste."""
+
+    def __init__(self, state: FixtureState) -> None:
+        self.state = state
+        self.bus = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+        self.bus.request_name(KDE_BACKEND, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
+        self.bus.add_message_filter(self._answer)
+
+    def _answer(self, bus: Any, message: Any) -> int:
+        if message.get_member() != "Get":
+            return dbus.lowlevel.HANDLER_RESULT_NOT_YET_HANDLED
+        of_session = message.get_path() != PORTAL_PATH
+        self.state.trace.append({"event": "session_read" if of_session else "backend_read"})
+        self.state.save()
+        if of_session:
+            name = "org.freedesktop.DBus.Error.UnknownObject"
+            bus.send_message(dbus.lowlevel.ErrorMessage(message, name, "No such object path"))
+        return dbus.lowlevel.HANDLER_RESULT_HANDLED
+
+    def leave(self) -> None:
+        if self.bus is not None:
+            self.bus.close()
+            self.bus = None
+            self.state.trace.append({"event": "backend_exit"})
+            self.state.save()
+
+
 class _PortalObject(dbus.service.Object):
     def __init__(self, bus_name: Any, state: FixtureState, retained: dict[str, Any]) -> None:
         super().__init__(bus_name, PORTAL_PATH)
@@ -489,6 +529,7 @@ class _PortalObject(dbus.service.Object):
         self.state = state
         self.retained = retained
         self.sessions: dict[str, _SessionObject] = {}
+        self.other_backend = _OtherBackend(state) if os.environ.get("PASTE_FIXTURE_SCENARIO") == "other-backend" else None
 
     def _response(self, sender: str, options: dict[str, Any]) -> str:
         token = str(options["handle_token"])
@@ -658,6 +699,8 @@ class _PortalObject(dbus.service.Object):
             reply()
             return
         self.state.keyboard_event("keysym", int(keysym), int(state))
+        if self.other_backend is not None and int(state) == 1:
+            self.other_backend.leave()
         if scenario == "slow-paste" or scenario == "gnome-slow-type" and (int(keysym), int(state)) == (ord(TEST_TEXT[0]), 1):
             GLib.timeout_add(SLOW_REPLY_MS, lambda: (reply(), GLib.SOURCE_REMOVE)[1])
             return
@@ -1094,7 +1137,7 @@ def call_mcp(binary: Path, env: dict[str, str], root: Path) -> dict[str, Any]:
     arguments: dict[str, Any] = {"text": TEST_TEXT}
     if env["PASTE_FIXTURE_SCENARIO"] in WINDOW_SCENARIOS:
         arguments["window_id"] = TARGET_WINDOW
-    if env["PASTE_FIXTURE_SCENARIO"] == "backend-restarts":
+    if env["PASTE_FIXTURE_SCENARIO"] in TWO_PASTES:
         first = client.rpc(3, "tools/call", {"name": "type_text", "arguments": arguments})
         assert first["structuredContent"]["ok"], first
     return client.rpc(2, "tools/call", {"name": "type_text", "arguments": arguments})
@@ -1189,7 +1232,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
             report["expected"]["field"] = INITIAL_FIELD
     if scenario in ("cancel-prepared", "write-error", "ended-paste", "frozen-paste", "slow-klipper-paste", "backend-frozen"):
         report["expected"]["field"] = INITIAL_FIELD
-    if scenario == "backend-restarts":
+    if scenario in TWO_PASTES:
         report["expected"]["field"] = f"LEFT_{TEST_TEXT * 2}_RIGHT"
     if scenario in ("clipboard-changed", "targeted-copy-before-paste"):
         report["expected"]["clipboard"] = USER_CLIPBOARD
@@ -1266,7 +1309,7 @@ def run(binary: Path, evidence_path: Path | None) -> int:
             actual = observed.get(name)
             if actual != expected:
                 failures.append({"field": name, "expected": expected, "observed": actual})
-        if scenario in ("paste", "backend-restarts") and result.get("structuredContent", {}).get("ok") is not True:
+        if scenario in ("paste", *TWO_PASTES) and result.get("structuredContent", {}).get("ok") is not True:
             failures.append({"field": "MCP paste ok", "expected": True, "observed": result})
         if scenario == "targeted-no-screenshot":
             inputs = [event for event in observed["trace"] if event["event"] in ("key", "semantic_paste")]
@@ -1317,16 +1360,23 @@ def run(binary: Path, evidence_path: Path | None) -> int:
             keys = [(event["code"], event["state"]) for event in observed["trace"] if event["event"] == "key"]
             if keys != [(65507, 1), (65507, 0)]:
                 failures.append({"field": "keys", "expected": "only Control, released again", "observed": keys})
-        if scenario in BACKEND_ANSWERS:
+        if scenario in (*BACKEND_ANSWERS, "other-backend"):
             events = [event["event"] for event in observed["trace"] if event["event"] in ("key", "backend_read")]
             expected = ["backend_read"] + ([] if scenario == "backend-frozen" else ["key"] * 4 + ["backend_read"])
             expected *= 2 if scenario == "backend-restarts" else 1
+            if scenario == "other-backend":
+                expected = ["key"] * 8
             if events != expected:
                 failures.append({"field": "keys and backend reads", "expected": expected, "observed": events})
-        if scenario == "backend-restarts":
-            sessions = [event["event"] for event in observed["trace"] if event["event"] in ("CreateSession", "backend_restart", "key_lost")]
-            if sessions != ["CreateSession", "backend_restart", "CreateSession"]:
-                failures.append({"field": "sessions", "expected": "a new one after the backend restarted", "observed": sessions})
+            names = ("CreateSession", "session_read", "backend_restart", "key_lost", "backend_exit")
+            events = [event["event"] for event in observed["trace"] if event["event"] in names]
+            session = ["CreateSession", "session_read"]
+            expected = {
+                "backend-restarts": [*session, "backend_restart", *session],
+                "other-backend": [*session, "backend_exit"],
+            }.get(scenario, session)
+            if events != expected:
+                failures.append({"field": "sessions, and one question about each", "expected": expected, "observed": events})
         if scenario == "gnome-slow-type":
             action = result.get("structuredContent", {})
             message = str(action.get("message"))
@@ -1490,7 +1540,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="path to computer-use-linux MCP binary")
     parser.add_argument("--save-evidence", type=Path, help="optional path for synthetic-only JSON result")
-    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", *PORTAL_FAULTS, "slow-klipper-paste", "backend-frozen", "backend-freezes", "backend-restarts", "gnome-slow-type", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
+    parser.add_argument("--scenario", choices=("paste", "cancel-prepared", "cancel-dispatched", "clipboard-changed", "write-error", "portal-error", "release-delayed", *PORTAL_FAULTS, "slow-klipper-paste", "backend-frozen", "backend-freezes", "backend-restarts", "other-backend", "gnome-slow-type", "gnome-portal-with-raw", "gnome-forced-raw", "gnome-cancel-start", "gnome-start-hangs", "gnome-no-literal-backend", "gnome-cancel-raw-probe", "wtype-after-portal-denial", "targeted-no-screenshot", "targeted-copy-before-paste", "targeted-slow-clipboard-check", "gnome-portal-focus-after-grant", "gnome-cancel-focus-after-grant", "gnome-late-chord", *CANCEL_REFOCUS_CALLS, *FAILED_RELEASE_CALLS), default="paste")
     parser.add_argument("--backend", nargs=2, metavar=("STATE", "READY"), help=argparse.SUPPRESS)
     parser.add_argument("--inspect", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()

@@ -103,19 +103,29 @@ The fork carries these runtime behavior changes:
   question turns the check off for that call. This uses an interface that is
   internal to KDE's portal and shows that the backend handled the keys, not that
   KWin did. Clicks and drags do not ask the backend itself, and other desktops
-  have no such check, so a frozen backend goes unnoticed there. If no KDE
-  backend was on the bus after `Start`, and none had left it since before the
-  session was created, another backend serves the session, as `portals.conf` can
-  choose, and there is no check either; a KDE backend that starts and leaves
-  later does not end that session. If the bus could not say, the session is not
-  used. The server cannot see which backend serves a session: if another one
-  does while KDE's also runs, for example for file dialogs, the answers come
-  from KDE's and show nothing about the keys. A frozen serving backend can then
-  go unnoticed, and KDE's leaving the bus can wrongly count as a release, with
-  no held-key warning. If another program serves the portal session while KDE's
-  backend also runs, a freeze of KDE's backend can make the server refuse input
-  that would have worked, and KDE's backend leaving can end a working session;
-  the next call then opens a new one, which may show the consent dialog.
+  have no such check, so a frozen backend goes unnoticed there. Another backend
+  can serve the session, as `portals.conf` can choose, while KDE's also runs,
+  for example for file dialogs. So once `Start` is answered, the server asks
+  KDE's backend, for at most half a second, for the object that a backend keeps
+  for each session it serves. If KDE's backend itself answers `UnknownObject`,
+  or none is on the bus, and none has left the bus since before the session was
+  created, another backend serves the session. There is no check then either,
+  and a KDE backend that freezes, starts, or leaves later changes nothing,
+  except in a very short window. If KDE's backend exits just after answering
+  `UnknownObject`, the server can read the exit before the answer takes effect
+  and still end that working session. If one had left since before the session
+  was created, the session counts as lost, because a backend that restarted does
+  not know its old sessions. If the bus could not say which process owns the
+  name, the session is not used. Any other answer, or none in time, ties the
+  session to KDE's backend. If another one serves it after all, KDE's answers
+  and its exit show nothing about the keys: a frozen serving backend can go
+  unnoticed, KDE's leaving can wrongly count as a release, with no held-key
+  warning, or end a working session, and a freeze of KDE's can make the server
+  refuse input that would have worked. The next call after a lost session opens
+  a new one, which may show the consent dialog. Qt sends the `UnknownObject`
+  error, so another Qt version could change it; the session would then be tied
+  as before. It was seen on Plasma 6.8.4 with Qt 6.12.1, where the other backend
+  was KDE's own program under another bus name; no other program was tried.
 - Literal `type_text` never falls back to raw typing on its own: the xdotool
   and wtype fallback routes refuse, with no layout-safe route it refuses
   before input, and raw ydotool literal typing runs only under

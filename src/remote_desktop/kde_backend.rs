@@ -8,7 +8,8 @@
 //! This uses an interface that is internal to the portal. It shows nothing
 //! about KWin, which gets the events from the backend. If another backend serves
 //! the session while this one also runs, neither its answers nor its exit show
-//! anything about the keys.
+//! anything about the keys. So a new session is tied to this one only if it does
+//! not say itself that it lacks the session.
 
 use anyhow::{Context, Result};
 use std::time::Duration;
@@ -16,11 +17,13 @@ use zbus::{
     fdo::DBusProxy,
     message::{Flags, Type},
     names::{BusName, OwnedUniqueName},
-    Connection, Message, MessageStream,
+    Connection, Message, MessageStream, OwnedObjectPath,
 };
 
 pub(super) const SERVICE: &str = "org.freedesktop.impl.portal.desktop.kde";
+const PATH: &str = "/org/freedesktop/portal/desktop";
 const INTERFACE: &str = "org.freedesktop.impl.portal.RemoteDesktop";
+const SESSION_INTERFACE: &str = "org.freedesktop.impl.portal.Session";
 /// A healthy backend answers within milliseconds, also on a loaded host.
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -55,8 +58,7 @@ impl KdeBackend {
         Ok(owner.map(|owner| Self { bus, owner }))
     }
 
-    /// Ask the backend for a property. This sends its own message, so that no
-    /// property cache can answer.
+    /// Ask the backend for a property, to learn what it has handled.
     pub(super) async fn read(&self) -> Answer {
         let answer = tokio::time::timeout(ANSWER_TIMEOUT, self.answer()).await;
         match answer {
@@ -65,6 +67,23 @@ impl KdeBackend {
                 Ok(None) => Answer::Gone,
                 _ => Answer::Missing,
             },
+        }
+    }
+
+    /// Whether the backend itself says that it has no object for `session`. It
+    /// makes one before `Start` and keeps it until the session closes. So right
+    /// after `Start`, another backend serves the session, the session has already
+    /// closed, or the backend that served it has left and this is a new one. The
+    /// error comes from Qt. No answer in time, or any other one, shows nothing.
+    pub(super) async fn lacks_session(&self, session: &OwnedObjectPath) -> bool {
+        let reply = self.get(session.as_str(), SESSION_INTERFACE, "version");
+        match tokio::time::timeout(ANSWER_TIMEOUT, reply).await {
+            Ok(Ok(Some(reply))) => {
+                let header = reply.header();
+                let error = header.error_name().map(|name| name.as_str());
+                error == Some("org.freedesktop.DBus.Error.UnknownObject")
+            }
+            _ => false,
         }
     }
 
@@ -77,11 +96,34 @@ impl KdeBackend {
     }
 
     async fn answer(&self) -> zbus::Result<Option<Answer>> {
-        let call = Message::method_call("/org/freedesktop/portal/desktop", "Get")
+        let reply = self.get(PATH, INTERFACE, "AvailableDeviceTypes").await?;
+        Ok(reply.and_then(|reply| {
+            let header = reply.header();
+            let error = header.error_name().map(|name| name.as_str());
+            match (reply.message_type(), error) {
+                (Type::MethodReturn, _) => Some(Answer::Handled),
+                // Qt sends this one from the thread that handles the events. It
+                // can send others without waiting for that thread.
+                (_, Some("org.freedesktop.DBus.Error.UnknownProperty")) => Some(Answer::Handled),
+                (_, Some("org.freedesktop.DBus.Error.UnknownInterface")) => Some(Answer::Never),
+                _ => None,
+            }
+        }))
+    }
+
+    /// The backend's own reply when asked for a property. This sends its own
+    /// message, so that no property cache can answer.
+    async fn get(
+        &self,
+        path: &str,
+        interface: &str,
+        property: &str,
+    ) -> zbus::Result<Option<Message>> {
+        let call = Message::method_call(path, "Get")
             .destination(self.owner.as_str())
             .interface("org.freedesktop.DBus.Properties")
             .with_flags(Flags::NO_AUTO_START)
-            .build(&(INTERFACE, "AvailableDeviceTypes"))?;
+            .build(&(interface, property))?;
         let serial = call.primary_header().serial_num();
         let mut messages = MessageStream::from(&self.bus);
         self.bus.send(&call).await?;
@@ -92,18 +134,9 @@ impl KdeBackend {
                 continue;
             }
             // The bus can answer for the backend, which shows nothing.
-            if header.sender() != Some(self.owner.inner()) {
-                return Ok(None);
-            }
-            let error = header.error_name().map(|name| name.as_str());
-            return Ok(match (message.message_type(), error) {
-                (Type::MethodReturn, _) => Some(Answer::Handled),
-                // Qt sends this one from the thread that handles the events. It
-                // can send others without waiting for that thread.
-                (_, Some("org.freedesktop.DBus.Error.UnknownProperty")) => Some(Answer::Handled),
-                (_, Some("org.freedesktop.DBus.Error.UnknownInterface")) => Some(Answer::Never),
-                _ => None,
-            });
+            let own = header.sender() == Some(self.owner.inner());
+            drop(header);
+            return Ok(own.then_some(message));
         }
         Ok(None)
     }

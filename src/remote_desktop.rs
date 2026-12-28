@@ -191,12 +191,17 @@ impl PortalConnection {
         .context("resolving the XDG desktop portal owner timed out")?
     }
     /// Tie the session to the KDE portal backend. Call this once the portal has
-    /// answered `Start`. If no KDE backend runs then, and none left since this
-    /// connection opened, another backend served the session, and KDE's can come
-    /// and go. A lookup that fails does not show that, so it is an error.
-    async fn bind_backend(&mut self) -> Result<()> {
+    /// answered `Start`. If no KDE backend runs then, or the one that runs does
+    /// not have the session, and none left since this connection opened, another
+    /// backend serves the session, and KDE's can come and go. A lookup that fails
+    /// does not show that, so it is an error. The monitor decides whether one
+    /// left: a backend that restarted does not have its old sessions either.
+    async fn bind_backend(&mut self, session: &OwnedObjectPath) -> Result<()> {
         if self.kde {
-            self.backend = KdeBackend::find(&self.bus).await?;
+            self.backend = match KdeBackend::find(&self.bus).await? {
+                Some(backend) if backend.lacks_session(session).await => None,
+                backend => backend,
+            };
             if self.backend.is_none() {
                 self.unbound.notify_one();
             }
@@ -383,7 +388,7 @@ pub async fn start_portal_pointer_session() -> Result<PortalPointerSession> {
     select_monitor_sources(&connection, &session_handle).await?;
     let (devices, streams, restore_token) =
         start_remote_desktop_session(&connection, &session_handle).await?;
-    let bound = connection.bind_backend().await;
+    let bound = connection.bind_backend(&session_handle).await;
     // A grant with no pointer or no monitors must not be restored. The next
     // process would skip the dialog and fail the same way.
     let restore_token = restore_token_to_keep(
@@ -438,7 +443,7 @@ pub async fn start_portal_keyboard_session() -> Result<PortalKeyboardSession> {
     select_keyboard_devices(&connection, &session_handle, permit.as_ref()).await?;
     let (devices, _, restore_token) =
         start_remote_desktop_session(&connection, &session_handle).await?;
-    let bound = connection.bind_backend().await;
+    let bound = connection.bind_backend(&session_handle).await;
     let restore_token = restore_token_to_keep(devices & DEVICE_KEYBOARD != 0, restore_token);
     if devices & DEVICE_KEYBOARD == 0 {
         let _ = commit_restore_permit(permit, restore_token).await;
