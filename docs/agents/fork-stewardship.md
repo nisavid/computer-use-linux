@@ -274,8 +274,11 @@ The fork carries these runtime behavior changes:
   answer to that one, and answers nothing else until the next copy. It also
   leaves out `application/x-kde-onlyReplaceEmpty`, which Klipper adds when it
   refills an empty clipboard, because KWin refuses such contents while the
-  clipboard holds anything. An offer that the compositor refuses is reported as
-  an error, not as set.
+  clipboard holds anything. An offer that the compositor refuses is normally
+  reported as an error, not as set. But the protocol does not say who set the
+  clipboard, so the module recognizes its offer only by the names of the formats.
+  If another copy has exactly the same names, a refused offer can be reported as
+  set, so that report does not prove that the offer owns the clipboard.
   `src/data_control/io.rs` adapts helpers from upstream v0.7.77's
   `src/niri_clipboard.rs`. The tests run against
   `src/data_control/fake_compositor.rs`, which needs the development dependency
