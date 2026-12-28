@@ -970,13 +970,18 @@ async fn a_late_mark_ends_the_text_for_good() {
         status.await.unwrap();
 
         // This mark does not fit into the pipe, so the answer ends late. Its
-        // reader is slow, but takes something before it counts as stalled.
+        // reader is slow, but takes a little so often that it does not count as
+        // stalled, even on a busy machine.
+        let asked = Instant::now();
         let mut mark = compositor.request(MARK);
         let text = compositor.request("text/plain");
-        std::thread::sleep(3 * SHORT);
-        let mut start = vec![0; 1 << 16];
-        mark.read_exact(&mut start).unwrap();
-        std::thread::sleep(3 * SHORT);
+        let mut start = Vec::new();
+        while asked.elapsed() < 6 * SHORT {
+            std::thread::sleep(SHORT / 5);
+            let mut page = [0; 4096];
+            mark.read_exact(&mut page).unwrap();
+            start.extend(page);
+        }
         assert_eq!([start, read_all(mark)].concat(), image);
         assert_eq!(read_all(text), b"");
         assert!(read_all(started).len() < image.len());
