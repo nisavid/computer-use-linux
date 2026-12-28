@@ -732,6 +732,22 @@ async fn an_offer_says_what_it_replaced() {
     }
 }
 
+#[tokio::test]
+async fn a_copy_before_the_offer_is_set_does_not_pass_for_it() {
+    for protocols in EACH {
+        let compositor = FakeCompositor::start(protocols);
+        compositor.copy(copied(&[("text/plain", b"old")]));
+        compositor.delay_next_offer(10 * SHORT);
+        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]), None);
+        let mut offer = offer.unwrap();
+        compositor.wait_for_delayed_offer();
+        compositor.copy(copied(&[("text/new", b"new")]));
+        let replaced = offer.wait_until_set(WAIT).await.unwrap();
+        assert_eq!(replaced, Replaced::NewerCopy);
+        assert_eq!(compositor.mime_types(), ["text/plain"]);
+    }
+}
+
 /// The old owner writes half of the image, and the reader leaves before that.
 #[test]
 fn the_fake_compositor_survives_a_reader_that_leaves() {
@@ -812,20 +828,18 @@ async fn an_offer_that_the_compositor_refuses_is_never_set() {
 /// The cancellation and the report of what comes next can arrive separately.
 #[test]
 fn an_offer_whose_replacement_is_not_reported_yet_was_set() {
-    let mut state = State {
-        taking: Some(Taking {
-            before: 1,
-            after: 2,
-            selections_before: 0,
-            known_selections: 0,
-            mime_types: vec!["text/plain".into()],
-            result: None,
-        }),
-        ..State::default()
-    };
-    state.end_roundtrip(1);
-    state.select(None);
-    state.end_roundtrip(2);
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.copy(copied(&[("text/plain", b"typed")]));
+    // The report of this copy stands for the report of the offer.
+    let mut state = open(&compositor).state;
+    state.taking = Some(Taking {
+        before: 0,
+        after: state.roundtrips_done,
+        selections_before: 0,
+        known_selections: 0,
+        mime_types: vec!["text/plain".into()],
+        result: None,
+    });
     state.cancel();
     state.judge_offer();
     assert_eq!(state.replaced_by_offer(), Some(Replaced::Nothing));

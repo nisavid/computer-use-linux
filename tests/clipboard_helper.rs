@@ -337,6 +337,34 @@ async fn a_helper_that_overwrites_a_newer_copy_or_a_clear_gives_up_the_clipboard
     }
 }
 
+/// The compositor has the new offer already, but has not handled it.
+#[tokio::test]
+async fn a_change_before_a_slow_compositor_sets_the_next_offer_is_noticed() {
+    for clear in [false, true] {
+        let desktop = Desktop::new(Protocols::Ext);
+        let compositor = &desktop.compositor;
+        let old = contents(&[("text/plain", b"old"), (MARK, b"secret")], Some(1));
+        assert_eq!(desktop.restore(&old).await, RESTORED);
+        let helper = compositor.owner();
+        let (sender, changes) = std::sync::mpsc::channel();
+        compositor.watch(sender);
+        let slow = Duration::from_millis(1500);
+        let mark = desktop.ask_late(helper, || compositor.delay_next_offer(slow));
+        assert_eq!(read_all(mark), b"secret");
+        compositor.wait_for_delayed_offer();
+        if clear {
+            compositor.clear();
+        } else {
+            compositor.copy(copied(&[("text/new", b"new")]));
+        }
+        wait_for("the helper stays", || has_ended(helper));
+        compositor.wait_for_mime_types(&[]);
+        let changes: Vec<_> = changes.try_iter().map(|change| change.mime_types).collect();
+        let newer: &[&str] = if clear { &[] } else { &["text/new"] };
+        assert_eq!(changes, [newer, &["text/plain", MARK], &[]]);
+    }
+}
+
 /// Only a repeated offer gives way to a clear.
 #[tokio::test]
 async fn the_first_offer_stays_after_a_clear() {

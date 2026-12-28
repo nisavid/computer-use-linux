@@ -232,9 +232,8 @@ struct Taking {
 /// The state of the clipboard when the compositor cancelled the offer.
 #[derive(Clone, Copy)]
 struct Cancelled {
-    /// The clipboard held formats with the names of this client's offer. Nothing
-    /// else tells a client whose formats these are. So after a refusal, another
-    /// copy with exactly these names can pass for the offer.
+    /// [`State::looks_set`] at that time. So after a refusal, another copy with
+    /// exactly the offer's names can pass for the offer.
     looked_set: bool,
     /// [`State::replaced`] at that time.
     replaced: Option<u64>,
@@ -318,9 +317,18 @@ impl State {
         }
     }
 
+    /// Whether the clipboard holds formats with the names of this client's offer.
+    /// Nothing else tells a client whose formats these are.
+    fn looks_set(&self) -> bool {
+        let names = self.selection.as_ref().map(|(_, offered)| &offered.names);
+        let own_names = self.taking.as_ref().map(|taking| &taking.mime_types);
+        names == own_names
+    }
+
     /// Find out what became of this client's offer, once the compositor has
     /// handled the request.
     fn judge_offer(&mut self) {
+        let looks_set = self.looks_set();
         let Some(taking) = &mut self.taking else {
             return;
         };
@@ -332,7 +340,8 @@ impl State {
         let is_complete = self.selections - taking.selections_before >= expected;
         // Its offer is the last change, or was until the cancellation.
         let replaced = match self.cancelled {
-            None if is_complete => self.replaced,
+            None if is_complete && looks_set => self.replaced,
+            // Something else can change the clipboard before the offer is set.
             None => return,
             Some(cancelled) if is_complete && cancelled.looked_set => cancelled.replaced,
             Some(_) => {
@@ -351,10 +360,8 @@ impl State {
     fn cancel(&mut self) {
         // It may have set the offer some time ago.
         self.judge_offer();
-        let names = self.selection.as_ref().map(|(_, offered)| &offered.names);
-        let own_names = self.taking.as_ref().map(|taking| &taking.mime_types);
         self.cancelled = Some(Cancelled {
-            looked_set: names == own_names,
+            looked_set: self.looks_set(),
             replaced: self.replaced,
         });
     }

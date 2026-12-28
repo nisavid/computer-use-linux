@@ -436,6 +436,15 @@ impl FakeCompositor {
         self.lock().world.offer_delay = Some(delay);
     }
 
+    /// Wait until a client has made the offer that is delayed.
+    pub(super) fn wait_for_delayed_offer(&self) {
+        let deadline = Instant::now() + WAIT;
+        while self.lock().world.delayed_offer.is_none() {
+            assert!(Instant::now() < deadline, "no client made an offer");
+            sleep(Duration::from_millis(1));
+        }
+    }
+
     pub(super) fn stick_owner(&self) {
         self.lock().world.owner_is_stuck = true;
     }
