@@ -792,11 +792,15 @@ async fn a_late_mark_ends_the_text_for_good() {
         let status = offer.wait_until(WAIT, |status| status.formats[2].requested == 1);
         status.await.unwrap();
 
-        // This mark does not fit into the pipe, so the answer ends late.
-        let mark = compositor.request(MARK);
+        // This mark does not fit into the pipe, so the answer ends late. Its
+        // reader is slow, but takes something before it counts as stalled.
+        let mut mark = compositor.request(MARK);
         let text = compositor.request("text/plain");
-        std::thread::sleep(5 * SHORT);
-        assert_eq!(read_all(mark), image);
+        std::thread::sleep(3 * SHORT);
+        let mut start = vec![0; 1 << 16];
+        mark.read_exact(&mut start).unwrap();
+        std::thread::sleep(3 * SHORT);
+        assert_eq!([start, read_all(mark)].concat(), image);
         assert_eq!(read_all(text), b"");
         assert!(read_all(started).len() < image.len());
         // A later mark in good time does not bring it back.
