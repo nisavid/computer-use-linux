@@ -9,7 +9,10 @@ use crate::input_gate::{
     CallScope, Permit, Stopped, Target,
 };
 use std::{collections::VecDeque, sync::Mutex, time::Instant};
-use zbus::{message::Type, Message, MessageStream};
+use zbus::{
+    message::{Flags, Type},
+    Message, MessageStream,
+};
 
 const CONTROL: i32 = 0xffe3;
 const V: i32 = 0x76;
@@ -475,31 +478,58 @@ const UNKNOWN_PROPERTY: Reads = Reads::Error("org.freedesktop.DBus.Error.Unknown
 const UNKNOWN_INTERFACE: Reads = Reads::Error("org.freedesktop.DBus.Error.UnknownInterface");
 const UNKNOWN_OBJECT: Reads = Reads::Error("org.freedesktop.DBus.Error.UnknownObject");
 
+/// A session that is opened after `SESSION`. Every backend knows it.
+const NEXT_SESSION: &str = "/org/freedesktop/portal/desktop/session/test/next";
+
 struct Backend {
     service: Connection,
     unread: Arc<Mutex<VecDeque<Reads>>>,
+    /// How often it was asked whether it has the session.
+    asked: Arc<AtomicU64>,
 }
 
 impl Backend {
-    /// Start a backend, and tie the portal's connection to it as if the portal
-    /// had just answered `Start`.
+    /// Start a backend that serves the session, and tie the portal's connection
+    /// to it as if the portal had just answered `Start`.
     async fn start(portal: &mut ScriptedPortal, reads: impl IntoIterator<Item = Reads>) -> Self {
-        let backend = Self::run(&portal._bus, reads).await;
-        portal.connection.bind_backend().await.unwrap();
+        Self::start_with(portal, Reads::Value, reads).await
+    }
+
+    /// Like `start`, with this answer when asked for the session's object.
+    async fn start_with(
+        portal: &mut ScriptedPortal,
+        session: Reads,
+        reads: impl IntoIterator<Item = Reads>,
+    ) -> Self {
+        let backend = Self::run_with(&portal._bus, session, reads).await;
+        bind(&mut portal.connection).await.unwrap();
+        assert_eq!(backend.asked(), 1);
         backend
     }
 
     /// Start a backend, which replaces one that already runs.
     async fn run(bus: &TestBus, reads: impl IntoIterator<Item = Reads>) -> Self {
-        use zbus::fdo::RequestNameFlags as Flags;
+        Self::run_with(bus, Reads::Value, reads).await
+    }
+
+    async fn run_with(
+        bus: &TestBus,
+        session: Reads,
+        reads: impl IntoIterator<Item = Reads>,
+    ) -> Self {
+        use zbus::fdo::RequestNameFlags;
         let service = bus.connect().await;
-        let flags = Flags::ALLOW_REPLACEMENT | Flags::REPLACE_EXISTING | Flags::DO_NOT_QUEUE;
+        let flags = RequestNameFlags::ALLOW_REPLACEMENT
+            | RequestNameFlags::REPLACE_EXISTING
+            | RequestNameFlags::DO_NOT_QUEUE;
         service
             .request_name_with_flags(KDE_BACKEND, flags)
             .await
             .unwrap();
         let unread = Arc::new(Mutex::new(reads.into_iter().collect::<VecDeque<_>>()));
         let answers = Arc::clone(&unread);
+        let asked = Arc::new(AtomicU64::new(0));
+        let questions = Arc::clone(&asked);
         let mut incoming = MessageStream::from(&service);
         let replies = service.clone();
         tokio::spawn(async move {
@@ -507,12 +537,29 @@ impl Backend {
                 if message.message_type() != Type::MethodCall {
                     continue;
                 }
-                let asked: (String, String) = message.body().deserialize().unwrap();
-                assert_eq!(asked.0, "org.freedesktop.impl.portal.RemoteDesktop");
-                assert_eq!(asked.1, "AvailableDeviceTypes");
-                let answer = answers.lock().unwrap().pop_front();
                 let header = message.header();
-                let reply = match answer.expect("one read too many") {
+                // Nothing may start a backend, or reach a later owner of the name.
+                assert!(header.primary().flags().contains(Flags::NO_AUTO_START));
+                let name = replies.unique_name().unwrap().as_str();
+                assert_eq!(header.destination().unwrap().as_str(), name);
+                let body = message.body();
+                let (interface, property): (&str, &str) = body.deserialize().unwrap();
+                let path = header.path().unwrap().as_str();
+                let answer = if path == SESSION || path == NEXT_SESSION {
+                    assert_eq!(interface, "org.freedesktop.impl.portal.Session");
+                    assert_eq!(property, "version");
+                    questions.fetch_add(1, Ordering::Relaxed);
+                    match path {
+                        SESSION => session,
+                        _ => Reads::Value,
+                    }
+                } else {
+                    assert_eq!(interface, "org.freedesktop.impl.portal.RemoteDesktop");
+                    assert_eq!(property, "AvailableDeviceTypes");
+                    let answer = answers.lock().unwrap().pop_front();
+                    answer.expect("one read too many")
+                };
+                let reply = match answer {
                     Reads::Value => Message::method_return(&header).build(&Variant::from(3u32)),
                     Reads::Error(name) => Message::error(&header, name).build(&"no"),
                     Reads::Nothing => continue,
@@ -521,7 +568,11 @@ impl Backend {
                 replies.send(&reply.unwrap()).await.unwrap();
             }
         });
-        Self { service, unread }
+        Self {
+            service,
+            unread,
+            asked,
+        }
     }
 
     async fn exit(self) {
@@ -531,6 +582,16 @@ impl Backend {
     fn unread(&self) -> usize {
         self.unread.lock().unwrap().len()
     }
+
+    fn asked(&self) -> u64 {
+        self.asked.load(Ordering::Relaxed)
+    }
+}
+
+/// Bind the test's session, as once the portal has answered its `Start`.
+async fn bind(connection: &mut PortalConnection) -> Result<()> {
+    let session = OwnedObjectPath::try_from(SESSION).unwrap();
+    connection.bind_backend(&session).await
 }
 
 async fn type_ab(session: &PortalKeyboardSession) -> Result<()> {
@@ -610,59 +671,147 @@ async fn a_new_backend_is_not_taken_for_the_old_one_before_the_monitor_runs() {
 
 #[tokio::test]
 async fn a_session_that_another_backend_opened_is_not_checked() {
-    let mut portal = ScriptedPortal::start(|_| NOW).await;
-    portal.connection.bind_backend().await.unwrap();
-    assert_eq!(portal.paste().await, (None, None));
-    // One that starts later, such as for a file dialog, changes nothing.
-    let backend = Backend::run(&portal._bus, [Reads::Nothing]).await;
-    assert_eq!(portal.paste().await, (None, None));
-    assert_eq!(backend.unread(), 1);
-    // Nor does its exit.
-    backend.exit().await;
-    let bus = &portal.connection.bus;
-    while KdeBackend::find(bus).await.unwrap().is_some() {
-        tokio::time::sleep(Duration::from_millis(1)).await;
+    for runs_at_start in [false, true] {
+        let mut portal = ScriptedPortal::start(|_| NOW).await;
+        // One that starts later, such as for a file dialog, is not asked at all.
+        // One that already runs is asked only whether it has the session, and
+        // may freeze after that.
+        let backend = if runs_at_start {
+            Backend::start_with(&mut portal, UNKNOWN_OBJECT, [Reads::Nothing]).await
+        } else {
+            bind(&mut portal.connection).await.unwrap();
+            assert_eq!(portal.paste().await, (None, None));
+            Backend::run(&portal._bus, [Reads::Nothing]).await
+        };
+        assert_eq!(portal.paste().await, (None, None));
+        assert_eq!(backend.unread(), 1);
+        assert_eq!(backend.asked(), u64::from(runs_at_start));
+        // Nor does its exit change anything.
+        backend.exit().await;
+        let bus = &portal.connection.bus;
+        while KdeBackend::find(bus).await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(portal.paste().await, (None, None));
+        let buttons = pointer(&portal.connection);
+        let input_guard = Arc::clone(&buttons.input_lock).lock_owned().await;
+        let (start, end) = ((1, 1.0, 1.0), (1, 9.0, 9.0));
+        drag_between(&buttons, input_guard, start, end, permit())
+            .await
+            .unwrap();
+        assert!(portal.connection.is_current());
     }
-    assert_eq!(portal.paste().await, (None, None));
-    let buttons = pointer(&portal.connection);
-    let input_guard = Arc::clone(&buttons.input_lock).lock_owned().await;
-    let (start, end) = ((1, 1.0, 1.0), (1, 9.0, 9.0));
-    drag_between(&buttons, input_guard, start, end, permit())
-        .await
-        .unwrap();
+}
+
+#[tokio::test]
+async fn the_exit_of_a_backend_that_does_not_serve_the_session_releases_nothing() {
+    let mut portal = ScriptedPortal::start(|event| match event {
+        V_UP => Never,
+        _ => NOW,
+    })
+    .await;
+    let backend = Backend::start_with(&mut portal, UNKNOWN_OBJECT, []).await;
+    let exit = async {
+        wait_until(|| portal.events().contains(&V_DOWN)).await;
+        backend.exit().await;
+    };
+    let ((error, warning), ()) = tokio::join!(portal.paste(), exit);
+    assert!(error.is_some());
+    assert_eq!(warning, Some(UNRELEASED_WARNING));
     assert!(portal.connection.is_current());
+}
+
+/// Only the backend's own `UnknownObject` shows that another one serves.
+#[tokio::test]
+async fn any_other_answer_about_the_session_ties_it_to_the_backend() {
+    for answer in [
+        Reads::Value,
+        Reads::Nothing,
+        UNKNOWN_PROPERTY,
+        UNKNOWN_INTERFACE,
+        Reads::Error("org.freedesktop.DBus.Error.UnknownMethod"),
+        Reads::Error("org.freedesktop.DBus.Error.NameHasNoOwner"),
+    ] {
+        let mut portal = ScriptedPortal::start(|_| NOW).await;
+        let started = Instant::now();
+        let backend = Backend::start_with(&mut portal, answer, [Reads::Value, Reads::Value]).await;
+        assert!(started.elapsed() < Duration::from_secs(1), "{answer:?}");
+        assert_eq!(portal.paste().await, (None, None), "{answer:?}");
+        assert_eq!((backend.unread(), backend.asked()), (0, 1), "{answer:?}");
+        backend.exit().await;
+        wait_until(|| !portal.connection.is_current()).await;
+    }
+
+    // It leaves instead of answering, so that the bus answers.
+    let mut portal = ScriptedPortal::start(|_| NOW).await;
+    let _backend = Backend::start_with(&mut portal, Reads::Exit, []).await;
+    assert!(portal.connection.backend.is_some());
+    wait_until(|| !portal.connection.is_current()).await;
+
+    // It has left before the question.
+    let backend = Backend::run_with(&portal._bus, UNKNOWN_OBJECT, []).await;
+    let found = KdeBackend::find(&portal.connection.bus).await.unwrap();
+    backend.exit().await;
+    let session = OwnedObjectPath::try_from(SESSION).unwrap();
+    assert!(!found.unwrap().lacks_session(&session).await);
+}
+
+/// The backend that served `Start` leaves before the question. `taken` says
+/// whether a new one has its name by then. That one does not know the session,
+/// which must not pass for a session that another backend serves.
+async fn restart_backend(bus: &TestBus, taken: bool) -> Option<Backend> {
+    Backend::run(bus, []).await.exit().await;
+    match taken {
+        true => Some(Backend::run_with(bus, UNKNOWN_OBJECT, []).await),
+        false => None,
+    }
 }
 
 #[tokio::test]
 async fn a_backend_that_left_before_the_session_was_tied_to_it_ends_the_session() {
-    let mut portal = ScriptedPortal::start(|_| NOW).await;
-    Backend::run(&portal._bus, []).await.exit().await;
-    portal.connection.bind_backend().await.unwrap();
-    assert!(portal.connection.backend.is_none());
-    wait_until(|| !portal.connection.is_current()).await;
-    let session = keyboard(&portal.connection);
-    assert_no_input(&portal, &session, SESSION_ENDED).await;
+    for taken in [true, false] {
+        let mut portal = ScriptedPortal::start(|_| NOW).await;
+        let new = restart_backend(&portal._bus, taken).await;
+        bind(&mut portal.connection).await.unwrap();
+        assert!(portal.connection.backend.is_none());
+        wait_until(|| !portal.connection.is_current()).await;
+        let session = keyboard(&portal.connection);
+        assert_no_input(&portal, &session, SESSION_ENDED).await;
+        assert!(!session.is_valid());
+
+        // The next call opens a new session, which the new backend serves.
+        let Some(new) = new else { continue };
+        assert_eq!(new.asked(), 1);
+        let next = PortalConnection::open(portal.connection.bus.clone(), true);
+        let mut next = next.await.unwrap();
+        let path = OwnedObjectPath::try_from(NEXT_SESSION).unwrap();
+        next.bind_backend(&path).await.unwrap();
+        assert!(next.backend.is_some() && next.is_current());
+        assert_eq!(new.asked(), 2);
+    }
 }
 
 #[tokio::test]
 async fn a_backend_that_left_before_the_binding_counts_although_the_monitor_runs_later() {
-    let portal = ScriptedPortal::start(|_| NOW).await;
-    let bus = portal.connection.bus.clone();
-    // The monitor runs only while its own runtime blocks on something.
-    let open = move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let connection = runtime.block_on(PortalConnection::open(bus, true));
-        (runtime, connection.unwrap())
-    };
-    let (monitor, mut connection) = tokio::task::spawn_blocking(open).await.unwrap();
-    Backend::run(&portal._bus, []).await.exit().await;
-    connection.bind_backend().await.unwrap();
-    assert!(connection.backend.is_none() && connection.is_current());
-    let run = move || monitor.block_on(wait_until(|| !connection.is_current()));
-    tokio::task::spawn_blocking(run).await.unwrap();
+    for taken in [true, false] {
+        let portal = ScriptedPortal::start(|_| NOW).await;
+        let bus = portal.connection.bus.clone();
+        // The monitor runs only while its own runtime blocks on something.
+        let open = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let connection = runtime.block_on(PortalConnection::open(bus, true));
+            (runtime, connection.unwrap())
+        };
+        let (monitor, mut connection) = tokio::task::spawn_blocking(open).await.unwrap();
+        let _new = restart_backend(&portal._bus, taken).await;
+        bind(&mut connection).await.unwrap();
+        assert!(connection.backend.is_none() && connection.is_current());
+        let run = move || monitor.block_on(wait_until(|| !connection.is_current()));
+        tokio::task::spawn_blocking(run).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -670,7 +819,7 @@ async fn a_bus_that_does_not_answer_does_not_show_that_no_backend_runs() {
     let mut portal = ScriptedPortal::start(|_| NOW).await;
     let backend = Backend::start(&mut portal, [Reads::Nothing]).await;
     portal._bus.signal(libc::SIGSTOP);
-    let bound = portal.connection.bind_backend().await;
+    let bound = bind(&mut portal.connection).await;
     let ready = ready_backend(&portal.connection).await.map(|_| ());
     portal._bus.signal(libc::SIGCONT);
     let error = bound.unwrap_err().to_string();
@@ -724,9 +873,10 @@ async fn the_kde_backend_is_not_asked_on_other_desktops() {
     let mut portal = ScriptedPortal::start(|_| NOW).await;
     let other = PortalConnection::open(portal._bus.connect().await, false);
     portal.connection = other.await.unwrap();
-    let backend = Backend::start(&mut portal, [Reads::Nothing]).await;
+    let backend = Backend::run(&portal._bus, [Reads::Nothing]).await;
+    bind(&mut portal.connection).await.unwrap();
     assert_eq!(portal.paste().await, (None, None));
-    assert_eq!(backend.unread(), 1);
+    assert_eq!((backend.unread(), backend.asked()), (1, 0));
     backend.exit().await;
     assert_eq!(portal.paste().await, (None, None));
 }
