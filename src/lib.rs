@@ -7,6 +7,9 @@ mod atspi_tree_impl;
 mod cli;
 mod command_runner;
 mod cosmic_helper;
+// Nothing uses it until the KDE paste route does (#130).
+#[expect(dead_code)]
+mod data_control;
 #[path = "diagnostics.rs"]
 mod diagnostics_impl;
 mod gnome_extension;

@@ -258,6 +258,13 @@ The fork carries these runtime behavior changes:
 - `src/remote_desktop.rs`: session setup, input, responses, and cleanup are
   pinned to a unique portal owner. Ownership loss permanently revokes cached
   capabilities. Private-bus regressions live in `src/remote_desktop/owner_tests.rs`.
+- `src/data_control.rs`: reads the Wayland clipboard in every format, and offers
+  formats and reports when each is requested, delivered, or replaced. Nothing
+  uses it yet; the KDE paste route will (#130). It has no KDE-specific behavior.
+  `src/data_control/io.rs` adapts helpers from upstream v0.7.77's
+  `src/niri_clipboard.rs`. The tests run against
+  `src/data_control/fake_compositor.rs`, which needs the development dependency
+  `wayland-server`.
 - `src/x11_display.rs`: pre-capture image budgets, bounded incoming X11 frames
   and independent reply/unsolicited-event byte budgets, and rejection of
   unsolicited descriptors. Source pixel and decoded-byte limits are shared through `src/screenshot.rs`/`src/lib.rs`.
