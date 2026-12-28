@@ -46,11 +46,11 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 # origins for the EWMH backend (wmctrl -lG counts the frame offset twice, #157).
 x11rb = "0.14"
 xkeysym = "0.2.1"
-zbus = { version = "6.0.0", default-features = false, features = ["tokio", "proxy", "service", "unixexec", "ibus"] }
+zbus = { version = "6.9.0", default-features = false, features = ["tokio", "proxy", "service", "unixexec", "ibus"] }
 
 # In-memory authenticated D-Bus fixtures; production AT-SPI routing stays on the bus.
 [dev-dependencies]
-zbus = { version = "6.0.0", default-features = false, features = ["tokio", "proxy", "service", "bus-impl"] }
+zbus = { version = "6.9.0", default-features = false, features = ["tokio", "proxy", "service", "bus-impl"] }
 
 [profile.release]
 codegen-units = 1
