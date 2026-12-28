@@ -46,6 +46,9 @@ const MARK_LIMIT: Duration = Duration::from_millis(500);
 /// the mark.
 const REPEATS: u32 = 3;
 
+/// The pause after a failed attempt to offer the contents again.
+const RETRY_AFTER: Duration = Duration::from_secs(1);
+
 /// How long a killed process may take to end.
 const REAP_LIMIT: Duration = Duration::from_secs(1);
 
@@ -307,7 +310,8 @@ impl Keeper {
     ///
     /// After a late answer to a request for the mark, an offer gives out nothing
     /// but the mark. The same contents in a new offer make clipboard managers ask
-    /// again. If that is late too often, this ends, which empties the clipboard.
+    /// again. If that is late too often, this ends. The contents are then lost,
+    /// and Klipper may put its newest entry on the clipboard.
     async fn keep(mut self) -> Result<()> {
         for repeats_left in (0..=REPEATS).rev() {
             let refused = |status: &OfferStatus| status.access == Access::Refused;
@@ -316,23 +320,28 @@ impl Keeper {
                 self.offer.finished().await;
                 return Ok(());
             }
-            if repeats_left > 0 {
-                self.offer_again().await?;
+            while repeats_left > 0 && self.offer_again().await.is_err() {
+                // The old offer still keeps the clipboard from being empty.
+                let ended = self.offer.wait_until(RETRY_AFTER, |_| false);
+                if ended.await.is_ok() {
+                    break;
+                }
             }
         }
         bail!("every offer had to be refused");
     }
 
-    /// Replace the offer with a new one, unless something else already did.
+    /// Replace the offer with a new one, unless something else already did. After
+    /// an error, the old one is as it was.
     async fn offer_again(&mut self) -> Result<()> {
         let clipboard = Clipboard::connect(Instant::now() + STEP_LIMIT)?;
         if self.offer.check_current(STEP_LIMIT).await? {
-            let offer = clipboard.offer(self.formats.clone(), self.guard)?;
-            let old = std::mem::replace(&mut self.offer, offer);
-            // Withdrawing the old one too early would empty the clipboard.
-            let is_set = |status: &OfferStatus| status.replaced_newer_copy.is_some();
-            self.offer.wait_until(STEP_LIMIT, is_set).await?;
-            drop(old);
+            let mut next = clipboard.offer(self.formats.clone(), self.guard)?;
+            // From now on the compositor can set it at any time, however slow it
+            // is. To withdraw it, or the old one before that, would empty the
+            // clipboard. So this waits for as long as it takes.
+            next.wait_until_set(Duration::MAX).await?;
+            self.offer = next;
         }
         Ok(())
     }

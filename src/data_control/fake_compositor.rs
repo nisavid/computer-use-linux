@@ -94,6 +94,9 @@ struct World {
     /// changes the clipboard to this right after it.
     copy_before_offer: Option<Copied>,
     change_after_offer: Option<Selection>,
+    /// A client's next offer is handled this much later than what comes after it.
+    offer_delay: Option<Duration>,
+    delayed_offer: Option<(Instant, Option<Source>)>,
     /// The application that owns the clipboard does not answer, or not for one
     /// format. Its pipes are kept open here.
     owner_is_stuck: bool,
@@ -135,8 +138,18 @@ impl World {
         found.map_or_else(Vec::new, |(_, mime_types)| mime_types.clone())
     }
 
+    fn handle_delayed_offer(&mut self, dh: &DisplayHandle) {
+        if let Some((_, source)) = self.delayed_offer.take_if(|(at, _)| Instant::now() >= *at) {
+            self.offer(source, dh);
+        }
+    }
+
     /// A client sets the clipboard.
     fn offer(&mut self, source: Option<Source>, dh: &DisplayHandle) {
+        if let Some(delay) = self.offer_delay.take() {
+            self.delayed_offer = Some((Instant::now() + delay, source));
+            return;
+        }
         if let Some(next) = self.copy_before_offer.take() {
             self.select(Selection::Application(next), dh);
         }
@@ -309,6 +322,7 @@ impl FakeCompositor {
                             display.handle().insert_client(client, data).unwrap();
                         }
                         let _ = display.dispatch_clients(world);
+                        world.handle_delayed_offer(&display.handle());
                         let _ = display.flush_clients();
                     }
                     drop(guard);
@@ -388,6 +402,10 @@ impl FakeCompositor {
 
     pub(super) fn clear_after_next_offer(&self) {
         self.lock().world.change_after_offer = Some(Selection::Empty);
+    }
+
+    pub(super) fn delay_next_offer(&self, delay: Duration) {
+        self.lock().world.offer_delay = Some(delay);
     }
 
     pub(super) fn stick_owner(&self) {

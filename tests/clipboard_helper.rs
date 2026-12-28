@@ -63,6 +63,28 @@ impl Desktop {
         self.helper().start(contents, LIMIT).await.unwrap()
     }
 
+    /// Whether any helper for this desktop runs. Its environment names the socket.
+    fn has_running_helper(&self) -> bool {
+        let socket = self.dir.join("wayland").display().to_string();
+        let mut processes = fs::read_dir("/proc").unwrap().flatten();
+        processes.any(|process| {
+            let environment = fs::read(process.path().join("environ")).unwrap_or_default();
+            String::from_utf8_lossy(&environment).contains(&socket)
+        })
+    }
+
+    /// Ask for the mark, and let the helper answer too late. `meanwhile` happens
+    /// before that.
+    fn ask_late(&self, helper: i32, meanwhile: impl FnOnce()) -> fs::File {
+        signal(helper, libc::SIGSTOP);
+        wait_for("the helper runs on", || is_stopped(helper));
+        let mark = self.compositor.request(MARK);
+        sleep(Duration::from_millis(800));
+        meanwhile();
+        signal(helper, libc::SIGCONT);
+        mark
+    }
+
     fn start_by_hand(&self) -> Child {
         Command::new(env!("CARGO_BIN_EXE_computer-use-linux"))
             .arg("keep-clipboard")
@@ -252,15 +274,12 @@ async fn a_marked_secret_is_offered_again_after_a_late_answer() {
     // The first offer and three more. The last one that is late ends the helper,
     // because it could give out the mark only.
     for late in 1..=4 {
-        signal(helper, libc::SIGSTOP);
-        wait_for("the helper runs on", || is_stopped(helper));
-        let mark = compositor.request(MARK);
-        let text = compositor.request("text/plain");
         let copies = compositor.copies();
-        sleep(Duration::from_millis(800));
-        signal(helper, libc::SIGCONT);
+        let mut text = None;
+        let ask_for_text = || text = Some(compositor.request("text/plain"));
+        let mark = desktop.ask_late(helper, ask_for_text);
         assert_eq!(read_all(mark), b"secret", "{late}");
-        assert_eq!(read_all(text), b"", "{late}");
+        assert_eq!(read_all(text.unwrap()), b"", "{late}");
         if late < 4 {
             wait_for("no new offer", || compositor.copies() > copies);
             assert_eq!(compositor.mime_types(), ["text/plain", MARK]);
@@ -273,6 +292,70 @@ async fn a_marked_secret_is_offered_again_after_a_late_answer() {
     compositor.wait_for_mime_types(&[]);
     // A clipboard manager can fill an empty clipboard with an older entry.
     assert_eq!(compositor.withdrawals(), 1);
+}
+
+/// Longer than any step of the helper may take.
+#[tokio::test]
+async fn a_slow_compositor_after_a_late_answer_loses_nothing() {
+    let slow = Duration::from_millis(2500);
+    for frozen in [true, false] {
+        let desktop = Desktop::new(Protocols::Ext);
+        let compositor = &desktop.compositor;
+        let old = contents(&[("text/plain", b"old"), (MARK, b"secret")], Some(1));
+        assert_eq!(desktop.restore(&old).await, RESTORED);
+        let helper = compositor.owner();
+        assert!(desktop.has_running_helper());
+        let copies = compositor.copies();
+
+        // It either answers nothing, or takes long to set the next offer.
+        let mark = desktop.ask_late(helper, || {
+            if frozen {
+                compositor.freeze();
+            } else {
+                compositor.delay_next_offer(slow);
+            }
+        });
+        assert_eq!(read_all(mark), b"secret");
+        sleep(slow);
+        compositor.thaw();
+        wait_for("no new offer", || compositor.copies() > copies);
+        assert_eq!(compositor.owner(), helper);
+        assert_eq!(read_all(compositor.request(MARK)), b"secret");
+        assert_eq!(read_all(compositor.request("text/plain")), b"old");
+        // It stays, and the clipboard was never empty, which a clipboard manager
+        // would have filled.
+        sleep(Duration::from_millis(500));
+        assert_eq!(compositor.owner(), helper);
+        assert_eq!(compositor.withdrawals(), 0);
+
+        // Only the newest offer counts, and it still ends with the next copy.
+        compositor.copy(copied(&[("text/plain", b"next")]));
+        wait_for("the helper stays", || has_ended(helper));
+        assert_eq!(compositor.mime_types(), ["text/plain"]);
+    }
+}
+
+#[tokio::test]
+async fn a_helper_that_cannot_offer_again_still_ends_with_its_offer() {
+    for desktop_ends in [false, true] {
+        let desktop = Desktop::new(Protocols::Ext);
+        let compositor = &desktop.compositor;
+        let old = contents(&[("text/plain", b"old"), (MARK, b"secret")], Some(1));
+        assert_eq!(desktop.restore(&old).await, RESTORED);
+        let helper = compositor.owner();
+        let mark = desktop.ask_late(helper, || compositor.freeze());
+        assert_eq!(read_all(mark), b"secret");
+        sleep(Duration::from_millis(2500));
+        if desktop_ends {
+            drop(desktop);
+            wait_for("the helper stays", || has_ended(helper));
+        } else {
+            compositor.copy(copied(&[("text/new", b"new")]));
+            compositor.thaw();
+            wait_for("the helper stays", || has_ended(helper));
+            assert_eq!(compositor.mime_types(), ["text/new"]);
+        }
+    }
 }
 
 #[tokio::test]
@@ -291,8 +374,12 @@ async fn a_helper_that_is_not_ready_in_time_takes_nothing_over() {
         } else {
             let error = helper.start(&old, limit).await.unwrap_err();
             assert!(format!("{error:#}").contains("in time"), "{error:#}");
+            // It was killed. By itself it would wait for the compositor longer.
+            assert!(started.elapsed() < limit + Duration::from_millis(600));
+            assert!(!desktop.has_running_helper());
         }
-        assert!(started.elapsed() < Duration::from_secs(2));
+        wait_for("the helper runs on", || !desktop.has_running_helper());
+        assert!(started.elapsed() < Duration::from_millis(1500));
         desktop.compositor.thaw();
         sleep(Duration::from_millis(500));
         assert_eq!(desktop.compositor.mime_types(), paste);
