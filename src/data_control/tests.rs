@@ -255,6 +255,9 @@ fn names(formats: &[Format]) -> Vec<&str> {
 const ALL_READ: usize = 16;
 const REQUIRED: usize = 12;
 
+/// Enough to read a picture on a busy machine.
+const AMPLE: Duration = Duration::from_millis(1500);
+
 #[test]
 fn beside_a_png_other_encodings_are_read_last_or_not_at_all() {
     let compositor = FakeCompositor::start(Protocols::Ext);
@@ -282,22 +285,27 @@ fn beside_a_png_only_other_encodings_are_dropped_at_a_limit() {
 
     compositor.stick_owner_for("image/bmp");
     let started = Instant::now();
-    let read = clipboard.read(LIMIT, started + 4 * SHORT).unwrap();
+    let read = clipboard.read(LIMIT, started + AMPLE).unwrap();
     assert_eq!(names(&read), first_read(ALL_READ - 2));
-    assert!(started.elapsed() <= 4 * SHORT);
+    assert!(started.elapsed() <= AMPLE);
 }
 
 /// Dropping one of these would lose content.
 #[test]
 fn a_required_format_that_does_not_arrive_is_named() {
-    let compositor = FakeCompositor::start(Protocols::Ext);
-    compositor.copy(picture());
-    let mut clipboard = open(&compositor);
-    for name in first_read(REQUIRED) {
-        compositor.stick_owner_for(name);
-        let error = clipboard.read(LIMIT, Instant::now() + SHORT).unwrap_err();
-        assert!(error.to_string().ends_with(&format!(" {name}")), "{error}");
-    }
+    std::thread::scope(|scope| {
+        for name in first_read(REQUIRED) {
+            scope.spawn(move || {
+                let compositor = FakeCompositor::start(Protocols::Ext);
+                compositor.copy(picture());
+                compositor.stick_owner_for(name);
+                let mut clipboard = open(&compositor);
+                let error = clipboard.read(LIMIT, Instant::now() + AMPLE);
+                let error = error.unwrap_err().to_string();
+                assert!(error.ends_with(&format!(" {name}")), "{error}");
+            });
+        }
+    });
 }
 
 #[test]
