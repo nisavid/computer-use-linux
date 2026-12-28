@@ -45,7 +45,7 @@ const MAX_MIME_TYPE_BYTES: usize = 1024;
 const PNG: &str = "image/png";
 
 /// Images that are more than another encoding of the [`PNG`] beside them, such as
-/// a drawing or an animation.
+/// a drawing or an animation. See [`is_more_than_png`].
 const MORE_THAN_PNG: [&str; 8] = [
     "image/svg+xml",
     "image/svg+xml-compressed",
@@ -132,6 +132,15 @@ fn is_no_content(mime_type: &str) -> bool {
     mime_type == ONLY_REPLACE_EMPTY || X11_PROTOCOL_NAMES.contains(&mime_type)
 }
 
+/// Whether this is one of [`MORE_THAN_PNG`], also with parameters. LibreOffice
+/// offers SVG as `image/svg+xml;windows_formatname="image/svg+xml"`.
+fn is_more_than_png(mime_type: &str) -> bool {
+    let name = mime_type.split(';').next().unwrap_or_default();
+    let name = name.trim_matches(' ');
+    let mut names = MORE_THAN_PNG.iter();
+    names.any(|known| known.eq_ignore_ascii_case(name))
+}
+
 /// What a read does with a format, in the order in which it reads them. The last
 /// two only apply if there is a [`PNG`] that is not empty.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,7 +160,7 @@ impl Priority {
             Self::Optional(position)
         } else if mime_type == PNG {
             Self::Png
-        } else if MORE_THAN_PNG.contains(&mime_type) {
+        } else if is_more_than_png(mime_type) {
             Self::MoreThanPng
         } else if mime_type.starts_with("image/") || ICONS.contains(&mime_type) {
             Self::LeftOut

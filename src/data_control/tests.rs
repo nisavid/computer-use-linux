@@ -325,6 +325,69 @@ fn a_vector_image_beside_a_png_that_is_too_large_is_not_dropped() {
     }
 }
 
+/// LibreOffice's name for SVG.
+const SVG_WITH_PARAMETER: &str = "image/svg+xml;windows_formatname=\"image/svg+xml\"";
+
+#[tokio::test]
+async fn a_vector_image_whose_name_has_parameters_is_kept_beside_a_png() {
+    for protocols in EACH {
+        for name in [
+            SVG_WITH_PARAMETER,
+            " Image/SVG+xml ; a=b;c",
+            "image/gif;a=b",
+        ] {
+            let contents: &[(&str, &[u8])] = &[(name, b"drawing"), ("image/png", b"png")];
+            let compositor = FakeCompositor::start(protocols);
+            let more: &[(&str, &[u8])] = &[("image/avif", b"avif")];
+            compositor.copy(copied(&[more, contents].concat()));
+            let mut clipboard = open(&compositor);
+            let read = clipboard.read(LIMIT, soon()).unwrap();
+            assert_eq!(read, formats(contents));
+            assert_eq!(compositor.received(), ["image/png", name]);
+
+            let mut offer = clipboard.offer(read, None).unwrap();
+            offer.wait_until_set(WAIT).await.unwrap();
+            assert_eq!(compositor.mime_types(), [name, "image/png"]);
+            assert_eq!(read_all(compositor.request(name)), b"drawing");
+        }
+    }
+}
+
+#[test]
+fn a_vector_image_whose_name_has_parameters_is_named_if_it_does_not_arrive() {
+    let contents: &[(&str, &[u8])] = &[(SVG_WITH_PARAMETER, b"drawing"), ("image/png", b"png")];
+    for (stuck, max_bytes) in [(true, LIMIT), (false, 9)] {
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        compositor.copy(copied(contents));
+        if stuck {
+            compositor.stick_owner_for(SVG_WITH_PARAMETER);
+        }
+        let error = open(&compositor).read(max_bytes, Instant::now() + AMPLE);
+        let error = error.unwrap_err().to_string();
+        assert!(
+            error.ends_with(&format!(" {SVG_WITH_PARAMETER}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_png_whose_name_has_parameters_makes_nothing_unnecessary() {
+    let mut contents = picture();
+    let png = contents.iter_mut().find(|(name, _)| name == "image/png");
+    png.unwrap().0 = "image/png;x=y".into();
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.copy(contents.clone());
+    let mut clipboard = open(&compositor);
+    let read = clipboard.read(contents.len(), soon()).unwrap();
+    let read = read.into_iter();
+    let read: Vec<_> = read
+        .map(|format| (format.mime_type, format.bytes))
+        .collect();
+    assert_eq!(read, contents);
+    assert!(clipboard.read(contents.len() - 1, soon()).is_err());
+}
+
 #[test]
 fn without_a_png_that_holds_anything_every_format_is_required() {
     for with_empty_png in [false, true] {

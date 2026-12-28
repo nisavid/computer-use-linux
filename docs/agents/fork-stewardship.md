@@ -264,13 +264,17 @@ The fork carries these runtime behavior changes:
   the answer to a request for one of them, the mark, was late. A read fails if a
   format does not arrive within the limits. The exception is a picture with a
   PNG that is not empty: a desktop can offer dozens of encodings of it, too much
-  to read. So `image/png`, vector images, GIF, and everything that is not an
-  image are required. `application/x-qt-image`, `image/x-xcf`, `image/bmp`, and
+  to read. So `image/png`, GIF, the SVG, EMF, and WMF names in `MORE_THAN_PNG`,
+  and everything that is not an image are required. The names in that list also
+  count with parameters, as in LibreOffice's
+  `image/svg+xml;windows_formatname="image/svg+xml"`, and in any case; a format
+  keeps its full name. `application/x-qt-image`, `image/x-xcf`, `image/bmp`, and
   `image/jpeg` follow in this order, until one of them hits a limit: that one and
-  the rest are left out. Other encodings are not requested. So far only
-  `src/clipboard_helper.rs` uses the module; the KDE paste route will (#130). A
-  read never requests the X11 protocol names that some programs offer,
-  such as `SAVE_TARGETS`: GTK 3, which Firefox and GIMP use, never finishes the
+  the rest are left out. Other image names are not requested, so a vector image
+  with a name outside the list is lost beside a PNG. Only a format named exactly
+  `image/png` has this effect. So far only `src/clipboard_helper.rs` uses the
+  module; the KDE paste route will (#130). A read never requests the X11 protocol
+  names that some programs offer, such as `SAVE_TARGETS`: GTK 3, which Firefox and GIMP use, never finishes the
   answer to that one, and answers nothing else until the next copy. It also
   leaves out `application/x-kde-onlyReplaceEmpty`, which Klipper adds when it
   refills an empty clipboard, because KWin refuses such contents while the
