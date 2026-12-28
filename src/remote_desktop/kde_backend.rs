@@ -72,9 +72,9 @@ impl KdeBackend {
 
     /// Whether the backend itself says that it has no object for `session`. It
     /// makes one before `Start` and keeps it until the session closes. So right
-    /// after `Start`, another backend serves the session, or the backend that
-    /// served it has left and this is a new one. The error comes from Qt. No
-    /// answer in time, or any other one, shows nothing.
+    /// after `Start`, another backend serves the session, the session has already
+    /// closed, or the backend that served it has left and this is a new one. The
+    /// error comes from Qt. No answer in time, or any other one, shows nothing.
     pub(super) async fn lacks_session(&self, session: &OwnedObjectPath) -> bool {
         let reply = self.get(session.as_str(), SESSION_INTERFACE, "version");
         match tokio::time::timeout(ANSWER_TIMEOUT, reply).await {
