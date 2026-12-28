@@ -4,7 +4,7 @@
 
 use std::{
     fs::File,
-    io::{pipe, Write},
+    io::{pipe, ErrorKind, Write},
     os::fd::{AsFd, OwnedFd},
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
@@ -237,7 +237,10 @@ impl World {
                 let bytes = bytes.clone();
                 if let Some(next) = self.copy_during_read.take() {
                     // The old owner stops halfway.
-                    File::from(fd).write_all(&bytes[..bytes.len() / 2]).unwrap();
+                    match File::from(fd).write_all(&bytes[..bytes.len() / 2]) {
+                        Err(error) if error.kind() == ErrorKind::BrokenPipe => {}
+                        result => result.unwrap(),
+                    }
                     self.select(Selection::Application(next), dh);
                 } else {
                     // The contents can be larger than the pipe's buffer.
@@ -659,6 +662,13 @@ macro_rules! serve_data_control {
 
                 /// The clipboard is empty once the source that filled it is gone.
                 fn destroyed(world: &mut Self, _: ClientId, source: &$source, _: &()) {
+                    let is_gone = |delayed: &mut (Instant, Option<Source>)| {
+                        delayed
+                            .1
+                            .as_ref()
+                            .is_some_and(|next| next.id() == source.id())
+                    };
+                    world.delayed_offer.take_if(is_gone);
                     let owns = matches!(
                         &world.selection,
                         Selection::Client(owner) if owner.id() == source.id()

@@ -571,6 +571,29 @@ async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
     }
 }
 
+/// The old owner writes half of the image, and the reader leaves before that.
+#[test]
+fn the_fake_compositor_survives_a_reader_that_leaves() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.copy(copied(&[("image/png", &image())]));
+    compositor.copy_during_next_read(copied(&[("text/plain", b"new")]));
+    let read = open(&compositor).read(10, soon()).unwrap();
+    assert_eq!(read, formats(&[("text/plain", b"new")]));
+}
+
+#[tokio::test]
+async fn the_fake_compositor_does_not_set_an_offer_that_is_gone() {
+    for protocols in EACH {
+        let compositor = FakeCompositor::start(protocols);
+        compositor.delay_next_offer(3 * SHORT);
+        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]), None);
+        drop(offer.unwrap());
+        std::thread::sleep(6 * SHORT);
+        assert_eq!(compositor.mime_types(), [""; 0]);
+        assert_eq!(compositor.copies(), 0);
+    }
+}
+
 #[tokio::test]
 async fn other_clients_see_that_an_offer_was_withdrawn() {
     for protocols in EACH {
