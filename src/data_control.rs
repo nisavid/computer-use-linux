@@ -25,6 +25,8 @@ use std::{
     io::{pipe, ErrorKind, Read, Write},
     os::fd::{AsFd, OwnedFd},
     os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -34,7 +36,7 @@ use wayland_client::{
     Connection, EventQueue, Proxy,
 };
 
-const MAX_FORMATS: usize = 64;
+pub(crate) const MAX_FORMATS: usize = 64;
 const MAX_MIME_TYPE_BYTES: usize = 1024;
 
 /// The image encoding to keep if a limit does not allow all of them.
@@ -62,9 +64,9 @@ const LAST_READERS: Duration = Duration::from_secs(2);
 
 /// One format of the clipboard's contents.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Format {
-    pub(crate) mime_type: String,
-    pub(crate) bytes: Vec<u8>,
+pub struct Format {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
 }
 
 /// Without the contents, which can be private.
@@ -98,6 +100,14 @@ pub(crate) struct Guard {
     /// Hold back the other formats until [`ActiveOffer::release`]. Readers that
     /// ask earlier wait for that.
     pub(crate) hold: bool,
+}
+
+/// The compositor's socket, as the environment names it.
+pub(crate) fn wayland_socket() -> Result<PathBuf> {
+    io::socket_path(
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
 }
 
 /// A connection to the compositor's clipboard. Its methods block, each no longer
@@ -367,7 +377,12 @@ impl Clipboard {
     /// The compositor sets the clipboard unconditionally, so this can replace a
     /// copy that was made since the last call of another method. The status then
     /// says so.
-    pub(crate) fn offer(self, formats: Vec<Format>, guard: Option<Guard>) -> Result<ActiveOffer> {
+    pub(crate) fn offer(
+        self,
+        formats: impl Into<Arc<[Format]>>,
+        guard: Option<Guard>,
+    ) -> Result<ActiveOffer> {
+        let formats = formats.into();
         ensure!(
             (1..=MAX_FORMATS).contains(&formats.len()),
             "cannot offer {} formats",
@@ -956,6 +971,11 @@ impl ActiveOffer {
             ensure!(!self.is_current(), "lost the clipboard thread: {error}");
         }
         Ok(())
+    }
+
+    /// Wait until the offer has ended and its last reader is done or cut off.
+    pub(crate) async fn finished(mut self) {
+        while self.status.changed().await.is_ok() {}
     }
 
     /// Ask the compositor whether the offer is still on the clipboard. The

@@ -1,11 +1,13 @@
 //! A compositor that only has a seat and a clipboard. It runs on its own thread
-//! and talks to the client over a socket pair, so no desktop is involved.
+//! and talks to clients over socket pairs or a private socket, so no desktop is
+//! involved.
 
 use std::{
     fs::File,
     io::{pipe, Write},
     os::fd::{AsFd, OwnedFd},
-    os::unix::net::UnixStream,
+    os::unix::net::{UnixListener, UnixStream},
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard,
@@ -76,9 +78,13 @@ struct World {
     selection: Selection,
     /// How often the clipboard has changed.
     copies: u64,
+    /// How often it became empty because its owner withdrew or left.
+    withdrawals: u64,
     /// Another application copies this while a client reads the clipboard.
     copy_during_read: Option<Copied>,
-    /// Another application copies this right after a client's next offer.
+    /// Another application copies this right before or after a client's next
+    /// offer.
+    copy_before_offer: Option<Copied>,
     copy_after_offer: Option<Copied>,
     /// The application that owns the clipboard does not answer, or not for one
     /// format. Its pipes are kept open here.
@@ -182,6 +188,7 @@ fn send(source: &Source, mime_type: &str, fd: OwnedFd) {
 struct Inner {
     display: Display<World>,
     world: World,
+    listener: Option<UnixListener>,
     frozen: bool,
 }
 
@@ -227,6 +234,7 @@ impl FakeCompositor {
         let inner = Arc::new(Mutex::new(Inner {
             display,
             world: World::default(),
+            listener: None,
             frozen: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -236,7 +244,17 @@ impl FakeCompositor {
                 while !stop.load(Ordering::Relaxed) {
                     let mut guard = inner.lock().unwrap();
                     if !guard.frozen {
-                        let Inner { display, world, .. } = &mut *guard;
+                        let Inner {
+                            display,
+                            world,
+                            listener,
+                            ..
+                        } = &mut *guard;
+                        // Nothing to accept is an error, too.
+                        if let Some(Ok((client, _))) = listener.as_ref().map(UnixListener::accept) {
+                            let data = Arc::new(NoClientData);
+                            display.handle().insert_client(client, data).unwrap();
+                        }
                         let _ = display.dispatch_clients(world);
                         let _ = display.flush_clients();
                     }
@@ -264,6 +282,25 @@ impl FakeCompositor {
         client
     }
 
+    /// Let other processes connect at this path.
+    pub(super) fn listen(&self, path: &Path) {
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        self.lock().listener = Some(listener);
+    }
+
+    /// The process that owns the clipboard.
+    pub(super) fn owner(&self) -> i32 {
+        let inner = self.lock();
+        let client = match &inner.world.selection {
+            Selection::Client(Source::Ext(source)) => source.client(),
+            Selection::Client(Source::Wlr(source)) => source.client(),
+            _ => None,
+        };
+        let client = client.expect("no client owns the clipboard");
+        client.get_credentials(&inner.display.handle()).unwrap().pid
+    }
+
     /// Another application copies something.
     pub(super) fn copy(&self, copied: Copied) {
         self.select(Selection::Application(copied));
@@ -281,6 +318,10 @@ impl FakeCompositor {
 
     pub(super) fn copy_during_next_read(&self, copied: Copied) {
         self.lock().world.copy_during_read = Some(copied);
+    }
+
+    pub(super) fn copy_before_next_offer(&self, copied: Copied) {
+        self.lock().world.copy_before_offer = Some(copied);
     }
 
     pub(super) fn copy_after_next_offer(&self, copied: Copied) {
@@ -312,6 +353,16 @@ impl FakeCompositor {
                 Device::Wlr(device) => device.finished(),
             }
         }
+    }
+
+    /// How often the clipboard has changed.
+    pub(super) fn copies(&self) -> u64 {
+        self.lock().world.copies
+    }
+
+    /// How often the clipboard became empty because its owner withdrew or left.
+    pub(super) fn withdrawals(&self) -> u64 {
+        self.lock().world.withdrawals
     }
 
     /// The formats on the clipboard now.
@@ -449,6 +500,9 @@ macro_rules! serve_data_control {
                 ) {
                     match request {
                         device::Request::SetSelection { source } => {
+                            if let Some(next) = world.copy_before_offer.take() {
+                                world.select(Selection::Application(next), dh);
+                            }
                             let source = source.map(Source::$variant);
                             let selection = source.map_or(Selection::Empty, Selection::Client);
                             world.select(selection, dh);
@@ -495,6 +549,7 @@ macro_rules! serve_data_control {
                     );
                     if owns {
                         world.selection = Selection::Empty;
+                        world.withdrawals += 1;
                     }
                 }
             }

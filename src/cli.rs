@@ -1,8 +1,15 @@
 use crate::input_gate::{Attempt, InputCalls, Target};
-use crate::{abs_pointer, atspi_tree, diagnostics, gnome_extension, screenshot, server, windows};
+use crate::{
+    abs_pointer, atspi_tree, clipboard_helper, diagnostics, gnome_extension, screenshot, server,
+    windows,
+};
 use anyhow::{Context, Result};
 
 pub(crate) async fn run_from_env() -> Result<()> {
+    // The server starts this one, with the environment that it needs.
+    if std::env::args().nth(1).as_deref() == Some(clipboard_helper::COMMAND) {
+        return clipboard_helper::run().await;
+    }
     diagnostics::hydrate_session_bus_env();
 
     match std::env::args().nth(1).as_deref() {
