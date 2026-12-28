@@ -59,6 +59,13 @@ pub struct Contents {
     pub formats: Vec<Format>,
     /// The position of the format that tells clipboard managers not to store the
     /// others, if there is one.
+    ///
+    /// Setting this also turns on the guard against late answers: once a request
+    /// for this format was answered late, or the answer was not taken, nobody gets
+    /// the other formats from that offer any more. The contents are then offered
+    /// again, but after the fourth time the process ends, and they are gone. So an
+    /// offer that has to stay, such as an empty one, has `None` here even though
+    /// that format is among its formats.
     pub mark: Option<usize>,
 }
 
