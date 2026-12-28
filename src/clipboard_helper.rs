@@ -4,8 +4,9 @@
 //! to stay and answer requests for them. The server can end at any time, so it
 //! starts this process from its own program and hands it the contents over a
 //! pipe. The process checks that the clipboard still holds the paste, replaces
-//! it, reports, and then stays until something else is copied. It never gets the
-//! text that was pasted.
+//! it, reports, and then stays until something else is copied. If the contents
+//! have a mark, it can also give them up earlier: see `Contents::mark`. It never
+//! gets the text that was pasted.
 
 use crate::data_control::{
     wayland_socket, Access, ActiveOffer, Clipboard, Guard, OfferStatus, Replaced,
@@ -65,9 +66,10 @@ pub struct Contents {
     /// Setting this also turns on the guard against late answers: once a request
     /// for this format was answered late, or the answer was not taken, nobody gets
     /// the other formats from that offer any more. The contents are then offered
-    /// again, but after the fourth time the process ends, and they are gone. So an
-    /// offer that has to stay, such as an empty one, has `None` here even though
-    /// that format is among its formats.
+    /// again. The process ends, and they are gone, after the fourth time, or if the
+    /// new offer has overwritten a newer copy or a clear. So an offer that has to
+    /// stay, such as an empty one, has `None` here even though that format is among
+    /// its formats.
     pub mark: Option<usize>,
 }
 
@@ -90,10 +92,11 @@ struct FormatHeader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// They are on the clipboard, and stay after this process ends.
+    /// They are on the clipboard, and stay after the server ends. With a mark, they
+    /// can still be given up later, which nobody is told: see [`Contents::mark`].
     Restored {
         /// Something was copied between the check and the replacement, and is
-        /// lost.
+        /// lost. This says nothing about later offers.
         overwrote_newer_copy: bool,
     },
     /// The clipboard no longer held the paste, so nothing changed.
@@ -348,8 +351,10 @@ impl Keeper {
     ///
     /// The protocol can only set the clipboard unconditionally. So this overwrites
     /// a copy or a clear that comes after the check but before the compositor
-    /// handles the new offer. Returns whether that happened. The only report has
-    /// been sent, so nobody else learns of it.
+    /// handles the new offer. Returns whether that happened. False means that the
+    /// new offer replaced the old one, or that there is none because something else
+    /// had replaced the old one before the check. The only report has been sent, so
+    /// nobody else learns of it.
     async fn offer_again(&mut self) -> Result<bool> {
         let clipboard = Clipboard::connect(Instant::now() + STEP_LIMIT)?;
         if !self.offer.check_current(STEP_LIMIT).await? {

@@ -453,7 +453,8 @@ impl Clipboard {
     /// one exception. A desktop can offer one image in dozens of encodings, which
     /// its owner makes on request, and that can take a minute. So if there is a
     /// [`PNG`] that is not empty, this does not ask for most of the others. It
-    /// reads [`OPTIONAL_BESIDE_PNG`] last, and leaves out what no longer fits.
+    /// reads [`OPTIONAL_BESIDE_PNG`] last. The first of these that hits a limit ends
+    /// the read, and is left out with those after it.
     pub(crate) fn read(&mut self, max_bytes: usize, deadline: Instant) -> Result<Vec<Format>> {
         loop {
             self.roundtrip(deadline)?;

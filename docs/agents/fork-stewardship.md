@@ -265,10 +265,11 @@ The fork carries these runtime behavior changes:
   format does not arrive within the limits. The exception is a picture with a
   PNG that is not empty: a desktop can offer dozens of encodings of it, too much
   to read. So `image/png`, vector images, GIF, and everything that is not an
-  image are required, `application/x-qt-image`, `image/x-xcf`, `image/bmp`, and
-  `image/jpeg` follow if they fit, and other encodings are not requested. So far
-  only `src/clipboard_helper.rs` uses the module; the KDE paste route will
-  (#130). A read never requests the X11 protocol names that some programs offer,
+  image are required. `application/x-qt-image`, `image/x-xcf`, `image/bmp`, and
+  `image/jpeg` follow in this order, until one of them hits a limit: that one and
+  the rest are left out. Other encodings are not requested. So far only
+  `src/clipboard_helper.rs` uses the module; the KDE paste route will (#130). A
+  read never requests the X11 protocol names that some programs offer,
   such as `SAVE_TARGETS`: GTK 3, which Firefox and GIMP use, never finishes the
   answer to that one, and answers nothing else until the next copy. It also
   leaves out `application/x-kde-onlyReplaceEmpty`, which Klipper adds when it
