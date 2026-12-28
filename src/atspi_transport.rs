@@ -591,6 +591,8 @@ pub(crate) async fn test_mutation_connection_pair() -> Result<(Connection, Bound
 }
 
 #[cfg(test)]
+// zbus deprecates `unique_name` because only a bus names its peers. This models one.
+#[allow(deprecated)]
 async fn test_connection_pair_with_method_timeout(
     method_timeout: Option<Duration>,
 ) -> Result<(Connection, BoundedConnection)> {
@@ -689,6 +691,7 @@ mod tests {
     // This exercises the real Unix adapter against zbus's native transport,
     // including EXTERNAL authentication and descriptors carried in a reply.
     #[tokio::test]
+    #[allow(deprecated)] // `unique_name`, as in `test_connection_pair_with_method_timeout`.
     async fn unix_transport_authenticates_and_preserves_reply_descriptors() {
         let (server, client) = tokio::net::UnixStream::pair().unwrap();
         const GUID: &str = "0123456789abcdef0123456789abcdef";
@@ -722,6 +725,65 @@ mod tests {
         let fd: zbus::OwnedFd = proxy.call("Descriptor", &()).await.unwrap();
         assert!(std::fs::File::from(OwnedFd::from(fd)).metadata().is_ok());
         drop(server);
+    }
+
+    // D-Bus requires unknown header fields to be ignored. zbus before 6.9.0 stopped
+    // reading instead, so one message from any peer cut the server off from its bus
+    // (RUSTSEC-2026-0724).
+    #[tokio::test]
+    async fn unknown_header_field_leaves_the_connection_working() {
+        use futures_util::StreamExt;
+        use std::io::Write;
+
+        const PATH: &str = "/org/test/Unix";
+        let mut message = Message::signal(PATH, "org.test.UnixTransport", "Unknown")
+            .build(&())
+            .unwrap()
+            .data()
+            .to_vec();
+        // Add a field with code 255, a byte. Without a body, the message ends where
+        // the next field starts.
+        message.extend([255, 1, b'y', 0, 7]);
+        let fields = u32::try_from(message.len() - PRIMARY_HEADER_BYTES).unwrap();
+        message[12..16].copy_from_slice(&fields.to_ne_bytes());
+        message.resize(message.len().next_multiple_of(8), 0);
+
+        // The session bus is read through zbus's own transport, the accessibility
+        // bus through the bounded one.
+        for bounded in [false, true] {
+            let (server, client) = tokio::net::UnixStream::pair().unwrap();
+            let server = server.into_std().unwrap();
+            // zbus cannot build this message, so write it to the socket directly.
+            let mut raw = server.try_clone().unwrap();
+            let server = Builder::unix_stream(server)
+                .server(zbus::Guid::generate())
+                .p2p()
+                .serve_at(PATH, UnixService);
+            let client = if bounded {
+                let failure = tokio::sync::watch::channel(false).0;
+                capped_builder(unix_socket(client), None, Some(CONNECT_TIMEOUT), failure)
+            } else {
+                Builder::unix_stream(client.into_std().unwrap()).method_timeout(CONNECT_TIMEOUT)
+            };
+            let (_server, client) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                tokio::try_join!(server.build(), client.p2p().build())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let mut messages = zbus::MessageStream::from(&client);
+
+            raw.write_all(&message).unwrap();
+            let peer = Some("org.freedesktop.DBus.Peer");
+            let reply = client
+                .call_method(None::<()>, PATH, peer, "Ping", &())
+                .await;
+
+            assert!(reply.is_ok(), "bounded: {bounded}, {reply:?}");
+            let received = messages.next().await.unwrap().unwrap();
+            assert_eq!(received.header().member().unwrap(), "Unknown");
+            assert!(!client.is_closed());
+        }
     }
 
     #[tokio::test]
