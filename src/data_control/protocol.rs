@@ -269,7 +269,7 @@ impl Dispatch<wl_callback::WlCallback, u64> for State {
         _: &QueueHandle<Self>,
     ) {
         if matches!(event, wl_callback::Event::Done { .. }) {
-            state.roundtrips_done = *number;
+            state.end_roundtrip(*number);
         }
     }
 }

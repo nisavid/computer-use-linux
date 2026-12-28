@@ -259,8 +259,12 @@ The fork carries these runtime behavior changes:
   pinned to a unique portal owner. Ownership loss permanently revokes cached
   capabilities. Private-bus regressions live in `src/remote_desktop/owner_tests.rs`.
 - `src/data_control.rs`: reads the Wayland clipboard in every format, and offers
-  formats and reports when each is requested, delivered, or replaced. Nothing
-  uses it yet; the KDE paste route will (#130). It has no KDE-specific behavior.
+  formats and reports when each is requested, delivered, or replaced. An offer
+  can hold formats back until they are released, and give them out no more once
+  the answer to a request for one of them, the mark, was late. If a limit is hit,
+  a read leaves out image encodings only where it has a PNG, and otherwise
+  fails. Nothing uses the module yet; the KDE paste route will (#130). It has no
+  KDE-specific behavior.
   `src/data_control/io.rs` adapts helpers from upstream v0.7.77's
   `src/niri_clipboard.rs`. The tests run against
   `src/data_control/fake_compositor.rs`, which needs the development dependency

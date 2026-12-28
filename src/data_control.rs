@@ -2,9 +2,11 @@
 //! `ext-data-control-v1`, or `wlr-data-control-unstable-v1` where only that is
 //! offered. Data-control clients need no window and no focus.
 //!
-//! This module knows formats and bytes, not what they mean: a mark for a
-//! particular clipboard manager is one more [`Format`] that the caller adds. It
-//! leaves the primary selection (middle-click paste) alone.
+//! This module knows formats and bytes. A mark for a particular clipboard manager
+//! is one more [`Format`] that the caller adds, and a [`Guard`] ties the other
+//! formats to it. Of the formats' meanings it only knows that one image can be
+//! offered in many encodings. It leaves the primary selection (middle-click
+//! paste) alone.
 
 mod io;
 mod protocol;
@@ -35,6 +37,17 @@ use wayland_client::{
 const MAX_FORMATS: usize = 64;
 const MAX_MIME_TYPE_BYTES: usize = 1024;
 
+/// The image encoding to keep if a limit does not allow all of them.
+const PNG: &str = "image/png";
+
+/// The last part of a read's time that optional formats do not get: one in this
+/// many.
+const OPTIONAL_READ_RESERVE: u32 = 8;
+
+/// How often the thread reads the connection while an offer has a [`Guard`]. A
+/// longer wait would look like a late answer to the next request.
+const GUARDED_READ_INTERVAL: Duration = Duration::from_millis(100);
+
 /// A reader that takes nothing for this long has given up.
 #[cfg(not(test))]
 const STALLED_READER: Duration = Duration::from_secs(10);
@@ -61,6 +74,32 @@ impl fmt::Debug for Format {
     }
 }
 
+/// Whether [`Clipboard::offer`] can offer this name.
+fn is_usable(mime_type: &str) -> bool {
+    (1..=MAX_MIME_TYPE_BYTES).contains(&mime_type.len()) && !mime_type.contains('\0')
+}
+
+/// An encoding of an image that can also be had as [`PNG`].
+fn is_other_image(mime_type: &str) -> bool {
+    mime_type.starts_with("image/") && mime_type != PNG
+}
+
+/// Ties the formats of an offer to one of them, the mark. A clipboard manager
+/// that asks for the mark, and gives up on it after some time, may then store the
+/// other formats although the mark forbids it. So once an answer to a request for
+/// the mark was late or was not taken, nobody gets the other formats any more.
+/// The mark itself is always answered at once.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Guard {
+    /// The mark's position in the offered formats.
+    pub(crate) mark: usize,
+    /// An answer is late if its [`Answer::longest_wait`] is longer than this.
+    pub(crate) limit: Duration,
+    /// Hold back the other formats until [`ActiveOffer::release`]. Readers that
+    /// ask earlier wait for that.
+    pub(crate) hold: bool,
+}
+
 /// A connection to the compositor's clipboard. Its methods block, each no longer
 /// than its deadline.
 pub(crate) struct Clipboard {
@@ -69,6 +108,8 @@ pub(crate) struct Clipboard {
     state: State,
     manager: Manager,
     device: Device,
+    /// [`State::selections`] when the contents were last read.
+    read_selections: Option<u64>,
 }
 
 /// What the compositor has said so far.
@@ -80,6 +121,8 @@ struct State {
     selection: Option<(Offer, MimeTypes)>,
     /// How often the clipboard has changed, counting the first report.
     selections: u64,
+    /// How many of these changes were copies: the clipboard was not just emptied.
+    copies: u64,
     /// The device is no longer usable.
     finished: bool,
     /// Another client's selection replaced this one's.
@@ -88,6 +131,17 @@ struct State {
     requests: Vec<(String, OwnedFd)>,
     roundtrips_started: u64,
     roundtrips_done: u64,
+    /// How this client's offer went on the clipboard.
+    taking: Option<Taking>,
+}
+
+/// An offer's way onto the clipboard.
+struct Taking {
+    /// The compositor has set the offer once this roundtrip is done.
+    roundtrip: u64,
+    /// [`State::copies`] when the caller last knew what was on the clipboard.
+    known_copies: u64,
+    replaced_newer_copy: Option<bool>,
 }
 
 /// The names of an offer's formats, each once.
@@ -127,10 +181,24 @@ impl State {
             let mime_types = self.introduced.remove(&offer.id()).unwrap_or_default();
             (offer, mime_types)
         });
+        self.copies += u64::from(selection.is_some());
         if let Some((old, _)) = std::mem::replace(&mut self.selection, selection) {
             old.destroy();
         }
         self.selections += 1;
+    }
+
+    fn end_roundtrip(&mut self, number: u64) {
+        self.roundtrips_done = number;
+        let Some(taking) = &mut self.taking else {
+            return;
+        };
+        if taking.roundtrip == number {
+            // This client's own offer, and one that has already replaced it.
+            let accounted = 1 + u64::from(self.cancelled);
+            let newer = self.copies - taking.known_copies;
+            taking.replaced_newer_copy = Some(newer > accounted);
+        }
     }
 
     /// Drop an offer that is not the clipboard's.
@@ -175,12 +243,34 @@ impl Clipboard {
             state,
             manager,
             device,
+            read_selections: None,
         })
+    }
+
+    /// The names of the clipboard's formats, without reading any. Only the first
+    /// [`MAX_FORMATS`] are known.
+    pub(crate) fn mime_types(&mut self, deadline: Instant) -> Result<Vec<String>> {
+        self.roundtrip(deadline)?;
+        let selection = self.state.selection.as_ref();
+        Ok(selection.map_or_else(Vec::new, |(_, mime_types)| mime_types.names.clone()))
+    }
+
+    /// Whether the clipboard may hold something other than what [`Self::read`]
+    /// last returned. A copy of the same contents counts as a change.
+    pub(crate) fn changed_since_read(&mut self, deadline: Instant) -> Result<bool> {
+        self.roundtrip(deadline)?;
+        Ok(self.read_selections != Some(self.state.selections))
     }
 
     /// The clipboard's contents in every offered format, in the offered order.
     /// An empty clipboard has none. If the clipboard changes meanwhile, this
     /// reads the new contents instead.
+    ///
+    /// It fails if the contents exceed `max_bytes` or do not arrive in time, with
+    /// one exception. A desktop can offer one image in many encodings, some of
+    /// them uncompressed. So this reads [`PNG`] and everything that is not an
+    /// image first. If it has a PNG, it leaves out the other encodings that no
+    /// longer fit.
     pub(crate) fn read(&mut self, max_bytes: usize, deadline: Instant) -> Result<Vec<Format>> {
         loop {
             self.roundtrip(deadline)?;
@@ -192,6 +282,7 @@ impl Clipboard {
             // An owner that is replaced can stop halfway, which looks like the end.
             self.roundtrip(deadline)?;
             if self.state.selections == selections {
+                self.read_selections = formats.is_ok().then_some(selections);
                 return formats;
             }
         }
@@ -205,22 +296,61 @@ impl Clipboard {
             !mime_types.too_many,
             "the clipboard offers more than {MAX_FORMATS} formats"
         );
+        let names = &mime_types.names;
+        // They could not be put back.
+        ensure!(
+            names.iter().all(|name| is_usable(name)),
+            "the clipboard offers an unusable MIME type"
+        );
+        let optional = |name: &str| is_other_image(name) && names.iter().any(|name| name == PNG);
+        // Leaves time to check that the clipboard has not changed.
+        let optional_deadline =
+            deadline - deadline.saturating_duration_since(Instant::now()) / OPTIONAL_READ_RESERVE;
+        let (last, first): (Vec<_>, Vec<_>) = names
+            .iter()
+            .enumerate()
+            .partition(|(_, name)| optional(name));
         let mut left = max_bytes;
-        let mut formats = Vec::with_capacity(mime_types.names.len());
-        for mime_type in &mime_types.names {
-            let (reader, writer) = pipe().context("failed to create a pipe")?;
-            offer.receive(mime_type, writer.as_fd());
-            flush(&self.queue)?;
-            drop(writer);
-            let bytes = io::read_to_end(reader.into(), left, deadline)
-                .with_context(|| format!("failed to read the clipboard as {mime_type}"))?;
-            left -= bytes.len();
-            formats.push(Format {
-                mime_type: mime_type.clone(),
-                bytes,
-            });
+        let mut contents = vec![None; names.len()];
+        for (index, name) in first.into_iter().chain(last) {
+            let deadline = if optional(name) {
+                optional_deadline
+            } else {
+                deadline
+            };
+            match self.read_format(offer, name, left, deadline) {
+                Ok(bytes) => {
+                    left -= bytes.len();
+                    contents[index] = Some(bytes);
+                }
+                Err(error) if optional(name) && error.is::<io::LimitHit>() => break,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to read the clipboard as {name}"))
+                }
+            }
         }
-        Ok(formats)
+        let formats = names.iter().zip(contents).filter_map(|(name, bytes)| {
+            Some(Format {
+                mime_type: name.clone(),
+                bytes: bytes?,
+            })
+        });
+        Ok(formats.collect())
+    }
+
+    fn read_format(
+        &self,
+        offer: &Offer,
+        mime_type: &str,
+        max_bytes: usize,
+        deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        let (reader, writer) = pipe().context("failed to create a pipe")?;
+        offer.receive(mime_type, writer.as_fd());
+        flush(&self.queue)?;
+        drop(writer);
+        io::read_to_end(reader.into(), max_bytes, deadline)
     }
 
     fn roundtrip(&mut self, deadline: Instant) -> Result<()> {
@@ -233,24 +363,32 @@ impl Clipboard {
     /// own answers requests for them, so a busy or blocked caller delays no
     /// reader. This returns before the compositor has the offer: use
     /// [`ActiveOffer::check_current`] to wait for that.
-    pub(crate) fn offer(self, formats: Vec<Format>) -> Result<ActiveOffer> {
+    ///
+    /// The compositor sets the clipboard unconditionally, so this can replace a
+    /// copy that was made since the last call of another method. The status then
+    /// says so.
+    pub(crate) fn offer(self, formats: Vec<Format>, guard: Option<Guard>) -> Result<ActiveOffer> {
         ensure!(
             (1..=MAX_FORMATS).contains(&formats.len()),
             "cannot offer {} formats",
             formats.len()
         );
-        for Format { mime_type, .. } in &formats {
-            ensure!(
-                (1..=MAX_MIME_TYPE_BYTES).contains(&mime_type.len()) && !mime_type.contains('\0'),
-                "cannot offer an unusable MIME type"
-            );
-        }
+        ensure!(
+            formats.iter().all(|format| is_usable(&format.mime_type)),
+            "cannot offer an unusable MIME type"
+        );
+        ensure!(
+            guard.is_none_or(|guard| guard.mark < formats.len()),
+            "the mark is not one of the offered formats"
+        );
         let (control, thread_control) =
             UnixStream::pair().context("failed to create the offer's control socket")?;
         control.set_nonblocking(true)?;
         thread_control.set_nonblocking(true)?;
         let (sender, status) = watch::channel(OfferStatus {
             formats: vec![FormatUse::default(); formats.len()],
+            access: Access::initial(guard),
+            replaced_newer_copy: None,
             end: None,
             checks_answered: 0,
         });
@@ -262,7 +400,7 @@ impl Clipboard {
                 // that the end of the offer has been published.
                 let mut control = thread_control;
                 let publisher = Publisher(sender);
-                if let Err(error) = serve(self, &formats, &mut control, &publisher) {
+                if let Err(error) = serve(self, &formats, guard, &mut control, &publisher) {
                     publisher.end(OfferEnd::Lost(format!("{error:#}")));
                 }
             })
@@ -363,6 +501,16 @@ struct Transfer {
 }
 
 impl Transfer {
+    /// Let the reader wait. Returns an error if it left.
+    fn hold(&mut self) -> std::io::Result<()> {
+        // It is not the one that stalls.
+        self.last_progress = Instant::now();
+        if io::reader_is_gone(&self.file)? {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+
     /// Write what fits. Returns whether everything is sent, or an error if the
     /// reader left or stalled.
     fn advance(&mut self, bytes: &[u8]) -> std::io::Result<bool> {
@@ -394,12 +542,141 @@ impl Transfer {
     }
 }
 
+/// The clients that asked for formats of an offer, and what they may have.
+struct Readers<'a> {
+    formats: &'a [Format],
+    guard: Option<Guard>,
+    access: Access,
+    uses: Vec<FormatUse>,
+    transfers: Vec<Transfer>,
+}
+
+impl<'a> Readers<'a> {
+    fn new(formats: &'a [Format], guard: Option<Guard>) -> Self {
+        Self {
+            formats,
+            guard,
+            access: Access::initial(guard),
+            uses: vec![FormatUse::default(); formats.len()],
+            transfers: Vec::new(),
+        }
+    }
+
+    fn is_mark(&self, format: usize) -> bool {
+        self.guard.is_some_and(|guard| guard.mark == format)
+    }
+
+    /// Some of the mark is still on its way to a client.
+    fn mark_is_open(&self) -> bool {
+        self.transfers.iter().any(|t| self.is_mark(t.format))
+    }
+
+    /// Take a request that had not arrived by `asked_after`.
+    fn accept(&mut self, mime_type: &str, fd: OwnedFd, asked_after: Instant) {
+        let mut formats = self.formats.iter();
+        // Without a format, dropping fd tells the reader that there is nothing.
+        let Some(format) = formats.position(|format| format.mime_type == mime_type) else {
+            return;
+        };
+        let seen = Instant::now();
+        self.uses[format].requested += 1;
+        self.uses[format].first_requested.get_or_insert(seen);
+        match io::nonblocking(fd) {
+            Ok(file) => self.transfers.push(Transfer {
+                file,
+                format,
+                asked_after,
+                seen,
+                sent: 0,
+                last_progress: seen,
+            }),
+            Err(_) => self.end(format, asked_after, seen, false),
+        }
+    }
+
+    /// Give each reader what fits. `ended` means that the offer is no longer on
+    /// the clipboard, and `cut_off` that nobody gets more time.
+    fn answer(&mut self, ended: bool, cut_off: bool) {
+        // The answer to the mark decides about the others.
+        self.answer_formats(true, ended, cut_off);
+        self.answer_formats(false, ended, cut_off);
+    }
+
+    fn answer_formats(&mut self, marks: bool, ended: bool, cut_off: bool) {
+        let mark_is_open = self.mark_is_open();
+        for mut transfer in std::mem::take(&mut self.transfers) {
+            if self.is_mark(transfer.format) != marks {
+                self.transfers.push(transfer);
+                continue;
+            }
+            let progress = match self.access {
+                _ if marks => transfer.advance(&self.formats[transfer.format].bytes),
+                Access::Refused => Err(ErrorKind::PermissionDenied.into()),
+                // Nothing can release it any more.
+                Access::Held if ended => Err(ErrorKind::PermissionDenied.into()),
+                Access::Open if !mark_is_open => {
+                    transfer.advance(&self.formats[transfer.format].bytes)
+                }
+                Access::Held | Access::Open => transfer.hold().map(|()| false),
+            };
+            let delivered = match progress {
+                Ok(false) if !cut_off => {
+                    self.transfers.push(transfer);
+                    continue;
+                }
+                Ok(done) => done,
+                Err(_) => false,
+            };
+            let Transfer {
+                file,
+                format,
+                asked_after,
+                seen,
+                ..
+            } = transfer;
+            // Tells the reader that this was all.
+            drop(file);
+            self.end(format, asked_after, seen, delivered);
+        }
+    }
+
+    fn end(&mut self, format: usize, asked_after: Instant, seen: Instant, delivered: bool) {
+        let answer = Answer {
+            asked_after,
+            seen,
+            ended: Instant::now(),
+        };
+        self.uses[format].add(answer, delivered);
+        if let Some(guard) = self.guard {
+            let in_time = delivered && answer.longest_wait() <= guard.limit;
+            if format == guard.mark && !in_time {
+                self.access = Access::Refused;
+            }
+        }
+    }
+
+    fn poll_fds(&self) -> impl Iterator<Item = libc::pollfd> + '_ {
+        let mark_is_open = self.mark_is_open();
+        self.transfers.iter().map(move |transfer| {
+            let waits = self.access == Access::Held || mark_is_open;
+            // Without an event to wait for, poll still tells when a reader leaves.
+            let events = if waits && !self.is_mark(transfer.format) {
+                0
+            } else {
+                libc::POLLOUT
+            };
+            io::poll_fd(&transfer.file, events)
+        })
+    }
+}
+
 /// Offer `formats` and answer requests for them until another client's selection
 /// replaces them or the handle is dropped, and the last reader is done or has
 /// had [`LAST_READERS`] to finish.
 fn serve(
     clipboard: Clipboard,
     formats: &[Format],
+    guard: Option<Guard>,
     control: &mut UnixStream,
     publisher: &Publisher,
 ) -> Result<()> {
@@ -409,15 +686,22 @@ fn serve(
         mut state,
         manager,
         device,
+        ..
     } = clipboard;
     let names = formats.iter().map(|format| format.mime_type.as_str());
     let source = manager.source(names, &queue.handle());
+    let known_copies = state.copies;
     device.set_selection(&source);
+    let roundtrip = start_roundtrip(&connection, &queue, &mut state);
+    state.taking = Some(Taking {
+        roundtrip,
+        known_copies,
+        replaced_newer_copy: None,
+    });
 
     // Checks are numbered from 1, after the roundtrips that came before.
     let earlier_roundtrips = state.roundtrips_started;
-    let mut uses = vec![FormatUse::default(); formats.len()];
-    let mut transfers: Vec<Transfer> = Vec::new();
+    let mut readers = Readers::new(formats, guard);
     let mut withdrawn = false;
     let mut cut_off_at = None;
     // Nobody can have asked before the compositor has the offer.
@@ -425,89 +709,72 @@ fn serve(
     let mut last_read = previous_read;
     loop {
         dispatch(&mut queue, &mut state)?;
-        let now = Instant::now();
         for (mime_type, fd) in state.requests.drain(..) {
-            // Without a format, dropping fd tells the reader that there is nothing.
-            let Some(format) = formats.iter().position(|f| f.mime_type == mime_type) else {
-                continue;
-            };
-            uses[format].requested += 1;
-            uses[format].first_requested.get_or_insert(now);
-            match io::nonblocking(fd) {
-                Ok(file) => transfers.push(Transfer {
-                    file,
-                    format,
-                    asked_after: previous_read,
-                    seen: now,
-                    sent: 0,
-                    last_progress: now,
-                }),
-                Err(_) => uses[format].failed += 1,
-            }
+            readers.accept(&mime_type, fd, previous_read);
         }
-        // Removing a transfer closes its pipe, which tells the reader that this
-        // was all.
-        let mut finished = Vec::new();
-        transfers.retain_mut(|transfer| {
-            let cut_off = cut_off_at.is_some_and(|at| now >= at);
-            let delivered = match transfer.advance(&formats[transfer.format].bytes) {
-                Ok(false) if !cut_off => return true,
-                Ok(done) => done,
-                Err(_) => false,
-            };
-            finished.push((
-                transfer.format,
-                transfer.asked_after,
-                transfer.seen,
-                delivered,
-            ));
-            false
-        });
-        for (format, asked_after, seen, delivered) in finished {
-            uses[format].end_transfer(asked_after, seen, delivered);
+        let ended = state.cancelled || withdrawn;
+        if ended {
+            cut_off_at.get_or_insert_with(|| Instant::now() + LAST_READERS);
         }
+        readers.answer(ended, cut_off_at.is_some_and(|at| Instant::now() >= at));
         publisher.publish(OfferStatus {
-            formats: uses.clone(),
+            formats: readers.uses.clone(),
+            access: readers.access,
+            replaced_newer_copy: state.taking.as_ref().and_then(|t| t.replaced_newer_copy),
             end: state.cancelled.then_some(OfferEnd::Replaced),
             checks_answered: state.roundtrips_done.saturating_sub(earlier_roundtrips),
         });
-        if (state.cancelled || withdrawn) && transfers.is_empty() {
+        if ended && readers.transfers.is_empty() {
             return Ok(());
         }
         ensure!(state.cancelled || !state.finished, SEAT_GONE);
-        if state.cancelled || withdrawn {
-            cut_off_at.get_or_insert(now + LAST_READERS);
-        }
 
         let mut fds = vec![io::poll_fd(control, libc::POLLIN)];
         if withdrawn {
             // Its hang-up would end every wait at once. poll skips a negative fd.
             fds[0].fd = -1;
         }
-        let writable = |transfer: &Transfer| io::poll_fd(&transfer.file, libc::POLLOUT);
-        fds.extend(transfers.iter().map(writable));
-        let deadlines = transfers.iter().map(Transfer::give_up_at);
-        let deadline = deadlines.chain(cut_off_at).min();
+        fds.extend(readers.poll_fds());
+        let deadlines = readers.transfers.iter().map(Transfer::give_up_at);
+        let next_read = guard.map(|_| Instant::now() + GUARDED_READ_INTERVAL);
+        let deadline = deadlines.chain(cut_off_at).chain(next_read).min();
         if let Some(read_at) = wait(&queue, &mut fds, deadline)? {
             previous_read = std::mem::replace(&mut last_read, read_at);
         }
 
         if fds[0].revents != 0 {
-            let mut checks = [0; 16];
-            match control.read(&mut checks) {
+            let mut orders = [0; 16];
+            match control.read(&mut orders) {
                 Ok(0) => {
                     withdrawn = true;
                     source.destroy();
                 }
-                Ok(count) => (0..count).for_each(|_| {
-                    start_roundtrip(&connection, &queue, &mut state);
-                }),
+                Ok(count) => {
+                    for &order in &orders[..count] {
+                        match order {
+                            RELEASE if readers.access == Access::Held => {
+                                readers.access = Access::Open;
+                            }
+                            RELEASE => {}
+                            REFUSE => readers.access = Access::Refused,
+                            _ => {
+                                start_roundtrip(&connection, &queue, &mut state);
+                            }
+                        }
+                    }
+                }
                 Err(error) if io::should_retry(&error) => {}
                 Err(error) => return Err(error).context("lost the offer's control socket"),
             }
         }
     }
 }
+
+/// The bytes that [`ActiveOffer`] sends to the thread. Closing the socket
+/// withdraws the offer.
+const CHECK: u8 = 0;
+const RELEASE: u8 = 1;
+const REFUSE: u8 = 2;
 
 /// Tells the handle how the offer fares, and that it ended however the thread
 /// stops.
@@ -544,7 +811,7 @@ pub(crate) struct FormatUse {
     /// All of it was written to the reader's pipe, and the pipe was closed. The
     /// protocol does not say whether the reader has taken it out yet.
     pub(crate) delivered: u32,
-    /// The reader left, stalled, or was cut off.
+    /// The reader left, stalled, or was cut off or refused.
     pub(crate) failed: u32,
     /// When the thread first saw a request. The client can have asked earlier: see
     /// [`Answer::asked_after`].
@@ -556,23 +823,15 @@ pub(crate) struct FormatUse {
 }
 
 impl FormatUse {
-    fn end_transfer(&mut self, asked_after: Instant, seen: Instant, delivered: bool) {
-        let answer = Answer {
-            asked_after,
-            seen,
-            ended: Instant::now(),
-        };
+    fn add(&mut self, answer: Answer, delivered: bool) {
         if delivered {
             self.delivered += 1;
             self.last_delivered = Some(answer.ended);
         } else {
             self.failed += 1;
         }
-        self.slowest_answer = self
-            .slowest_answer
-            .into_iter()
-            .chain([answer])
-            .max_by_key(Answer::longest_wait);
+        let slowest = self.slowest_answer.into_iter().chain([answer]);
+        self.slowest_answer = slowest.max_by_key(Answer::longest_wait);
     }
 }
 
@@ -595,6 +854,26 @@ impl Answer {
     }
 }
 
+/// Whether readers get the formats that a [`Guard`] ties to the mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// They wait.
+    Held,
+    Open,
+    /// They get nothing, and that is final.
+    Refused,
+}
+
+impl Access {
+    fn initial(guard: Option<Guard>) -> Self {
+        if guard.is_some_and(|guard| guard.hold) {
+            Self::Held
+        } else {
+            Self::Open
+        }
+    }
+}
+
 /// Why an offer is no longer on the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OfferEnd {
@@ -608,6 +887,10 @@ pub(crate) enum OfferEnd {
 pub(crate) struct OfferStatus {
     /// In the order of the offered formats.
     pub(crate) formats: Vec<FormatUse>,
+    pub(crate) access: Access,
+    /// Whether the offer replaced a copy that was made since the caller last asked
+    /// the compositor about the clipboard. None until the offer is set.
+    pub(crate) replaced_newer_copy: Option<bool>,
     pub(crate) end: Option<OfferEnd>,
     checks_answered: u64,
 }
@@ -616,7 +899,7 @@ pub(crate) struct OfferStatus {
 /// off again. Readers that have already asked get [`LAST_READERS`] to finish.
 pub(crate) struct ActiveOffer {
     status: watch::Receiver<OfferStatus>,
-    /// Each byte asks for a check. Closing it withdraws the offer.
+    /// Carries orders to the thread, a byte each.
     control: UnixStream,
     checks_sent: u64,
     offered_at: Instant,
@@ -655,17 +938,33 @@ impl ActiveOffer {
         Ok(status.clone())
     }
 
+    /// Let readers have the formats that were held back. This does nothing if they
+    /// are already refused.
+    pub(crate) fn release(&mut self) -> Result<()> {
+        self.order(RELEASE)
+    }
+
+    /// From now on, give readers only the mark.
+    pub(crate) fn refuse(&mut self) -> Result<()> {
+        self.order(REFUSE)
+    }
+
+    /// Once the offer has ended, orders have no effect.
+    fn order(&mut self, order: u8) -> Result<()> {
+        if let Err(error) = self.control.write_all(&[order]) {
+            // The thread closes its end only after it has published the end.
+            ensure!(!self.is_current(), "lost the clipboard thread: {error}");
+        }
+        Ok(())
+    }
+
     /// Ask the compositor whether the offer is still on the clipboard. The
     /// answer covers everything that happened before the question.
     pub(crate) async fn check_current(&mut self, limit: Duration) -> Result<bool> {
         if !self.is_current() {
             return Ok(false);
         }
-        if let Err(error) = self.control.write_all(&[0]) {
-            // The thread closes its end only after it has published the end.
-            ensure!(!self.is_current(), "failed to ask the compositor: {error}");
-            return Ok(false);
-        }
+        self.order(CHECK)?;
         self.checks_sent += 1;
         let number = self.checks_sent;
         let answered = |status: &OfferStatus| status.checks_answered >= number;

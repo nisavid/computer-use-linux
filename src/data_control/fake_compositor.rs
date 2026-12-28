@@ -78,12 +78,17 @@ struct World {
     copies: u64,
     /// Another application copies this while a client reads the clipboard.
     copy_during_read: Option<Copied>,
-    /// The application that owns the clipboard does not answer. Its pipes are
-    /// kept open here.
+    /// Another application copies this right after a client's next offer.
+    copy_after_offer: Option<Copied>,
+    /// The application that owns the clipboard does not answer, or not for one
+    /// format. Its pipes are kept open here.
     owner_is_stuck: bool,
+    stuck_mime_type: Option<String>,
     unanswered: Vec<OwnedFd>,
     /// Which protocols clients have bound.
     bound: Vec<&'static str>,
+    /// The formats that clients asked for.
+    received: Vec<String>,
     live_offers: usize,
 }
 
@@ -143,7 +148,8 @@ impl World {
 
     /// A client reads the clipboard.
     fn receive(&mut self, mime_type: &str, fd: OwnedFd, dh: &DisplayHandle) {
-        if self.owner_is_stuck {
+        self.received.push(mime_type.to_string());
+        if self.owner_is_stuck || self.stuck_mime_type.as_deref() == Some(mime_type) {
             self.unanswered.push(fd);
             return;
         }
@@ -277,8 +283,16 @@ impl FakeCompositor {
         self.lock().world.copy_during_read = Some(copied);
     }
 
+    pub(super) fn copy_after_next_offer(&self, copied: Copied) {
+        self.lock().world.copy_after_offer = Some(copied);
+    }
+
     pub(super) fn stick_owner(&self) {
         self.lock().world.owner_is_stuck = true;
+    }
+
+    pub(super) fn stick_owner_for(&self, mime_type: &str) {
+        self.lock().world.stuck_mime_type = Some(mime_type.to_string());
     }
 
     /// Stop answering clients.
@@ -307,6 +321,11 @@ impl FakeCompositor {
 
     pub(super) fn bound(&self) -> Vec<&'static str> {
         self.lock().world.bound.clone()
+    }
+
+    /// The formats that clients asked for.
+    pub(super) fn received(&self) -> Vec<String> {
+        self.lock().world.received.clone()
     }
 
     /// The offers that clients have not destroyed.
@@ -433,6 +452,9 @@ macro_rules! serve_data_control {
                             let source = source.map(Source::$variant);
                             let selection = source.map_or(Selection::Empty, Selection::Client);
                             world.select(selection, dh);
+                            if let Some(next) = world.copy_after_offer.take() {
+                                world.select(Selection::Application(next), dh);
+                            }
                         }
                         device::Request::SetPrimarySelection { .. } => {
                             panic!("a client changed the primary selection")

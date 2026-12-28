@@ -137,6 +137,98 @@ fn only_so_many_format_names_are_kept() {
     assert!(kept.names.len() <= MAX_FORMATS, "{}", kept.names.len());
 }
 
+const PNG_FIRST: &[(&str, &[u8])] = &[
+    ("image/bmp", b"bitmap"),
+    ("image/png", b"png"),
+    ("image/tiff", b"tiff"),
+    ("text/html", b"<img>"),
+];
+
+#[test]
+fn other_image_encodings_are_read_last() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.copy(copied(PNG_FIRST));
+    let read = open(&compositor).read(LIMIT, soon()).unwrap();
+    assert_eq!(read, formats(PNG_FIRST));
+    assert_eq!(
+        compositor.received(),
+        ["image/png", "text/html", "image/bmp", "image/tiff"]
+    );
+}
+
+#[test]
+fn other_image_encodings_are_dropped_at_a_limit() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.copy(copied(PNG_FIRST));
+    let mut clipboard = open(&compositor);
+    // "png", "<img>", and "bitmap" are 14 bytes, and "tiff" 4 more.
+    let kept = |indexes: &[usize]| {
+        let kept: Vec<_> = indexes.iter().map(|&index| PNG_FIRST[index]).collect();
+        formats(&kept)
+    };
+    assert_eq!(clipboard.read(18, soon()).unwrap(), kept(&[0, 1, 2, 3]));
+    assert_eq!(clipboard.read(17, soon()).unwrap(), kept(&[0, 1, 3]));
+    assert_eq!(clipboard.read(8, soon()).unwrap(), kept(&[1, 3]));
+    // The others are not optional.
+    assert!(clipboard.read(7, soon()).is_err());
+
+    compositor.stick_owner_for("image/bmp");
+    let started = Instant::now();
+    let read = clipboard.read(LIMIT, started + 4 * SHORT).unwrap();
+    assert_eq!(read, kept(&[1, 3]));
+    assert!(started.elapsed() <= 4 * SHORT);
+    compositor.stick_owner_for("text/html");
+    assert!(clipboard.read(LIMIT, Instant::now() + SHORT).is_err());
+}
+
+#[test]
+fn image_encodings_are_not_dropped_without_a_png() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.copy(copied(&[("image/bmp", b"bitmap"), ("text/html", b"<img>")]));
+    let mut clipboard = open(&compositor);
+    assert!(clipboard.read(10, soon()).is_err());
+    assert_eq!(clipboard.read(11, soon()).unwrap().len(), 2);
+}
+
+#[test]
+fn a_format_that_could_not_be_offered_again_is_not_read() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    let long = "x".repeat(MAX_MIME_TYPE_BYTES + 1);
+    compositor.copy(copied(&[("text/plain", b"a"), (&long, b"b")]));
+    let error = open(&compositor).read(LIMIT, soon()).unwrap_err();
+    assert!(format!("{error:#}").contains("MIME type"), "{error:#}");
+}
+
+#[test]
+fn the_format_names_are_known_without_a_read() {
+    for protocols in EACH {
+        let compositor = FakeCompositor::start(protocols);
+        let mut clipboard = open(&compositor);
+        assert_eq!(clipboard.mime_types(soon()).unwrap(), [""; 0]);
+        compositor.copy(copied(&[("text/plain", b"a"), ("x-example-mark", b"")]));
+        let names = clipboard.mime_types(soon()).unwrap();
+        assert_eq!(names, ["text/plain", "x-example-mark"]);
+        assert_eq!(compositor.received(), [""; 0]);
+    }
+}
+
+#[test]
+fn a_change_after_a_read_is_noticed() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.copy(copied(&[("text/plain", b"a")]));
+    let mut clipboard = open(&compositor);
+    // Nothing has been read yet.
+    assert!(clipboard.changed_since_read(soon()).unwrap());
+    clipboard.read(LIMIT, soon()).unwrap();
+    assert!(!clipboard.changed_since_read(soon()).unwrap());
+    // The same contents, but a new copy.
+    compositor.copy(copied(&[("text/plain", b"a")]));
+    assert!(clipboard.changed_since_read(soon()).unwrap());
+    clipboard.read(LIMIT, soon()).unwrap();
+    compositor.clear();
+    assert!(clipboard.changed_since_read(soon()).unwrap());
+}
+
 #[test]
 fn a_copy_made_during_a_read_is_read_instead() {
     for protocols in EACH {
@@ -190,7 +282,7 @@ async fn an_offer_serves_every_format_and_reports_each_use() {
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
         let before = Instant::now();
-        let mut offer = open(&compositor).offer(formats(contents)).unwrap();
+        let mut offer = open(&compositor).offer(formats(contents), None).unwrap();
         compositor.wait_for_mime_types(&["x-example-mark", "text/plain", "image/png"]);
         assert_eq!(offer.status().formats, vec![FormatUse::default(); 3]);
 
@@ -225,7 +317,7 @@ async fn an_answer_says_after_which_time_it_was_asked_for() {
     let compositor = FakeCompositor::start(Protocols::Ext);
     let image = image();
     let contents: &[(&str, &[u8])] = &[("image/png", &image), ("text/plain", b"typed")];
-    let mut offer = open(&compositor).offer(formats(contents)).unwrap();
+    let mut offer = open(&compositor).offer(formats(contents), None).unwrap();
     compositor.wait_for_mime_types(&["image/png", "text/plain"]);
     // Each check makes the thread read the connection.
     assert!(offer.check_current(WAIT).await.unwrap());
@@ -250,7 +342,7 @@ async fn another_client_reads_an_offer_back() {
     let contents: &[(&str, &[u8])] = &[("text/plain", b"typed"), ("x-example-mark", b"secret")];
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
-        let _offer = open(&compositor).offer(formats(contents)).unwrap();
+        let _offer = open(&compositor).offer(formats(contents), None).unwrap();
         compositor.wait_for_mime_types(&["text/plain", "x-example-mark"]);
         let read = open(&compositor).read(LIMIT, soon()).unwrap();
         assert_eq!(read, formats(contents));
@@ -262,7 +354,7 @@ async fn a_slow_reader_is_not_delivered_and_holds_up_nobody() {
     let image = image();
     let contents: &[(&str, &[u8])] = &[("image/png", &image), ("text/plain", b"typed")];
     let compositor = FakeCompositor::start(Protocols::Ext);
-    let mut offer = open(&compositor).offer(formats(contents)).unwrap();
+    let mut offer = open(&compositor).offer(formats(contents), None).unwrap();
     compositor.wait_for_mime_types(&["image/png", "text/plain"]);
 
     let slow = compositor.request("image/png");
@@ -288,7 +380,7 @@ async fn a_stalled_compositor_counts_towards_the_delivery_time() {
     let clipboard = open(&compositor);
     compositor.freeze();
     let mut offer = clipboard
-        .offer(formats(&[("text/plain", b"typed")]))
+        .offer(formats(&[("text/plain", b"typed")]), None)
         .unwrap();
     std::thread::sleep(SHORT);
     compositor.thaw();
@@ -303,7 +395,7 @@ async fn a_stalled_compositor_counts_towards_the_delivery_time() {
 async fn a_reader_that_leaves_or_stalls_is_a_failed_delivery() {
     let image = image();
     let compositor = FakeCompositor::start(Protocols::Ext);
-    let offer = open(&compositor).offer(formats(&[("image/png", &image)]));
+    let offer = open(&compositor).offer(formats(&[("image/png", &image)]), None);
     let mut offer = offer.unwrap();
     compositor.wait_for_mime_types(&["image/png"]);
 
@@ -326,7 +418,7 @@ async fn a_reader_that_leaves_or_stalls_is_a_failed_delivery() {
 #[tokio::test]
 async fn an_empty_format_is_not_delivered_to_a_reader_that_left() {
     let compositor = FakeCompositor::start(Protocols::Ext);
-    let offer = open(&compositor).offer(formats(&[("x-example-empty", b"")]));
+    let offer = open(&compositor).offer(formats(&[("x-example-empty", b"")]), None);
     let mut offer = offer.unwrap();
     compositor.wait_for_mime_types(&["x-example-empty"]);
     drop(compositor.request("x-example-empty"));
@@ -345,7 +437,7 @@ async fn a_trickling_reader_does_not_keep_an_ended_offer_alive() {
     let image = vec![7; 4_000_000];
     for replaced in [true, false] {
         let compositor = FakeCompositor::start(Protocols::Ext);
-        let offer = open(&compositor).offer(formats(&[("image/png", &image)]));
+        let offer = open(&compositor).offer(formats(&[("image/png", &image)]), None);
         let mut offer = offer.unwrap();
         compositor.wait_for_mime_types(&["image/png"]);
         let mut slow = compositor.request("image/png");
@@ -374,7 +466,7 @@ async fn a_trickling_reader_does_not_keep_an_ended_offer_alive() {
 #[tokio::test]
 async fn an_unknown_format_is_answered_with_nothing() {
     let compositor = FakeCompositor::start(Protocols::Ext);
-    let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]));
+    let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]), None);
     let offer = offer.unwrap();
     compositor.wait_for_mime_types(&["text/plain"]);
     assert_eq!(read_all(compositor.request("text/html")), b"");
@@ -386,7 +478,7 @@ async fn a_newer_copy_ends_the_offer() {
     let image = image();
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
-        let offer = open(&compositor).offer(formats(&[("image/png", &image)]));
+        let offer = open(&compositor).offer(formats(&[("image/png", &image)]), None);
         let mut offer = offer.unwrap();
         compositor.wait_for_mime_types(&["image/png"]);
         let started = compositor.request("image/png");
@@ -407,10 +499,10 @@ async fn a_newer_copy_ends_the_offer() {
 #[tokio::test]
 async fn a_newer_offer_replaces_an_older_one() {
     let compositor = FakeCompositor::start(Protocols::Ext);
-    let older = open(&compositor).offer(formats(&[("text/plain", b"older")]));
+    let older = open(&compositor).offer(formats(&[("text/plain", b"older")]), None);
     let mut older = older.unwrap();
     assert!(older.check_current(WAIT).await.unwrap());
-    let newer = open(&compositor).offer(formats(&[("text/plain", b"newer")]));
+    let newer = open(&compositor).offer(formats(&[("text/plain", b"newer")]), None);
     let mut newer = newer.unwrap();
     assert!(newer.check_current(WAIT).await.unwrap());
     let status = older.wait_until(WAIT, |_| false).await.unwrap();
@@ -420,9 +512,194 @@ async fn a_newer_offer_replaces_an_older_one() {
 }
 
 #[tokio::test]
+async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
+    let typed = formats(&[("text/plain", b"typed")]);
+    let newer = || copied(&[("text/plain", b"newer")]);
+    let known = |status: &OfferStatus| status.replaced_newer_copy.is_some();
+    for protocols in EACH {
+        let compositor = FakeCompositor::start(protocols);
+        compositor.copy(copied(&[("text/plain", b"old")]));
+        let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();
+        let status = offer.wait_until(WAIT, known).await.unwrap();
+        assert_eq!(status.replaced_newer_copy, Some(false));
+
+        // Between the last check and the offer.
+        let mut clipboard = open(&compositor);
+        clipboard.mime_types(soon()).unwrap();
+        compositor.copy(newer());
+        let mut offer = clipboard.offer(typed.clone(), None).unwrap();
+        let status = offer.wait_until(WAIT, known).await.unwrap();
+        assert_eq!(status.replaced_newer_copy, Some(true));
+
+        // Copied after the offer, so nothing was lost.
+        compositor.copy_after_next_offer(newer());
+        let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();
+        let status = offer.wait_until(WAIT, |_| false).await.unwrap();
+        assert_eq!(status.end, Some(OfferEnd::Replaced));
+        assert_eq!(status.replaced_newer_copy, Some(false));
+
+        // A cleared clipboard holds nothing to lose.
+        let clipboard = open(&compositor);
+        compositor.clear();
+        let mut offer = clipboard.offer(typed.clone(), None).unwrap();
+        let status = offer.wait_until(WAIT, known).await.unwrap();
+        assert_eq!(status.replaced_newer_copy, Some(false));
+    }
+}
+
+const MARK: &str = "x-example-mark";
+
+fn guard(hold: bool) -> Option<Guard> {
+    Some(Guard {
+        mark: 0,
+        limit: 4 * SHORT,
+        hold,
+    })
+}
+
+/// An offer with a mark and a text.
+fn guarded(compositor: &FakeCompositor, hold: bool) -> ActiveOffer {
+    let contents = formats(&[(MARK, b"secret"), ("text/plain", b"typed")]);
+    let offer = open(compositor).offer(contents, guard(hold)).unwrap();
+    compositor.wait_for_mime_types(&[MARK, "text/plain"]);
+    offer
+}
+
+#[tokio::test]
+async fn held_formats_wait_for_their_release() {
+    for protocols in EACH {
+        let compositor = FakeCompositor::start(protocols);
+        let mut offer = guarded(&compositor, true);
+        assert_eq!(offer.status().access, Access::Held);
+        let early = compositor.request("text/plain");
+        let left = compositor.request("text/plain");
+        // The mark never waits, and its delivery alone releases nothing.
+        assert_eq!(read_all(compositor.request(MARK)), b"secret");
+        drop(left);
+        let status = offer.wait_until(WAIT, |status| {
+            status.formats[0].delivered == 1 && status.formats[1].failed == 1
+        });
+        assert_eq!(status.await.unwrap().formats[1].delivered, 0);
+        // Longer than a reader may stall, but this one is waiting for us.
+        std::thread::sleep(STALLED_READER + SHORT);
+        assert_eq!(offer.status().formats[1].failed, 1);
+
+        offer.release().unwrap();
+        assert_eq!(read_all(early), b"typed");
+        assert_eq!(read_all(compositor.request("text/plain")), b"typed");
+        assert_eq!(offer.status().access, Access::Open);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_offer_still_answers_the_mark() {
+    for released in [false, true] {
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        let mut offer = guarded(&compositor, true);
+        if released {
+            offer.release().unwrap();
+        }
+        offer.refuse().unwrap();
+        let status = offer.wait_until(WAIT, |status| status.access == Access::Refused);
+        status.await.unwrap();
+        // Nothing brings the text back.
+        offer.release().unwrap();
+        assert_eq!(read_all(compositor.request("text/plain")), b"");
+        assert_eq!(read_all(compositor.request(MARK)), b"secret");
+        let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 1);
+        let status = status.await.unwrap();
+        assert_eq!(status.access, Access::Refused);
+        assert_eq!(status.formats[1].delivered, 0);
+        assert!(offer.check_current(WAIT).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_held_reader_gets_nothing_when_the_offer_is_refused_or_ends() {
+    for case in ["refused", "replaced", "withdrawn"] {
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        let mut offer = guarded(&compositor, true);
+        let waiting = compositor.request("text/plain");
+        let status = offer.wait_until(WAIT, |status| status.formats[1].requested == 1);
+        status.await.unwrap();
+        match case {
+            "refused" => offer.refuse().unwrap(),
+            "replaced" => compositor.copy(copied(&[("text/plain", b"newer")])),
+            _ => drop(offer),
+        }
+        let started = Instant::now();
+        assert_eq!(read_all(waiting), b"", "{case}");
+        assert!(started.elapsed() < LAST_READERS, "{case}");
+    }
+}
+
+/// The clipboard manager may have given up on the mark, and so may take the text
+/// for an ordinary copy.
+#[tokio::test]
+async fn a_late_mark_ends_the_text_for_good() {
+    let image = image();
+    let contents: &[(&str, &[u8])] = &[
+        (MARK, &image),
+        ("text/plain", b"typed"),
+        ("image/png", &image),
+    ];
+    for hold in [true, false] {
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        let offer = open(&compositor).offer(formats(contents), guard(hold));
+        let mut offer = offer.unwrap();
+        compositor.wait_for_mime_types(&[MARK, "text/plain", "image/png"]);
+        // Early enough: the text can be read.
+        assert_eq!(read_all(compositor.request(MARK)), image);
+        offer.release().unwrap();
+        assert_eq!(read_all(compositor.request("text/plain")), b"typed");
+        let started = compositor.request("image/png");
+        let status = offer.wait_until(WAIT, |status| status.formats[2].requested == 1);
+        status.await.unwrap();
+
+        // This mark does not fit into the pipe, so the answer ends late.
+        let mark = compositor.request(MARK);
+        let text = compositor.request("text/plain");
+        std::thread::sleep(5 * SHORT);
+        assert_eq!(read_all(mark), image);
+        assert_eq!(read_all(text), b"");
+        assert!(read_all(started).len() < image.len());
+        // A later mark in good time does not bring it back.
+        assert_eq!(read_all(compositor.request(MARK)), image);
+        offer.release().unwrap();
+        assert_eq!(read_all(compositor.request("text/plain")), b"");
+        let status = offer.status();
+        assert_eq!(status.access, Access::Refused);
+        assert_eq!(status.formats[1].delivered, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_mark_that_was_not_taken_ends_the_text() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    let mut offer = guarded(&compositor, false);
+    drop(compositor.request(MARK));
+    let status = offer.wait_until(WAIT, |status| status.access == Access::Refused);
+    assert_eq!(status.await.unwrap().formats[0].failed, 1);
+    assert_eq!(read_all(compositor.request("text/plain")), b"");
+}
+
+/// The thread counts from its previous read, so that must not be long ago just
+/// because nobody asked for anything.
+#[tokio::test]
+async fn a_mark_that_is_asked_for_after_a_while_is_not_late() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    let mut offer = guarded(&compositor, false);
+    std::thread::sleep(10 * SHORT);
+    assert_eq!(read_all(compositor.request(MARK)), b"secret");
+    let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 1);
+    assert_eq!(status.await.unwrap().access, Access::Open);
+    assert_eq!(read_all(compositor.request("text/plain")), b"typed");
+}
+
+#[tokio::test]
 async fn a_frozen_compositor_leaves_the_check_unanswered() {
     let compositor = FakeCompositor::start(Protocols::Ext);
-    let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]));
+    let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]), None);
     let mut offer = offer.unwrap();
     assert!(offer.check_current(WAIT).await.unwrap());
     compositor.freeze();
@@ -438,7 +715,7 @@ async fn a_dropped_offer_empties_the_clipboard() {
     let image = image();
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
-        let offer = open(&compositor).offer(formats(&[("image/png", &image)]));
+        let offer = open(&compositor).offer(formats(&[("image/png", &image)]), None);
         let offer = offer.unwrap();
         compositor.wait_for_mime_types(&["image/png"]);
         let started = compositor.request("image/png");
@@ -455,14 +732,14 @@ async fn a_dropped_offer_empties_the_clipboard() {
 async fn a_lost_compositor_ends_the_offer() {
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
-        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]));
+        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]), None);
         let mut offer = offer.unwrap();
         assert!(offer.check_current(WAIT).await.unwrap());
         compositor.finish_devices();
         let status = offer.wait_until(WAIT, |_| false).await.unwrap();
         assert!(matches!(status.end, Some(OfferEnd::Lost(_))), "{status:?}");
 
-        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]));
+        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]), None);
         let mut offer = offer.unwrap();
         assert!(offer.check_current(WAIT).await.unwrap());
         drop(compositor);
@@ -477,7 +754,7 @@ async fn a_lost_compositor_ends_the_offer() {
 async fn a_check_of_a_lost_offer_says_that_it_is_gone() {
     for _ in 0..50 {
         let compositor = FakeCompositor::start(Protocols::Ext);
-        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]));
+        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]), None);
         let mut offer = offer.unwrap();
         assert!(offer.check_current(WAIT).await.unwrap());
         compositor.finish_devices();
@@ -492,9 +769,11 @@ fn an_unusable_offer_is_refused_and_leaves_the_clipboard_alone() {
     let long = "x".repeat(MAX_MIME_TYPE_BYTES + 1);
     for mime_type in ["", "text\0plain", &long] {
         let clipboard = open(&compositor);
-        assert!(clipboard.offer(formats(&[(mime_type, b"x")])).is_err());
+        assert!(clipboard
+            .offer(formats(&[(mime_type, b"x")]), None)
+            .is_err());
     }
-    assert!(open(&compositor).offer(Vec::new()).is_err());
+    assert!(open(&compositor).offer(Vec::new(), None).is_err());
     let read = open(&compositor).read(LIMIT, soon()).unwrap();
     assert_eq!(read, formats(&[("text/plain", b"old")]));
 }

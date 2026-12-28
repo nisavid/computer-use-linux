@@ -5,9 +5,10 @@
 //! `read_pipe_limited`. `poll` replaces that file's separate poll loops, and
 //! the search for the socket is split from the connection.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
     ffi::OsString,
+    fmt,
     fs::File,
     io::{self, Read},
     os::fd::{AsRawFd, OwnedFd},
@@ -103,6 +104,25 @@ pub(super) fn should_retry(error: &io::Error) -> bool {
     )
 }
 
+/// The contents are too large or too slow, but nothing failed.
+#[derive(Debug)]
+pub(super) enum LimitHit {
+    Size,
+    Time,
+}
+
+impl fmt::Display for LimitHit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Size => "the clipboard contents exceed the size limit",
+            Self::Time => "the contents did not arrive in time",
+        })
+    }
+}
+
+impl std::error::Error for LimitHit {}
+
+/// Read until the writer closes the pipe. Fails with [`LimitHit`] at a limit.
 pub(super) fn read_to_end(fd: OwnedFd, limit: usize, deadline: Instant) -> Result<Vec<u8>> {
     let mut file = nonblocking(fd)?;
     let mut out = Vec::new();
@@ -111,9 +131,7 @@ pub(super) fn read_to_end(fd: OwnedFd, limit: usize, deadline: Instant) -> Resul
         match file.read(&mut buffer) {
             Ok(0) => return Ok(out),
             Ok(count) => {
-                if count > limit - out.len() {
-                    bail!("the clipboard contents exceed the size limit");
-                }
+                ensure!(count <= limit - out.len(), LimitHit::Size);
                 out.extend_from_slice(&buffer[..count]);
             }
             Err(error) if should_retry(&error) => {
@@ -121,8 +139,6 @@ pub(super) fn read_to_end(fd: OwnedFd, limit: usize, deadline: Instant) -> Resul
             }
             Err(error) => return Err(error.into()),
         }
-        if Instant::now() >= deadline {
-            bail!("the contents did not arrive in time");
-        }
+        ensure!(Instant::now() < deadline, LimitHit::Time);
     }
 }
