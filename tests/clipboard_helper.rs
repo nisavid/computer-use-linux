@@ -63,14 +63,23 @@ impl Desktop {
         self.helper().start(contents, LIMIT).await.unwrap()
     }
 
-    /// Whether any helper for this desktop runs. Its environment names the socket.
-    fn has_running_helper(&self) -> bool {
+    /// Stop the helper for this desktop as soon as it runs. Then it cannot end by
+    /// itself. Its environment names the socket.
+    async fn stop_helper(&self) -> i32 {
         let socket = self.dir.join("wayland").display().to_string();
-        let mut processes = fs::read_dir("/proc").unwrap().flatten();
-        processes.any(|process| {
-            let environment = fs::read(process.path().join("environ")).unwrap_or_default();
-            String::from_utf8_lossy(&environment).contains(&socket)
-        })
+        loop {
+            let mut processes = fs::read_dir("/proc").unwrap().flatten();
+            let helper = processes.find(|process| {
+                let environment = fs::read(process.path().join("environ")).unwrap_or_default();
+                String::from_utf8_lossy(&environment).contains(&socket)
+            });
+            if let Some(helper) = helper {
+                let pid = helper.file_name().to_str().unwrap().parse().unwrap();
+                signal(pid, libc::SIGSTOP);
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Ask for the mark, and let the helper answer too late. `meanwhile` happens
@@ -304,7 +313,6 @@ async fn a_slow_compositor_after_a_late_answer_loses_nothing() {
         let old = contents(&[("text/plain", b"old"), (MARK, b"secret")], Some(1));
         assert_eq!(desktop.restore(&old).await, RESTORED);
         let helper = compositor.owner();
-        assert!(desktop.has_running_helper());
         let copies = compositor.copies();
 
         // It either answers nothing, or takes long to set the next offer.
@@ -359,27 +367,28 @@ async fn a_helper_that_cannot_offer_again_still_ends_with_its_offer() {
 }
 
 #[tokio::test]
-async fn a_helper_that_is_not_ready_in_time_takes_nothing_over() {
-    let limit = Duration::from_millis(300);
+async fn a_helper_that_is_not_ready_in_time_is_killed_and_takes_nothing_over() {
+    let limit = Duration::from_millis(1500);
     for caller_stops in [false, true] {
         let desktop = Desktop::new(Protocols::Ext);
         let paste = desktop.compositor.mime_types();
         desktop.compositor.freeze();
         let old = contents(&[("text/old", b"old")], None);
-        let started = Instant::now();
         let helper = desktop.helper();
-        if caller_stops {
-            let start = helper.start(&old, LIMIT);
-            assert!(tokio::time::timeout(limit, start).await.is_err());
+        let pid = if caller_stops {
+            let start = tokio::time::timeout(limit, helper.start(&old, LIMIT));
+            let (result, pid) = tokio::join!(start, desktop.stop_helper());
+            assert!(result.is_err());
+            pid
         } else {
-            let error = helper.start(&old, limit).await.unwrap_err();
+            let (result, pid) = tokio::join!(helper.start(&old, limit), desktop.stop_helper());
+            let error = result.unwrap_err();
             assert!(format!("{error:#}").contains("in time"), "{error:#}");
-            // It was killed. By itself it would wait for the compositor longer.
-            assert!(started.elapsed() < limit + Duration::from_millis(600));
-            assert!(!desktop.has_running_helper());
-        }
-        wait_for("the helper runs on", || !desktop.has_running_helper());
-        assert!(started.elapsed() < Duration::from_millis(1500));
+            // It is gone before the caller goes on, not only soon after.
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+            pid
+        };
+        wait_for("the helper was not killed", || has_ended(pid));
         desktop.compositor.thaw();
         sleep(Duration::from_millis(500));
         assert_eq!(desktop.compositor.mime_types(), paste);
