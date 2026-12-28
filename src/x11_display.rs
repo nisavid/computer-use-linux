@@ -206,7 +206,12 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "X server query deadline exceeded"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the display server did not answer in time",
+            )
+        })
 }
 
 fn poll_until(fd: RawFd, mode: PollMode, deadline: Instant) -> io::Result<()> {
@@ -264,7 +269,7 @@ impl Stream for DeadlineStream {
     }
 }
 
-fn connect_unix(path: &str, deadline: Instant) -> io::Result<UnixStream> {
+pub(crate) fn connect_unix(path: &str, deadline: Instant) -> io::Result<UnixStream> {
     remaining(deadline)?;
     // SAFETY: socket returns a new descriptor owned below or -1 on failure.
     let raw = unsafe {
@@ -285,7 +290,7 @@ fn connect_unix(path: &str, deadline: Instant) -> io::Result<UnixStream> {
     if path.len() >= address.sun_path.len() || path.as_bytes().contains(&0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "invalid X11 Unix socket path",
+            "invalid Unix socket path",
         ));
     }
     for (dest, &byte) in address.sun_path.iter_mut().zip(path.as_bytes()) {

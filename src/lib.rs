@@ -5,8 +5,15 @@ mod atspi_transport;
 #[path = "atspi_tree.rs"]
 mod atspi_tree_impl;
 mod cli;
+/// Public only so that tests can use it with the built program.
+#[doc(hidden)]
+pub mod clipboard_helper;
 mod command_runner;
 mod cosmic_helper;
+// So far only the clipboard helper uses it, and not all of it. The KDE paste
+// route will use the rest (#130).
+#[expect(dead_code)]
+mod data_control;
 #[path = "diagnostics.rs"]
 mod diagnostics_impl;
 mod gnome_extension;
