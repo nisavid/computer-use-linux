@@ -101,6 +101,8 @@ struct World {
     /// format. Its pipes are kept open here.
     owner_is_stuck: bool,
     stuck_mime_type: Option<String>,
+    /// Once a client asks for this format, the owner answers nothing any more.
+    blocking_mime_type: Option<String>,
     unanswered: Vec<OwnedFd>,
     /// Which protocols clients have bound.
     bound: Vec<&'static str>,
@@ -226,6 +228,7 @@ impl World {
     /// A client reads the clipboard.
     fn receive(&mut self, mime_type: &str, fd: OwnedFd, dh: &DisplayHandle) {
         self.received.push(mime_type.to_string());
+        self.owner_is_stuck |= self.blocking_mime_type.as_deref() == Some(mime_type);
         if self.owner_is_stuck || self.stuck_mime_type.as_deref() == Some(mime_type) {
             self.unanswered.push(fd);
             return;
@@ -434,6 +437,11 @@ impl FakeCompositor {
 
     pub(super) fn stick_owner_for(&self, mime_type: &str) {
         self.lock().world.stuck_mime_type = Some(mime_type.to_string());
+    }
+
+    /// GTK 3 does this for SAVE_TARGETS.
+    pub(super) fn block_owner_at(&self, mime_type: &str) {
+        self.lock().world.blocking_mime_type = Some(mime_type.to_string());
     }
 
     /// Stop answering clients.

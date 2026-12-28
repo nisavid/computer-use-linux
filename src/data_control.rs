@@ -4,9 +4,10 @@
 //!
 //! This module knows formats and bytes. A mark for a particular clipboard manager
 //! is one more [`Format`] that the caller adds, and a [`Guard`] ties the other
-//! formats to it. Of the formats' meanings it only knows that one image can be
-//! offered in many encodings, and that KWin refuses [`ONLY_REPLACE_EMPTY`]. It
-//! leaves the primary selection (middle-click paste) alone.
+//! formats to it. Of the formats' meanings it only knows which ones can be left
+//! out beside a [`PNG`], and which are no content: [`X11_PROTOCOL_NAMES`] and
+//! [`ONLY_REPLACE_EMPTY`]. It leaves the primary selection (middle-click paste)
+//! alone.
 
 mod io;
 mod protocol;
@@ -40,8 +41,47 @@ use wayland_client::{
 const MAX_FORMATS: usize = 64;
 const MAX_MIME_TYPE_BYTES: usize = 1024;
 
-/// The image encoding to keep if a limit does not allow all of them.
+/// The image encoding that makes others unnecessary.
 const PNG: &str = "image/png";
+
+/// Images that are more than another encoding of the [`PNG`] beside them, such as
+/// a drawing or an animation.
+const MORE_THAN_PNG: [&str; 8] = [
+    "image/svg+xml",
+    "image/svg+xml-compressed",
+    "image/x-inkscape-svg",
+    "image/gif",
+    "image/x-emf",
+    "image/x-wmf",
+    "image/emf",
+    "image/wmf",
+];
+
+/// What to keep beside a [`PNG`] if the limits allow it, the most useful first.
+/// Qt's own format is mostly the same PNG again.
+const OPTIONAL_BESIDE_PNG: [&str; 4] = [
+    "application/x-qt-image",
+    "image/x-xcf",
+    "image/bmp",
+    "image/jpeg",
+];
+
+/// Images whose names do not say so.
+const ICONS: [&str; 2] = ["application/ico", "text/ico"];
+
+/// What X11 clients ask the owner of a selection, next to its formats. Some
+/// programs offer these names on Wayland, too. GTK 3 never finishes the answer to
+/// SAVE_TARGETS, and then answers no other request until the next copy. DELETE
+/// would ask the owner to delete what is selected.
+const X11_PROTOCOL_NAMES: [&str; 7] = [
+    "SAVE_TARGETS",
+    "TARGETS",
+    "MULTIPLE",
+    "TIMESTAMP",
+    "DELETE",
+    "INSERT_SELECTION",
+    "INSERT_PROPERTY",
+];
 
 /// Klipper adds this to what it puts on a clipboard that lost its owner. It tells
 /// KWin to refuse those contents while the clipboard holds anything. So it is not
@@ -87,9 +127,38 @@ fn is_usable(mime_type: &str) -> bool {
     (1..=MAX_MIME_TYPE_BYTES).contains(&mime_type.len()) && !mime_type.contains('\0')
 }
 
-/// An encoding of an image that can also be had as [`PNG`].
-fn is_other_image(mime_type: &str) -> bool {
-    mime_type.starts_with("image/") && mime_type != PNG
+/// Whether this name is no part of what was copied.
+fn is_no_content(mime_type: &str) -> bool {
+    mime_type == ONLY_REPLACE_EMPTY || X11_PROTOCOL_NAMES.contains(&mime_type)
+}
+
+/// What a read does with a format, in the order in which it reads them. The last
+/// two only apply if there is a [`PNG`] that is not empty.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Required,
+    Png,
+    MoreThanPng,
+    /// The position in [`OPTIONAL_BESIDE_PNG`].
+    Optional(usize),
+    LeftOut,
+}
+
+impl Priority {
+    fn beside_png(mime_type: &str) -> Self {
+        let mut optional = OPTIONAL_BESIDE_PNG.iter();
+        if let Some(position) = optional.position(|name| *name == mime_type) {
+            Self::Optional(position)
+        } else if mime_type == PNG {
+            Self::Png
+        } else if MORE_THAN_PNG.contains(&mime_type) {
+            Self::MoreThanPng
+        } else if mime_type.starts_with("image/") || ICONS.contains(&mime_type) {
+            Self::LeftOut
+        } else {
+            Self::Required
+        }
+    }
 }
 
 /// Ties the formats of an offer to one of them, the mark. A clipboard manager
@@ -178,7 +247,8 @@ enum Taken {
     Refused,
 }
 
-/// The names of an offer's formats, each once.
+/// The names of an offer's formats, each once and without those that are no
+/// content.
 #[derive(Default)]
 struct MimeTypes {
     names: Vec<String>,
@@ -188,7 +258,7 @@ struct MimeTypes {
 
 impl MimeTypes {
     fn add(&mut self, mime_type: String) {
-        if mime_type == ONLY_REPLACE_EMPTY || self.names.contains(&mime_type) {
+        if is_no_content(&mime_type) || self.names.contains(&mime_type) {
             return;
         }
         if self.names.len() < MAX_FORMATS {
@@ -360,10 +430,10 @@ impl Clipboard {
     /// reads the new contents instead.
     ///
     /// It fails if the contents exceed `max_bytes` or do not arrive in time, with
-    /// one exception. A desktop can offer one image in many encodings, some of
-    /// them uncompressed. So this reads [`PNG`] and everything that is not an
-    /// image first. If it has a PNG, it leaves out the other encodings that no
-    /// longer fit.
+    /// one exception. A desktop can offer one image in dozens of encodings, which
+    /// its owner makes on request, and that can take a minute. So if there is a
+    /// [`PNG`] that is not empty, this does not ask for most of the others. It
+    /// reads [`OPTIONAL_BESIDE_PNG`] last, and leaves out what no longer fits.
     pub(crate) fn read(&mut self, max_bytes: usize, deadline: Instant) -> Result<Vec<Format>> {
         loop {
             self.roundtrip(deadline)?;
@@ -395,28 +465,37 @@ impl Clipboard {
             names.iter().all(|name| is_usable(name)),
             "the clipboard offers an unusable MIME type"
         );
-        let optional = |name: &str| is_other_image(name) && names.iter().any(|name| name == PNG);
+        let has_png = names.iter().any(|name| name == PNG);
+        let priority = |name: &str| match has_png {
+            true => Priority::beside_png(name),
+            false => Priority::Required,
+        };
+        let mut order: Vec<_> = names.iter().map(|name| priority(name)).zip(0..).collect();
+        order.sort();
         // Leaves time to check that the clipboard has not changed.
         let optional_deadline =
             deadline - deadline.saturating_duration_since(Instant::now()) / OPTIONAL_READ_RESERVE;
-        let (last, first): (Vec<_>, Vec<_>) = names
-            .iter()
-            .enumerate()
-            .partition(|(_, name)| optional(name));
         let mut left = max_bytes;
         let mut contents = vec![None; names.len()];
-        for (index, name) in first.into_iter().chain(last) {
-            let deadline = if optional(name) {
+        let mut has_picture = false;
+        for (priority, index) in order {
+            let name: &String = &names[index];
+            let optional = has_picture && priority > Priority::MoreThanPng;
+            if optional && priority == Priority::LeftOut {
+                break;
+            }
+            let deadline = if optional {
                 optional_deadline
             } else {
                 deadline
             };
             match self.read_format(offer, name, left, deadline) {
                 Ok(bytes) => {
+                    has_picture |= priority == Priority::Png && !bytes.is_empty();
                     left -= bytes.len();
                     contents[index] = Some(bytes);
                 }
-                Err(error) if optional(name) && error.is::<io::LimitHit>() => break,
+                Err(error) if optional && error.is::<io::LimitHit>() => break,
                 Err(error) => {
                     return Err(error)
                         .with_context(|| format!("failed to read the clipboard as {name}"))

@@ -261,14 +261,20 @@ The fork carries these runtime behavior changes:
 - `src/data_control.rs`: reads the Wayland clipboard in every format, and offers
   formats and reports when each is requested, delivered, or replaced. An offer
   can hold formats back until they are released, and give them out no more once
-  the answer to a request for one of them, the mark, was late. If a limit is hit,
-  a read leaves out image encodings only where it has a PNG, and otherwise
-  fails. So far only `src/clipboard_helper.rs` uses the module; the KDE paste
-  route will (#130). Its one
-  KDE-specific behavior: a read leaves out `application/x-kde-onlyReplaceEmpty`,
-  which Klipper adds when it refills an empty clipboard, because KWin refuses
-  such contents while the clipboard holds anything. An offer that the compositor
-  refuses is reported as an error, not as set.
+  the answer to a request for one of them, the mark, was late. A read fails if a
+  format does not arrive within the limits. The exception is a picture with a
+  PNG that is not empty: a desktop can offer dozens of encodings of it, too much
+  to read. So `image/png`, vector images, GIF, and everything that is not an
+  image are required, `application/x-qt-image`, `image/x-xcf`, `image/bmp`, and
+  `image/jpeg` follow if they fit, and other encodings are not requested. So far
+  only `src/clipboard_helper.rs` uses the module; the KDE paste route will
+  (#130). A read never requests the X11 protocol names that some programs offer,
+  such as `SAVE_TARGETS`: GTK 3, which Firefox and GIMP use, never finishes the
+  answer to that one, and answers nothing else until the next copy. It also
+  leaves out `application/x-kde-onlyReplaceEmpty`, which Klipper adds when it
+  refills an empty clipboard, because KWin refuses such contents while the
+  clipboard holds anything. An offer that the compositor refuses is reported as
+  an error, not as set.
   `src/data_control/io.rs` adapts helpers from upstream v0.7.77's
   `src/niri_clipboard.rs`. The tests run against
   `src/data_control/fake_compositor.rs`, which needs the development dependency

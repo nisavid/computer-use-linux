@@ -167,57 +167,191 @@ fn a_note_for_the_compositor_is_not_read() {
     }
 }
 
-const PNG_FIRST: &[(&str, &[u8])] = &[
-    ("image/bmp", b"bitmap"),
-    ("image/png", b"png"),
-    ("image/tiff", b"tiff"),
-    ("text/html", b"<img>"),
+/// These are requests to the X11 owner of a selection, not formats of it.
+#[test]
+fn x11_protocol_names_are_never_requested() {
+    let names = [
+        "SAVE_TARGETS",
+        "TARGETS",
+        "MULTIPLE",
+        "TIMESTAMP",
+        "DELETE",
+        "INSERT_SELECTION",
+        "INSERT_PROPERTY",
+    ];
+    let text: &[(&str, &[u8])] = &[("text/html", b"<b>x</b>"), ("text/plain", b"x")];
+    let picture: &[(&str, &[u8])] = &[("image/png", b"png"), ("image/jpeg", b"jpeg")];
+    for protocols in EACH {
+        for contents in [text, picture] {
+            for name in names {
+                let compositor = FakeCompositor::start(protocols);
+                compositor.block_owner_at(name);
+                let offered = [&[(name, b"".as_slice())], contents].concat();
+                compositor.copy(copied(&offered));
+                let read = open(&compositor).read(LIMIT, soon()).unwrap();
+                assert_eq!(read, formats(contents), "{name}");
+                assert_eq!(compositor.received().len(), contents.len(), "{name}");
+            }
+        }
+        // They do not count, and without anything else there is nothing to save.
+        let compositor = FakeCompositor::start(protocols);
+        let mut clipboard = open(&compositor);
+        let many = (0..MAX_FORMATS).map(|n| format!("x-example/{n}"));
+        let many = many.chain(names.map(String::from));
+        compositor.copy(many.map(|name| (name, Vec::new())).collect());
+        assert_eq!(clipboard.read(LIMIT, soon()).unwrap().len(), MAX_FORMATS);
+        compositor.copy(copied(&names.map(|name| (name, b"".as_slice()))));
+        assert_eq!(clipboard.read(LIMIT, soon()).unwrap(), []);
+        // Only these exact names are special.
+        let others: &[(&str, &[u8])] = &[("save_targets", b"a"), ("DELETED", b"b")];
+        compositor.copy(copied(others));
+        assert_eq!(clipboard.read(LIMIT, soon()).unwrap(), formats(others));
+    }
+}
+
+/// The formats of a picture, with a size of one byte each. The number says when
+/// it is read. Without one, it is not requested.
+const PICTURE: &[(&str, Option<usize>)] = &[
+    ("image/jpeg", Some(15)),
+    ("image/bmp", Some(14)),
+    ("image/x-xcf", Some(13)),
+    ("application/x-qt-image", Some(12)),
+    ("image/avif", None),
+    ("image/tiff", None),
+    ("image/x-example", None),
+    ("application/ico", None),
+    ("text/ico", None),
+    ("image/svg+xml", Some(4)),
+    ("image/svg+xml-compressed", Some(5)),
+    ("image/x-inkscape-svg", Some(6)),
+    ("image/gif", Some(7)),
+    ("image/x-emf", Some(8)),
+    ("image/x-wmf", Some(9)),
+    ("image/emf", Some(10)),
+    ("image/wmf", Some(11)),
+    ("image/png", Some(3)),
+    ("text/html", Some(0)),
+    ("x-example/a", Some(1)),
+    ("application/x-kolourpaint", Some(2)),
 ];
 
+fn picture() -> Vec<(String, Vec<u8>)> {
+    let names = PICTURE.iter().map(|(name, _)| name.to_string());
+    names.map(|name| (name, b"1".into())).collect()
+}
+
+/// The names in `PICTURE` that are read among the first `count`.
+fn first_read(count: usize) -> Vec<&'static str> {
+    let names = PICTURE.iter().copied();
+    let first = names.filter(|(_, turn)| turn.is_some_and(|turn| turn < count));
+    first.map(|(name, _)| name).collect()
+}
+
+fn names(formats: &[Format]) -> Vec<&str> {
+    let names = formats.iter().map(|format| format.mime_type.as_str());
+    names.collect()
+}
+
+const ALL_READ: usize = 16;
+const REQUIRED: usize = 12;
+
 #[test]
-fn other_image_encodings_are_read_last() {
+fn beside_a_png_other_encodings_are_read_last_or_not_at_all() {
     let compositor = FakeCompositor::start(Protocols::Ext);
-    compositor.copy(copied(PNG_FIRST));
+    compositor.copy(picture());
     let read = open(&compositor).read(LIMIT, soon()).unwrap();
-    assert_eq!(read, formats(PNG_FIRST));
-    assert_eq!(
-        compositor.received(),
-        ["image/png", "text/html", "image/bmp", "image/tiff"]
-    );
+    // What is kept has the offered order.
+    assert_eq!(names(&read), first_read(ALL_READ));
+    let mut in_turn = PICTURE.to_vec();
+    in_turn.retain(|(_, turn)| turn.is_some());
+    in_turn.sort_by_key(|(_, turn)| *turn);
+    let in_turn: Vec<_> = in_turn.iter().map(|(name, _)| *name).collect();
+    assert_eq!(compositor.received(), in_turn);
 }
 
 #[test]
-fn other_image_encodings_are_dropped_at_a_limit() {
+fn beside_a_png_only_other_encodings_are_dropped_at_a_limit() {
     let compositor = FakeCompositor::start(Protocols::Ext);
-    compositor.copy(copied(PNG_FIRST));
+    compositor.copy(picture());
     let mut clipboard = open(&compositor);
-    // "png", "<img>", and "bitmap" are 14 bytes, and "tiff" 4 more.
-    let kept = |indexes: &[usize]| {
-        let kept: Vec<_> = indexes.iter().map(|&index| PNG_FIRST[index]).collect();
-        formats(&kept)
-    };
-    assert_eq!(clipboard.read(18, soon()).unwrap(), kept(&[0, 1, 2, 3]));
-    assert_eq!(clipboard.read(17, soon()).unwrap(), kept(&[0, 1, 3]));
-    assert_eq!(clipboard.read(8, soon()).unwrap(), kept(&[1, 3]));
-    // The others are not optional.
-    assert!(clipboard.read(7, soon()).is_err());
+    for count in REQUIRED..=ALL_READ {
+        let read = clipboard.read(count, soon()).unwrap();
+        assert_eq!(names(&read), first_read(count));
+    }
+    assert!(clipboard.read(REQUIRED - 1, soon()).is_err());
 
     compositor.stick_owner_for("image/bmp");
     let started = Instant::now();
     let read = clipboard.read(LIMIT, started + 4 * SHORT).unwrap();
-    assert_eq!(read, kept(&[1, 3]));
+    assert_eq!(names(&read), first_read(ALL_READ - 2));
     assert!(started.elapsed() <= 4 * SHORT);
-    compositor.stick_owner_for("text/html");
-    assert!(clipboard.read(LIMIT, Instant::now() + SHORT).is_err());
+}
+
+/// Dropping one of these would lose content.
+#[test]
+fn a_required_format_that_does_not_arrive_is_named() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.copy(picture());
+    let mut clipboard = open(&compositor);
+    for name in first_read(REQUIRED) {
+        compositor.stick_owner_for(name);
+        let error = clipboard.read(LIMIT, Instant::now() + SHORT).unwrap_err();
+        assert!(error.to_string().ends_with(&format!(" {name}")), "{error}");
+    }
 }
 
 #[test]
-fn image_encodings_are_not_dropped_without_a_png() {
+fn a_vector_image_beside_a_png_that_is_too_large_is_not_dropped() {
+    let image = image();
+    let fits = image.len();
+    for (svg, png, too_large) in [
+        (&b"<svg/>"[..], &image[..], "image/svg+xml"),
+        (&image, b"png", "image/svg+xml"),
+        (b"<svg/>", &[&image[..], b"1"].concat(), "image/png"),
+    ] {
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        compositor.copy(copied(&[("image/svg+xml", svg), ("image/png", png)]));
+        let error = open(&compositor).read(fits, soon()).unwrap_err();
+        assert!(error.to_string().ends_with(too_large), "{error}");
+        assert!(format!("{error:#}").contains("size limit"), "{error:#}");
+    }
+}
+
+#[test]
+fn without_a_png_that_holds_anything_every_format_is_required() {
+    for with_empty_png in [false, true] {
+        let mut contents = picture();
+        let png = contents.iter().position(|(name, _)| name == "image/png");
+        if with_empty_png {
+            contents[png.unwrap()].1.clear();
+        } else {
+            contents.remove(png.unwrap());
+        }
+        let size = contents.iter().map(|(_, bytes)| bytes.len()).sum();
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        compositor.copy(contents.clone());
+        let mut clipboard = open(&compositor);
+        let read = clipboard.read(size, soon()).unwrap();
+        let read = read
+            .into_iter()
+            .map(|format| (format.mime_type, format.bytes));
+        assert_eq!(read.collect::<Vec<_>>(), contents);
+        assert!(clipboard.read(size - 1, soon()).is_err());
+        compositor.stick_owner_for("image/avif");
+        assert!(clipboard.read(LIMIT, Instant::now() + SHORT).is_err());
+    }
+}
+
+/// GIMP does this.
+#[test]
+fn a_repeated_name_beside_a_png_is_read_once() {
+    let contents: &[(&str, &[u8])] = &[("image/bmp", b"bitmap"), ("image/png", b"png")];
+    let ico: (&str, &[u8]) = ("text/ico", b"icon");
     let compositor = FakeCompositor::start(Protocols::Ext);
-    compositor.copy(copied(&[("image/bmp", b"bitmap"), ("text/html", b"<img>")]));
-    let mut clipboard = open(&compositor);
-    assert!(clipboard.read(10, soon()).is_err());
-    assert_eq!(clipboard.read(11, soon()).unwrap().len(), 2);
+    compositor.copy(copied(&[contents, &[ico, ico], contents].concat()));
+    let read = open(&compositor).read(9, soon()).unwrap();
+    assert_eq!(read, formats(contents));
+    assert_eq!(compositor.received(), ["image/png", "image/bmp"]);
 }
 
 #[test]
