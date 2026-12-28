@@ -32,13 +32,13 @@ async fn type_text_with_keysyms(
         Err(error) => Err(error),
     }
 }
-const SESSION: &str = "/org/freedesktop/portal/desktop/session/test/session";
-struct TestBus {
+pub(super) const SESSION: &str = "/org/freedesktop/portal/desktop/session/test/session";
+pub(super) struct TestBus {
     child: Child,
     address: String,
 }
 impl TestBus {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let mut child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
@@ -61,7 +61,12 @@ impl TestBus {
             address: address.trim().to_owned(),
         }
     }
-    async fn connect(&self) -> Connection {
+    /// Stop the bus with `SIGSTOP`, or let it go on with `SIGCONT`.
+    pub(super) fn signal(&self, signal: i32) {
+        let pid = i32::try_from(self.child.id()).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+    pub(super) async fn connect(&self) -> Connection {
         zbus::connection::Builder::address(self.address.as_str())
             .method_timeout(Duration::from_secs(3))
             .build()
@@ -171,7 +176,7 @@ impl Drop for Portal {
         self.task.abort();
     }
 }
-fn keyboard(connection: &PortalConnection) -> PortalKeyboardSession {
+pub(super) fn keyboard(connection: &PortalConnection) -> PortalKeyboardSession {
     PortalKeyboardSession {
         connection: connection.clone(),
         session_handle: OwnedObjectPath::try_from(SESSION).unwrap(),
@@ -191,7 +196,7 @@ pub(crate) async fn busy_keyboard() -> (impl Sized, PortalKeyboardSession) {
     let input = Arc::clone(&session.input_lock).lock_owned().await;
     ((input, portal, bus), session)
 }
-fn pointer(connection: &PortalConnection) -> PortalPointerSession {
+pub(super) fn pointer(connection: &PortalConnection) -> PortalPointerSession {
     PortalPointerSession {
         connection: connection.clone(),
         session_handle: OwnedObjectPath::try_from(SESSION).unwrap(),
@@ -202,7 +207,7 @@ fn pointer(connection: &PortalConnection) -> PortalPointerSession {
         unreleased: Arc::default(),
     }
 }
-async fn wait_until(mut condition: impl FnMut() -> bool) {
+pub(super) async fn wait_until(mut condition: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(3), async {
         while !condition() {
             tokio::task::yield_now().await;
@@ -249,6 +254,7 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
             &keyboard,
             &[PortalKey::Keycode(29)],
             PortalKey::Keycode(30),
+            false,
             permit(),
             || {},
         )
@@ -269,9 +275,9 @@ async fn portal_owner_change_revokes_cached_input_and_pins_in_flight_calls() {
             .await
             .unwrap();
         wait_until(|| !cached_keyboard.is_valid() && !cached_pointer.is_valid()).await;
-        assert!(type_text_with_keysyms(&cached_keyboard, &[98], || true)
+        assert!(!type_text_with_keysyms(&cached_keyboard, &[98], || true)
             .await
-            .is_err());
+            .unwrap());
         assert!(
             scroll(&cached_pointer, None, ScrollDirection::Down, 1, permit())
                 .await
@@ -325,9 +331,9 @@ async fn portal_owner_live_check_rejects_takeover_before_monitor_runs() {
         .await
         .unwrap();
     assert!(session.is_valid());
-    assert!(type_text_with_keysyms(&session, &[97], || true)
+    assert!(!type_text_with_keysyms(&session, &[97], || true)
         .await
-        .is_err());
+        .unwrap());
     assert!(!session.is_valid());
     assert!(replacement.calls().is_empty());
 }
@@ -354,9 +360,9 @@ async fn portal_owner_release_and_reacquire_never_revives_a_session() {
         .unwrap();
     wait_until(|| !session.is_valid()).await;
     assert!(connection.ensure_current().await.is_err());
-    assert!(type_text_with_keysyms(&session, &[97], || true)
+    assert!(!type_text_with_keysyms(&session, &[97], || true)
         .await
-        .is_err());
+        .unwrap());
     assert!(original.calls().is_empty());
     let fresh = PortalConnection::new(bus.connect().await).await.unwrap();
     assert!(type_text_with_keysyms(&keyboard(&fresh), &[97], || true)
@@ -478,14 +484,13 @@ async fn portal_owner_cleanup_guards_keep_the_original_destination() {
             Arc::clone(&keyboard.input_lock).lock_owned().await,
             scope(),
         );
-        keys.push(PortalKey::Keysym(97));
-        keys.push(PortalKey::Keycode(29));
+        keys.held = vec![PortalKey::Keysym(97), PortalKey::Keycode(29)];
         let mut button = PointerReleaseGuard::new(
             &pointer,
             Arc::clone(&pointer.input_lock).lock_owned().await,
             scope(),
         );
-        button.arm(BTN_LEFT);
+        button.button = Some(BTN_LEFT);
         let cleanup =
             PortalSessionCleanup::new(connection.clone(), keyboard.session_handle.clone());
         original

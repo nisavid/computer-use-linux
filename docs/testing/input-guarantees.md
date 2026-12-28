@@ -60,16 +60,36 @@ The scenarios that cover the fork's literal-input guarantees are:
 - `gnome-late-chord`: a chord whose modifier the portal acknowledges only after
   the call's deadline presses no further key and releases the modifier. It
   takes about a minute.
+- `slow-paste`: the portal answers each key a second late. The text lands once, V
+  is released before it can repeat, and the result is an error.
+- `frozen-paste`: the portal answers no key. Only Control is pressed, its release
+  is sent, and the result warns that a key may still be held down.
+- `slow-klipper-paste`: Klipper takes 0.35 seconds to answer each read. The check
+  before Control allows that; the one after it does not. V is not pressed, Control
+  is released, the result says that the text was not pasted, and the previous
+  clipboard is restored.
+- `ended-paste`: sharing ended before the paste. The first key is refused, and the
+  paste fails without that warning.
+- `backend-frozen` and `backend-freezes`: KDE's portal backend does not answer the
+  server's question before the first key, or the one after the last release, while
+  the portal answers every key. The first paste is refused with no key sent. The
+  second one fails with the warning. In `paste`, the backend answers both. In the
+  KDE scenarios not named here or next, no KDE backend runs, as when another one
+  serves the portal.
+- `backend-restarts`: that backend restarts between two pastes. The portal still
+  accepts keys for the first session and drops them. The second paste uses a new
+  session and lands.
+- `gnome-slow-type`: the portal answers the first typed character a second late.
+  The error says that all of the text was sent and to inspect before retrying.
 - `held-paste`, `gnome-held-chord`, and `gnome-held-drag`: a KDE paste, a key
   chord, and a drag fail with a key or button held, and the portal refuses
   both the release and the session close. The result and stderr each warn once
   that a key or button may still be held down. In `closed-paste`,
-  `gnome-closed-chord`, and `gnome-closed-drag` the close works, and neither
-  warns.
+  `gnome-closed-chord`, and `gnome-closed-drag` the close works but, as on KDE
+  while another portal session is open, releases nothing, so both warn too.
 - `release-delayed`: clipboard restoration waits for the paste chord's
-  release task to end; here the task's 1-second key-release bound leaves
-  Control's release unsent, and the fake portal's session close releases
-  Control before restoration.
+  release task to end. Here V's release is answered after 1.7 seconds. Control's
+  release is sent before that, and the result warns.
 - `targeted-copy-before-paste`: another application copies while the server checks
   the target's focus, after the clipboard write. The paste is refused with no key
   sent, and the newer copy stays on the clipboard.

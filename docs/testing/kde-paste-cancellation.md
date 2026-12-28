@@ -24,7 +24,9 @@ creates a fresh evidence directory.
 - `cancel-dispatched` accepts the first Control keysym press and holds its
   reply. The client queues Escape while that reply remains held.
 - `paste-reply-timeout` applies the V press to the synthetic field and
-  withholds its reply. The service continues to answer key releases.
+  withholds its reply. The service continues to answer key releases. V's release
+  comes twice in every case that delays or withholds the reply to its press,
+  because the first one, sent after 200 milliseconds, may have overtaken the press.
 - `clipboard-changed` replaces the clipboard with external text when the V
   key is released, before restoration.
 - `read-error` fails the initial clipboard read.
@@ -44,7 +46,7 @@ creates a fresh evidence directory.
   the paste chord. `exit-eof-late-sigterm` slows the restoration and sends
   SIGTERM at least 5.3 seconds after closing stdin, when only cleanup is still
   running. `exit-second-signal` sends SIGTERM twice, the first while the portal
-  withholds the reply to the V press. The server then releases the keys about a
+  withholds the reply to the V press. The server then releases Control about a
   second later, before its own 3-second limit on the reply. That release shows
   that it handled the first signal, and only then does the fixture send the
   second, because two pending SIGTERMs would count as one. In
@@ -55,11 +57,11 @@ creates a fresh evidence directory.
   `exit-second-signal` also run with the suffix `-closed-stderr`, where the
   server's stderr is a pipe whose read end is closed.
 - `key-reply-withheld` never answers the press of a `press_key` call and closes
-  stdin while the call waits.
+  stdin once the key was released, while the call still waits for that reply.
 - `late-refused` answers `Start` so late that a paste could not settle before
   the 60-second deadline. `late-sent` answers it a little earlier and delays
   each key reply by 2.7 seconds. The first reply then arrives after the latest
-  time at which a paste may start, and the deadline passes while both keys are
+  time at which a paste may start, and the deadline passes while Control is
   held. These two take over a minute each.
 
 Use a fresh private evidence directory. Set `CANDIDATE_BINARY` to the
@@ -173,9 +175,11 @@ keyboard notifications, and an unchanged field before the follow-up Escape.
 Exit `1` with `empty_text_reached_input_route` names the events that the
 request caused.
 
-For `late-sent`, exit `0` requires the whole chord, a successful result, and the
-synthetic paste. Exit `1` with `started_paste_cut` lists the keys and the result
-of a paste that was cut after its first key.
+For `late-sent`, exit `0` requires the whole chord, a V that is down for less than
+KDE's default repeat delay, the synthetic paste, and an error that says that a key
+was answered late. Exit `1` with `started_paste_cut` lists the keys and the result
+of a paste that was cut after its first key. Exit `1` with
+`late_paste_reported_as_plain_success` prints a result without that error.
 
 For the control, `cancel-dispatched`, `paste-reply-timeout`, `late-sent`, and
 the exit cases that restore the clipboard, exit `0` also requires exactly one
@@ -185,12 +189,12 @@ refusal case: it requires no keys and an immediate restoration.
 
 The exit cases require one released chord, the synthetic paste, the expected
 exit status, and no clipboard text on stderr. `exit-second-signal` also requires
-the key release within 2.5 seconds of the V press. It and `exit-restore-fails`
+Control's release within 2.5 seconds of the V press. It and `exit-restore-fails`
 require the prepared text to stay on the clipboard and one stderr line that says
 so. The latter also requires a single restore attempt. The
 `-closed-stderr` variants require the same, apart from the line itself.
 
-For `key-reply-withheld`, exit `0` requires the key's release, exit status 0,
+For `key-reply-withheld`, exit `0` requires the key's two releases, exit status 0,
 and a response that says once that input may be partial. Exit `1` with
 `stopped_key_omitted_partial_input` prints the message.
 
@@ -208,6 +212,8 @@ a successor.
 
 The fake services do not expose an observable wait at the inner portal
 input lock or control the private bus daemon's portal-owner lookup reply.
+No KDE portal backend runs here, so the server does not ask one whether it
+handled the keys; `scripts/paste_backend_test.py` covers that.
 The portal Start controls cover session setup. The prepared-write and
 first-key controls cover the corresponding transport replies. The inner
 waits and native KDE behavior require separate evidence.

@@ -69,11 +69,27 @@ const SINKS: &[Sink] = &[
     (
         "notify_keyboard_",
         &[
-            ("src/remote_desktop.rs::type_text_with_keysyms", Gated),
-            ("src/remote_desktop.rs::send_key_chord", Gated),
+            ("src/remote_desktop.rs::send", Gated),
+            ("src/remote_desktop.rs::tap", Gated),
             ("src/remote_desktop.rs::notify_keyboard_key", Gated),
             // Releases held keys.
             ("src/remote_desktop.rs::drop", Cleanup),
+        ],
+    ),
+    // A modifier or a pointer button.
+    (
+        "release_guard.press(",
+        &[
+            ("src/remote_desktop.rs::click_at", Gated),
+            ("src/remote_desktop.rs::drag_between", Gated),
+            ("src/remote_desktop.rs::send_key_chord", Gated),
+        ],
+    ),
+    (
+        "release_guard.tap(",
+        &[
+            ("src/remote_desktop.rs::type_keysyms", Gated),
+            ("src/remote_desktop.rs::send_key_chord", Gated),
         ],
     ),
     (
@@ -103,10 +119,12 @@ const SINKS: &[Sink] = &[
     (
         "notify_pointer_",
         &[
-            ("src/remote_desktop.rs::click", Gated),
-            ("src/remote_desktop.rs::scroll", Gated),
+            ("src/remote_desktop.rs::click_at", Gated),
+            ("src/remote_desktop.rs::scroll_at", Gated),
             ("src/remote_desktop.rs::drag_between", Gated),
-            // Releases a held button.
+            ("src/remote_desktop.rs::press", Gated),
+            // These release a held button.
+            ("src/remote_desktop.rs::release", Cleanup),
             ("src/remote_desktop.rs::drop", Cleanup),
         ],
     ),
@@ -121,6 +139,8 @@ const SINKS: &[Sink] = &[
         ],
     ),
     ("scroll(", &[("src/server.rs::scroll_in_scope", Gated)]),
+    ("click_at(", &[("src/remote_desktop.rs::click", Gated)]),
+    ("scroll_at(", &[("src/remote_desktop.rs::scroll", Gated)]),
     (
         "drag(",
         &[

@@ -41,6 +41,9 @@ XK_V = 0x76
 DVORAK_CODES = {1: 0xFF1B, 29: XK_CONTROL_L, 42: 0xFFE1, 47: 0x6B, 110: 0xFF63}
 PASTE_KEYS = [["sym", XK_CONTROL_L, 1], ["sym", XK_V, 1], ["sym", XK_V, 0], ["sym", XK_CONTROL_L, 0]]
 ESCAPE_KEYS = [["code", 1, 1], ["code", 1, 0]]
+# A portal that does not answer V's press in time gets V's release twice, because
+# the first one may have overtaken the press.
+SLOW_PASTE_KEYS = PASTE_KEYS[:3] + PASTE_KEYS[2:]
 RAW_COMMANDS = {"xdotool", "ydotool", "wtype"}
 SHIMS = RAW_COMMANDS | {"systemctl", "gdbus", "busctl", "ibus"}
 START_CASES = {"cancel-start-success", "cancel-start-denied"}
@@ -61,8 +64,8 @@ START_HANGS_EOF = "start-hangs-eof"
 # case makes cleanup outlast that and sends SIGTERM in between.
 EXIT_EOF_LATE_SIGTERM = "exit-eof-late-sigterm"
 # In this case the portal never answers the V press. The server gives up on it
-# after 3 seconds, but releases the keys about 1 second after a signal. A release
-# within this time of the press therefore shows that it handled the first signal.
+# after 3 seconds, but about 1 second after a signal, and then releases Control. That
+# release within this time of the press therefore shows that it handled the signal.
 SECOND_SIGNAL = "exit-second-signal"
 ACKNOWLEDGED_SECONDS = 2.5
 EXIT_CASES = {
@@ -90,11 +93,14 @@ SLOW_CLIPBOARD_MS = {SLOW_CLEANUP_READ: (2200, 1500), EXIT_EOF_LATE_SIGTERM: (19
 # little time left is refused: the latest start for a short text is 55.5 seconds.
 # One that just fits is finished: over a slow portal, it gets its first key's
 # reply after the latest start, and the deadline passes in the middle of its keys.
+# The times count from the call.
 LATE_REFUSED = "late-refused"
 LATE_SENT = "late-sent"
-LATE_START_MS = {LATE_REFUSED: 56_500, LATE_SENT: 54_900}
+LATE_START_MS = {LATE_REFUSED: 56_500, LATE_SENT: 54_700}
 LATEST_START_SECONDS = 55.5
 SLOW_KEY_MS = 2700
+# A key that is down for less than this does not repeat on KDE by default.
+REPEAT_DELAY_SECONDS = 0.6
 CALL_SECONDS = 60
 # The shortest time between the last key release and the clipboard restore.
 SETTLE_SECONDS = 1.5
@@ -264,7 +270,8 @@ class Portal(dbus.service.Object):
         results = {} if code else {"devices": dbus.UInt32(1, variant_level=1)}
         if self.state.mode in LATE_START_MS and self.state.starts == 1:
             hold = True
-            GLib.timeout_add(LATE_START_MS[self.state.mode], self.state.release_barrier)
+            elapsed = time.monotonic() - call_time(self.state.output)
+            GLib.timeout_add(LATE_START_MS[self.state.mode] - int(elapsed * 1000), self.state.release_barrier)
         elif self.state.mode in (START_HANGS, START_HANGS_EOF) and self.state.starts == 1:
             hold = True
         return self.respond(sender, options, results, start_code=code, hold=hold)
@@ -317,21 +324,22 @@ class Klipper(dbus.service.Object):
     def getClipboardContents(self, reply, error):
         self.state.record("clipboard_read", value=self.state.clipboard)
         value = self.state.clipboard
+        # The server also reads right before Control and right before V.
+        cleaning = PASTE_KEYS[2] in self.state.keys
         if self.state.mode == "read-error" or (
-            self.state.mode == "exit-restore-fails" and self.state.keys
+            self.state.mode == "exit-restore-fails" and cleaning
         ):
             error(dbus.exceptions.DBusException(
                 "fixture read failure", name="org.computeruse.Fixture.ReadFailed",
             ))
             return
         cleanup_read = (
-            CLEANUP_BARRIERS.get(self.state.mode) == "clipboard_read_reply" and self.state.keys
+            CLEANUP_BARRIERS.get(self.state.mode) == "clipboard_read_reply" and cleaning
         )
         if self.state.mode == "cancel-read" and self.state.barrier_kind is None or cleanup_read:
             self.state.hold_reply("clipboard_read_reply", lambda: reply(value), value=value)
             return
-        # The server also reads right before its chord; that read is not slowed.
-        cleaning = self.state.keys or self.state.mode == SLOW_CLEANUP_READ
+        cleaning = cleaning or self.state.mode == SLOW_CLEANUP_READ
         if self.state.mode in SLOW_CLIPBOARD_MS and value == PREPARED and cleaning:
             def slow_read():
                 self.state.record("slow_clipboard_read_reply", value=value)
@@ -502,6 +510,12 @@ def fixture_events(output):
     ]
 
 
+def call_time(output):
+    """When the client sent the typing call."""
+    lines = (output / "client.jsonl").read_text(encoding="utf-8").splitlines()
+    return next(event["time"] for event in map(json.loads, lines) if event["message"].get("id") == 2)
+
+
 def cancel_at_barrier(client, control, output, mode):
     accepted = wait_for(
         lambda: snapshot(output)["barrier_time"], 8, f"{mode} barrier was not held",
@@ -572,13 +586,14 @@ def stop_unanswered_key(client, output):
     """Close stdin while press_key waits for the portal to answer its press."""
     client.tool(2, "press_key", key="Escape")
     wait_for(
-        lambda: True if snapshot(output)["keys"] == ESCAPE_KEYS[:1] else None, 8, "no key press",
+        lambda: True if snapshot(output)["keys"] == ESCAPE_KEYS else None, 8, "no released key",
     )
     client.process.stdin.close()
     message = (action_payload(client.receive(2, time.monotonic() + 5)) or {}).get("message", "")
     require(client.process.wait(timeout=8) == 0, "unexpected exit status")
     final = snapshot(output)
-    require(final["keys"] == ESCAPE_KEYS and not final["held"], "the pressed key was not released")
+    released = ESCAPE_KEYS + ESCAPE_KEYS[1:]
+    require(final["keys"] == released and not final["held"], "the pressed key was not released again")
     if message.count("input may be partial, inspect before retrying") != 1:
         print(f"RED: stopped_key_omitted_partial_input {message}", file=sys.stderr)
         return 1
@@ -594,11 +609,11 @@ def signal_delivered(process, number):
 
 
 def first_signal_handled(output):
-    """Wait for the key release that acknowledges the first signal."""
-    wait_for(lambda: True if snapshot(output)["keys"] == PASTE_KEYS else None, 8, "keys not released")
+    """Wait for Control's release, which acknowledges the first signal."""
+    wait_for(lambda: True if snapshot(output)["keys"] == SLOW_PASTE_KEYS else None, 8, "keys not released")
     times = [event["time"] for event in fixture_events(output) if event["event"] == "keyboard"]
-    require(times[2] - times[1] < ACKNOWLEDGED_SECONDS,
-            f"no release acknowledged the first signal in time: {times[2] - times[1]:.2f} seconds")
+    require(times[-1] - times[1] < ACKNOWLEDGED_SECONDS,
+            f"no release acknowledged the first signal in time: {times[-1] - times[1]:.2f} seconds")
 
 
 def signal_during_cleanup(client, control, output, mode):
@@ -628,7 +643,7 @@ def signal_during_cleanup(client, control, output, mode):
 def end_after_chord(client, control, output, mode, closed_stderr):
     """End the server once the paste's keys are sent; return 0 if its cleanup was right."""
     mcp = client.process
-    sent = PASTE_KEYS[:2] if mode == SECOND_SIGNAL else PASTE_KEYS
+    sent = PASTE_KEYS[:3] if mode == SECOND_SIGNAL else PASTE_KEYS
     wait_for(lambda: True if snapshot(output)["keys"] == sent else None, 8, "no paste chord")
     require(snapshot(output)["clipboard"] == PREPARED, "the clipboard was restored too early")
     if mode.startswith("exit-eof"):
@@ -644,21 +659,22 @@ def end_after_chord(client, control, output, mode, closed_stderr):
     expected = 0 if mode == "exit-eof" else -signal.SIGTERM
     require(status == expected, f"unexpected exit status {status}")
     final = snapshot(output)
-    require(final["keys"] == PASTE_KEYS and not final["held"], "expected one released chord")
+    sent = SLOW_PASTE_KEYS if mode == SECOND_SIGNAL else PASTE_KEYS
+    require(final["keys"] == sent and not final["held"], "expected one released chord")
     require(final["field"] == PASTED_FIELD, "the paste did not land")
     log = "" if closed_stderr else (output / "mcp.stderr").read_text(encoding="utf-8")
     require(PREPARED not in log and ORIGINAL not in log, "clipboard text reached stderr")
-    # One read before the write, one before the chord, and the cleanup's.
+    # One read before the write, one before each key of the chord, and the cleanup's.
     reads = sum(event["event"] == "clipboard_read" for event in fixture_events(output))
     if mode in (SECOND_SIGNAL, "exit-restore-fails"):
         require(final["clipboard"] == PREPARED, "the clipboard was restored")
         require(closed_stderr or log.count(NOT_RESTORED) == 1, "expected one line about the clipboard")
         if mode == SECOND_SIGNAL:
             # Klipper never answers, so a cleanup that goes on takes KLIPPER_SECONDS.
-            require(reads == 3 and snapshot(output)["pending"], "the cleanup was not held")
+            require(reads == 4 and snapshot(output)["pending"], "the cleanup was not held")
             require(time.monotonic() - signalled < 2, "the second signal did not end the cleanup")
         else:
-            require(reads == 3, f"expected one restore attempt, saw {reads - 2}")
+            require(reads == 4, f"expected one restore attempt, saw {reads - 3}")
         return 0
     require(NOT_RESTORED not in log, "a restored clipboard was reported as not restored")
     return check_settled(fixture_events(output))
@@ -829,7 +845,7 @@ def scenario(binary, output, mode):
                     else:
                         require(not before_probe["held"], "keys remained held after typing")
                         if mode == PASTE_REPLY_TIMEOUT:
-                            require(before_probe["keys"] == PASTE_KEYS, "expected one chord and reverse releases")
+                            require(before_probe["keys"] == SLOW_PASTE_KEYS, "expected one chord and reverse releases")
                         expected_keys = before_probe["keys"] + ESCAPE_KEYS
                         client.tool(4, "press_key", key="Escape")
                     require(action_ok(client.receive(4, time.monotonic() + 8)), "input lock probe failed")
@@ -860,20 +876,24 @@ def scenario(binary, output, mode):
         return check_settled(fixture_events(output))
     if mode == LATE_SENT:
         events = fixture_events(output)
-        if before_probe["keys"] != PASTE_KEYS or not action_ok(typing):
-            print(f"RED: started_paste_cut {before_probe['keys']} {action_payload(typing)}", file=sys.stderr)
+        message = (action_payload(typing) or {}).get("message", "")
+        if before_probe["keys"] != SLOW_PASTE_KEYS or "input may be partial" in message:
+            print(f"RED: started_paste_cut {before_probe['keys']} {message}", file=sys.stderr)
             return 1
         check_paste_effect(events, after_probe)
-        called = next(event["time"] for event in map(json.loads, (output / "client.jsonl").read_text(
-            encoding="utf-8").splitlines()) if event["message"].get("id") == 2)
+        if action_ok(typing) or "answered a key late" not in message:
+            print(f"RED: late_paste_reported_as_plain_success {message}", file=sys.stderr)
+            return 1
+        called = call_time(output)
         presses = [event["time"] - called for event in events
                    if event["event"] == "keyboard" and event["state"] == 1]
         require(presses[0] < LATEST_START_SECONDS < presses[1],
                 f"the first key's reply did not cross the latest start: {presses}")
         releases = [event["time"] - called for event in events
                     if event["event"] == "keyboard" and event["state"] == 0]
-        require(presses[1] < CALL_SECONDS < releases[0],
-                f"the deadline did not pass while the keys were held: {presses} {releases}")
+        require(releases[0] - presses[1] < REPEAT_DELAY_SECONDS, f"V could repeat: {presses} {releases}")
+        require(presses[1] < CALL_SECONDS < releases[-1],
+                f"the deadline did not pass while a key was held: {presses} {releases}")
         return check_settled(events)
     if mode == CLIPBOARD_CHANGED:
         events = fixture_events(output)
