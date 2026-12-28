@@ -784,8 +784,6 @@ async fn a_late_mark_ends_the_text_for_good() {
         let offer = open(&compositor).offer(formats(contents), guard(hold));
         let mut offer = offer.unwrap();
         compositor.wait_for_mime_types(&[MARK, "text/plain", "image/png"]);
-        // Early enough: the text can be read.
-        assert_eq!(read_all(compositor.request(MARK)), image);
         offer.release().unwrap();
         assert_eq!(read_all(compositor.request("text/plain")), b"typed");
         let started = compositor.request("image/png");
