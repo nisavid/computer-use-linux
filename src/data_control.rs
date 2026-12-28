@@ -317,12 +317,19 @@ impl State {
         }
     }
 
-    /// Whether the clipboard holds formats with the names of this client's offer.
-    /// Nothing else tells a client whose formats these are.
+    /// Whether the clipboard holds formats with the names of this client's offer,
+    /// in any order. Nothing else tells a client whose formats these are.
     fn looks_set(&self) -> bool {
-        let names = self.selection.as_ref().map(|(_, offered)| &offered.names);
-        let own_names = self.taking.as_ref().map(|taking| &taking.mime_types);
-        names == own_names
+        let (Some((_, offered)), Some(taking)) = (&self.selection, &self.taking) else {
+            return false;
+        };
+        // Neither list has a name twice.
+        !offered.too_many
+            && offered.names.len() == taking.mime_types.len()
+            && taking
+                .mime_types
+                .iter()
+                .all(|name| offered.names.contains(name))
     }
 
     /// Find out what became of this client's offer, once the compositor has

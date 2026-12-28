@@ -752,6 +752,53 @@ async fn a_copy_before_the_offer_is_set_does_not_pass_for_it() {
     }
 }
 
+/// Only the first [`MAX_FORMATS`] names are kept. With that many in the offer,
+/// those that are kept are exactly the offer's.
+#[tokio::test]
+async fn a_copy_with_one_more_name_does_not_pass_for_the_offer() {
+    for count in [1, MAX_FORMATS] {
+        let names = (0..=count).map(|n| format!("x-example/{n}"));
+        let newer: Vec<_> = names.map(|name| (name, Vec::new())).collect();
+        let own = newer[..count].iter().cloned();
+        let own = own.map(|(mime_type, bytes)| Format { mime_type, bytes });
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        compositor.copy(copied(&[("text/plain", b"old")]));
+        compositor.delay_next_offer(10 * SHORT);
+        let offer = open(&compositor).offer(own.collect::<Vec<_>>(), None);
+        let mut offer = offer.unwrap();
+        compositor.wait_for_delayed_offer();
+        compositor.copy(newer);
+        let replaced = offer.wait_until_set(WAIT).await.unwrap();
+        assert_eq!(replaced, Replaced::NewerCopy, "{count}");
+    }
+}
+
+#[tokio::test]
+async fn an_offer_is_recognized_in_any_order_of_its_names() {
+    let contents = formats(&[("text/html", b"<b>x</b>"), ("text/plain", b"x")]);
+    for protocols in EACH {
+        for clear in [false, true] {
+            let compositor = FakeCompositor::start(protocols);
+            compositor.reverse_names();
+            compositor.copy(copied(&[("text/plain", b"old")]));
+            if clear {
+                compositor.clear_after_next_offer();
+            }
+            let mut offer = open(&compositor).offer(contents.clone(), None).unwrap();
+            assert_eq!(offer.wait_until_set(WAIT).await.unwrap(), Replaced::Known);
+            if !clear {
+                // A read keeps the order that the compositor gives.
+                let mut other = open(&compositor);
+                let names = other.mime_types(soon()).unwrap();
+                assert_eq!(names, ["text/plain", "text/html"]);
+                compositor.copy(copied(&[("text/plain", b"newer")]));
+            }
+            let status = offer.wait_until(WAIT, |_| false).await.unwrap();
+            assert_eq!(status.end, Some(OfferEnd::Replaced));
+        }
+    }
+}
+
 /// The old owner writes half of the image, and the reader leaves before that.
 #[test]
 fn the_fake_compositor_survives_a_reader_that_leaves() {

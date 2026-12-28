@@ -104,6 +104,8 @@ struct World {
     /// Once a client asks for this format, the owner answers nothing any more.
     blocking_mime_type: Option<String>,
     unanswered: Vec<OwnedFd>,
+    /// Clients get the names of the formats in the opposite order.
+    names_are_reversed: bool,
     /// Which protocols clients have bound.
     bound: Vec<&'static str>,
     /// The formats that clients asked for.
@@ -200,7 +202,10 @@ impl World {
     }
 
     fn announce(&mut self, index: usize, dh: &DisplayHandle) {
-        let mime_types = self.mime_types();
+        let mut mime_types = self.mime_types();
+        if self.names_are_reversed {
+            mime_types.reverse();
+        }
         let empty = matches!(self.selection, Selection::Empty);
         let copy = Some(self.copies);
         macro_rules! announce {
@@ -456,6 +461,11 @@ impl FakeCompositor {
     /// GTK 3 does this for SAVE_TARGETS.
     pub(super) fn block_owner_at(&self, mime_type: &str) {
         self.lock().world.blocking_mime_type = Some(mime_type.to_string());
+    }
+
+    /// The protocol does not promise an order.
+    pub(super) fn reverse_names(&self) {
+        self.lock().world.names_are_reversed = true;
     }
 
     /// Stop answering clients.
