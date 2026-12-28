@@ -118,6 +118,8 @@ fn the_program_reports_and_reads_what_its_clients_offer() {
         assert_eq!(program.line(), kept);
         program.send(json!({"id": 4, "do": "read", "format": MARK}));
         assert_eq!(program.line(), json!({"id": 4, "ok": "secret"}));
+        program.send(json!({"id": 10, "do": "read", "format": "text/html"}));
+        assert_eq!(program.line(), json!({"id": 10, "ok": null}));
 
         // A read that gets no answer holds up nothing else.
         program.send(json!({"id": 5, "do": "freeze"}));

@@ -256,6 +256,13 @@ fn send(source: &Source, mime_type: &str, fd: OwnedFd) {
     }
 }
 
+/// Returns the end to read.
+fn ask(source: &Source, mime_type: &str) -> File {
+    let (reader, writer) = pipe().unwrap();
+    send(source, mime_type, writer.into());
+    File::from(OwnedFd::from(reader))
+}
+
 struct Inner {
     display: Display<World>,
     world: World,
@@ -469,21 +476,29 @@ impl FakeCompositor {
         self.lock().world.live_offers
     }
 
-    /// An application asks for the client's data. Returns the end to read.
+    /// An application asks for the client's data, even for a format that the client
+    /// does not offer. Returns the end to read.
     pub(super) fn request(&self, mime_type: &str) -> File {
-        let reader = self.request_if_offered(mime_type);
-        reader.expect("no client owns the clipboard")
+        match &self.lock().world.selection {
+            Selection::Client(source) => ask(source, mime_type),
+            _ => panic!("no client owns the clipboard"),
+        }
     }
 
     /// The same, unless no client offers the format now.
     pub(super) fn request_if_offered(&self, mime_type: &str) -> Option<File> {
         let world = &self.lock().world;
-        let Selection::Client(source) = &world.selection else {
-            return None;
-        };
-        let (reader, writer) = pipe().unwrap();
-        send(source, mime_type, writer.into());
-        Some(File::from(OwnedFd::from(reader)))
+        match &world.selection {
+            Selection::Client(source)
+                if world
+                    .source_mime_types(source)
+                    .iter()
+                    .any(|name| name == mime_type) =>
+            {
+                Some(ask(source, mime_type))
+            }
+            _ => None,
+        }
     }
 
     /// What another application has on the clipboard in this format.
