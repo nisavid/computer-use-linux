@@ -182,10 +182,15 @@ impl World {
     }
 
     fn select(&mut self, selection: Selection, dh: &DisplayHandle) {
-        self.copies += 1;
         if let Selection::Client(old) = std::mem::replace(&mut self.selection, selection) {
             old.cancelled();
         }
+        self.announce_change(dh);
+    }
+
+    /// Tell every client what is on the clipboard now.
+    fn announce_change(&mut self, dh: &DisplayHandle) {
+        self.copies += 1;
         for index in 0..self.devices.len() {
             self.announce(index, dh);
         }
@@ -641,7 +646,10 @@ macro_rules! serve_data_control {
                     if owns {
                         world.selection = Selection::Empty;
                         world.withdrawals += 1;
-                        world.report_change();
+                        // There is nobody left to tell once the display is gone.
+                        if let Some(handle) = source.handle().upgrade() {
+                            world.announce_change(&handle.into());
+                        }
                     }
                 }
             }

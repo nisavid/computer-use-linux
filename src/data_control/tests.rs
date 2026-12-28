@@ -561,6 +561,23 @@ async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
     }
 }
 
+#[tokio::test]
+async fn other_clients_see_that_an_offer_was_withdrawn() {
+    for protocols in EACH {
+        let compositor = FakeCompositor::start(protocols);
+        let mut other = open(&compositor);
+        let mut offer = open(&compositor)
+            .offer(formats(&[("text/plain", b"typed")]), None)
+            .unwrap();
+        offer.wait_until_set(WAIT).await.unwrap();
+        assert_eq!(other.mime_types(soon()).unwrap(), ["text/plain"]);
+        drop(offer);
+        compositor.wait_for_mime_types(&[]);
+        assert_eq!(other.mime_types(soon()).unwrap(), [""; 0]);
+        assert_eq!(compositor.withdrawals(), 1);
+    }
+}
+
 /// KWin does this to a source with this format while the clipboard is not empty.
 #[tokio::test]
 async fn an_offer_that_the_compositor_refuses_is_never_set() {
