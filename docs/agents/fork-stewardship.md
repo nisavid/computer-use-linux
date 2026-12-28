@@ -263,8 +263,11 @@ The fork carries these runtime behavior changes:
   can hold formats back until they are released, and give them out no more once
   the answer to a request for one of them, the mark, was late. If a limit is hit,
   a read leaves out image encodings only where it has a PNG, and otherwise
-  fails. Nothing uses the module yet; the KDE paste route will (#130). It has no
-  KDE-specific behavior.
+  fails. Nothing uses the module yet; the KDE paste route will (#130). Its one
+  KDE-specific behavior: a read leaves out `application/x-kde-onlyReplaceEmpty`,
+  which Klipper adds when it refills an empty clipboard, because KWin refuses
+  such contents while the clipboard holds anything. An offer that the compositor
+  refuses is reported as an error, not as set.
   `src/data_control/io.rs` adapts helpers from upstream v0.7.77's
   `src/niri_clipboard.rs`. The tests run against
   `src/data_control/fake_compositor.rs`, which needs the development dependency

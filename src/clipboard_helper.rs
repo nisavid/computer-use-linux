@@ -284,13 +284,8 @@ async fn take_over(contents: Contents) -> Result<Option<(Outcome, Keeper)>> {
         return Ok(None);
     }
     let mut offer = clipboard.offer(formats.clone(), guard)?;
-    let is_set = offer.wait_until(STEP_LIMIT, |status| status.replaced_newer_copy.is_some());
-    let status = is_set.await?;
-    let overwrote_newer_copy = status
-        .replaced_newer_copy
-        .with_context(|| format!("the compositor did not set the clipboard: {:?}", status.end))?;
     let outcome = Outcome::Restored {
-        overwrote_newer_copy,
+        overwrote_newer_copy: offer.wait_until_set(STEP_LIMIT).await?,
     };
     let keeper = Keeper {
         offer,

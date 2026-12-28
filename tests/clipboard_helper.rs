@@ -7,7 +7,7 @@
 mod fake_compositor;
 
 use computer_use_linux::clipboard_helper::{Contents, Format, Helper, Outcome};
-use fake_compositor::{copied, FakeCompositor, Protocols};
+use fake_compositor::{copied, FakeCompositor, Protocols, ONLY_REPLACE_EMPTY};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -225,6 +225,18 @@ async fn a_copy_that_is_overwritten_is_reported() {
     };
     assert_eq!(desktop.restore(&old).await, overwrote);
     assert_eq!(desktop.compositor.mime_types(), ["text/old"]);
+}
+
+#[tokio::test]
+async fn contents_that_the_compositor_refuses_are_an_error() {
+    for protocols in [Protocols::Ext, Protocols::Wlr] {
+        let desktop = Desktop::new(protocols);
+        let paste = desktop.compositor.mime_types();
+        let old = contents(&[("text/plain", b"old"), (ONLY_REPLACE_EMPTY, b"1")], None);
+        let error = desktop.helper().start(&old, LIMIT).await.unwrap_err();
+        assert!(format!("{error:#}").contains("refused"), "{error:#}");
+        assert_eq!(desktop.compositor.mime_types(), paste);
+    }
 }
 
 #[tokio::test]

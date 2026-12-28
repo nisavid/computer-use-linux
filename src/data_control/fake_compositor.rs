@@ -61,6 +61,13 @@ impl Source {
             Self::Wlr(source) => source.id(),
         }
     }
+
+    fn cancelled(&self) {
+        match self {
+            Self::Ext(source) => source.cancelled(),
+            Self::Wlr(source) => source.cancelled(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -83,10 +90,10 @@ struct World {
     withdrawals: u64,
     /// Another application copies this while a client reads the clipboard.
     copy_during_read: Option<Copied>,
-    /// Another application copies this right before or after a client's next
-    /// offer.
+    /// Another application copies this right before a client's next offer, or
+    /// changes the clipboard to this right after it.
     copy_before_offer: Option<Copied>,
-    copy_after_offer: Option<Copied>,
+    change_after_offer: Option<Selection>,
     /// The application that owns the clipboard does not answer, or not for one
     /// format. Its pipes are kept open here.
     owner_is_stuck: bool,
@@ -110,17 +117,45 @@ pub(super) struct Change {
 
 const PRIMARY: &str = "text/x-primary";
 
+/// Klipper adds this to what it puts on a clipboard that lost its owner.
+pub(super) const ONLY_REPLACE_EMPTY: &str = "application/x-kde-onlyReplaceEmpty";
+
 impl World {
     fn mime_types(&self) -> Vec<String> {
         match &self.selection {
             Selection::Empty => Vec::new(),
             Selection::Application(copied) => copied.iter().map(|(name, _)| name.clone()).collect(),
-            Selection::Client(source) => self
-                .sources
-                .iter()
-                .find(|(id, _)| *id == source.id())
-                .map(|(_, mime_types)| mime_types.clone())
-                .unwrap_or_default(),
+            Selection::Client(source) => self.source_mime_types(source),
+        }
+    }
+
+    fn source_mime_types(&self, source: &Source) -> Vec<String> {
+        let mut sources = self.sources.iter();
+        let found = sources.find(|(id, _)| *id == source.id());
+        found.map_or_else(Vec::new, |(_, mime_types)| mime_types.clone())
+    }
+
+    /// A client sets the clipboard.
+    fn offer(&mut self, source: Option<Source>, dh: &DisplayHandle) {
+        if let Some(next) = self.copy_before_offer.take() {
+            self.select(Selection::Application(next), dh);
+        }
+        match source {
+            // As KWin does. It also cancels it if the clipboard is empty because
+            // an owner that still runs has cleared it.
+            Some(source)
+                if !matches!(self.selection, Selection::Empty)
+                    && self
+                        .source_mime_types(&source)
+                        .iter()
+                        .any(|name| name == ONLY_REPLACE_EMPTY) =>
+            {
+                source.cancelled();
+            }
+            source => self.select(source.map_or(Selection::Empty, Selection::Client), dh),
+        }
+        if let Some(next) = self.change_after_offer.take() {
+            self.select(next, dh);
         }
     }
 
@@ -135,10 +170,8 @@ impl World {
 
     fn select(&mut self, selection: Selection, dh: &DisplayHandle) {
         self.copies += 1;
-        match std::mem::replace(&mut self.selection, selection) {
-            Selection::Client(Source::Ext(source)) => source.cancelled(),
-            Selection::Client(Source::Wlr(source)) => source.cancelled(),
-            _ => {}
+        if let Selection::Client(old) = std::mem::replace(&mut self.selection, selection) {
+            old.cancelled();
         }
         for index in 0..self.devices.len() {
             self.announce(index, dh);
@@ -350,7 +383,11 @@ impl FakeCompositor {
     }
 
     pub(super) fn copy_after_next_offer(&self, copied: Copied) {
-        self.lock().world.copy_after_offer = Some(copied);
+        self.lock().world.change_after_offer = Some(Selection::Application(copied));
+    }
+
+    pub(super) fn clear_after_next_offer(&self) {
+        self.lock().world.change_after_offer = Some(Selection::Empty);
     }
 
     pub(super) fn stick_owner(&self) {
@@ -544,15 +581,7 @@ macro_rules! serve_data_control {
                 ) {
                     match request {
                         device::Request::SetSelection { source } => {
-                            if let Some(next) = world.copy_before_offer.take() {
-                                world.select(Selection::Application(next), dh);
-                            }
-                            let source = source.map(Source::$variant);
-                            let selection = source.map_or(Selection::Empty, Selection::Client);
-                            world.select(selection, dh);
-                            if let Some(next) = world.copy_after_offer.take() {
-                                world.select(Selection::Application(next), dh);
-                            }
+                            world.offer(source.map(Source::$variant), dh);
                         }
                         device::Request::SetPrimarySelection { .. } => {
                             panic!("a client changed the primary selection")

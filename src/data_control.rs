@@ -5,8 +5,8 @@
 //! This module knows formats and bytes. A mark for a particular clipboard manager
 //! is one more [`Format`] that the caller adds, and a [`Guard`] ties the other
 //! formats to it. Of the formats' meanings it only knows that one image can be
-//! offered in many encodings. It leaves the primary selection (middle-click
-//! paste) alone.
+//! offered in many encodings, and that KWin refuses [`ONLY_REPLACE_EMPTY`]. It
+//! leaves the primary selection (middle-click paste) alone.
 
 mod io;
 mod protocol;
@@ -41,6 +41,11 @@ const MAX_MIME_TYPE_BYTES: usize = 1024;
 
 /// The image encoding to keep if a limit does not allow all of them.
 const PNG: &str = "image/png";
+
+/// Klipper adds this to what it puts on a clipboard that lost its owner. It tells
+/// KWin to refuse those contents while the clipboard holds anything. So it is not
+/// part of what was copied, and contents that are put back must not have it.
+const ONLY_REPLACE_EMPTY: &str = "application/x-kde-onlyReplaceEmpty";
 
 /// The last part of a read's time that optional formats do not get: one in this
 /// many.
@@ -135,7 +140,7 @@ struct State {
     copies: u64,
     /// The device is no longer usable.
     finished: bool,
-    /// Another client's selection replaced this one's.
+    /// The compositor dropped this client's selection, or never took it.
     cancelled: bool,
     /// Requests for the data of this client's selection.
     requests: Vec<(String, OwnedFd)>,
@@ -145,13 +150,25 @@ struct State {
     taking: Option<Taking>,
 }
 
-/// An offer's way onto the clipboard.
+/// An offer's way onto the clipboard. The compositor reports the clipboard to
+/// every client, so also to the one that set it. Only that shows that it took the
+/// offer: one that it refuses is just cancelled, like one that was replaced.
 struct Taking {
-    /// The compositor has set the offer once this roundtrip is done.
-    roundtrip: u64,
+    /// The roundtrips right before and after the request to set the offer.
+    before: u64,
+    after: u64,
+    /// [`State::selections`] at the end of the first one.
+    selections_before: u64,
     /// [`State::copies`] when the caller last knew what was on the clipboard.
     known_copies: u64,
-    replaced_newer_copy: Option<bool>,
+    result: Option<Taken>,
+}
+
+/// What the compositor did with an offer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    Set { replaced_newer_copy: bool },
+    Refused,
 }
 
 /// The names of an offer's formats, each once.
@@ -176,7 +193,7 @@ impl State {
         let Some(mime_types) = self.introduced.get_mut(offer) else {
             return;
         };
-        if mime_types.names.contains(&mime_type) {
+        if mime_type == ONLY_REPLACE_EMPTY || mime_types.names.contains(&mime_type) {
             return;
         }
         if mime_types.names.len() < MAX_FORMATS {
@@ -200,15 +217,51 @@ impl State {
 
     fn end_roundtrip(&mut self, number: u64) {
         self.roundtrips_done = number;
+        if let Some(taking) = &mut self.taking {
+            if taking.before == number {
+                taking.selections_before = self.selections;
+            }
+        }
+    }
+
+    /// Find out what became of this client's offer, once the compositor has
+    /// handled the request.
+    fn judge_offer(&mut self) {
         let Some(taking) = &mut self.taking else {
             return;
         };
-        if taking.roundtrip == number {
-            // This client's own offer, and one that has already replaced it.
-            let accounted = 1 + u64::from(self.cancelled);
-            let newer = self.copies - taking.known_copies;
-            taking.replaced_newer_copy = Some(newer > accounted);
+        if taking.result.is_some() || self.roundtrips_done < taking.after {
+            return;
         }
+        // This client's own offer, and what has already replaced it.
+        let accounted = 1 + u64::from(self.cancelled);
+        if self.selections - taking.selections_before >= accounted {
+            let newer = self.copies - taking.known_copies;
+            taking.result = Some(Taken::Set {
+                replaced_newer_copy: newer > accounted,
+            });
+        } else if self.cancelled {
+            taking.result = Some(Taken::Refused);
+        }
+    }
+
+    fn replaced_newer_copy(&self) -> Option<bool> {
+        match self.taking.as_ref()?.result? {
+            Taken::Set {
+                replaced_newer_copy,
+            } => Some(replaced_newer_copy),
+            Taken::Refused => None,
+        }
+    }
+
+    /// Why this client's offer is not on the clipboard any more. While the reason
+    /// for a cancellation is not known yet, this waits for it.
+    fn offer_end(&self) -> Option<OfferEnd> {
+        let taken = self.taking.as_ref()?.result?;
+        self.cancelled.then_some(match taken {
+            Taken::Set { .. } => OfferEnd::Replaced,
+            Taken::Refused => OfferEnd::Refused,
+        })
     }
 
     /// Drop an offer that is not the clipboard's.
@@ -372,11 +425,10 @@ impl Clipboard {
     /// Put `formats` on the clipboard, replacing what is there. A thread of its
     /// own answers requests for them, so a busy or blocked caller delays no
     /// reader. This returns before the compositor has the offer: use
-    /// [`ActiveOffer::check_current`] to wait for that.
+    /// [`ActiveOffer::wait_until_set`] to wait for that.
     ///
-    /// The compositor sets the clipboard unconditionally, so this can replace a
-    /// copy that was made since the last call of another method. The status then
-    /// says so.
+    /// The offer can replace a copy that was made since the last call of another
+    /// method. The status then says so.
     pub(crate) fn offer(
         self,
         formats: impl Into<Arc<[Format]>>,
@@ -705,13 +757,15 @@ fn serve(
     } = clipboard;
     let names = formats.iter().map(|format| format.mime_type.as_str());
     let source = manager.source(names, &queue.handle());
-    let known_copies = state.copies;
+    let before = start_roundtrip(&connection, &queue, &mut state);
     device.set_selection(&source);
-    let roundtrip = start_roundtrip(&connection, &queue, &mut state);
+    let after = start_roundtrip(&connection, &queue, &mut state);
     state.taking = Some(Taking {
-        roundtrip,
-        known_copies,
-        replaced_newer_copy: None,
+        before,
+        after,
+        selections_before: state.selections,
+        known_copies: state.copies,
+        result: None,
     });
 
     // Checks are numbered from 1, after the roundtrips that came before.
@@ -724,10 +778,12 @@ fn serve(
     let mut last_read = previous_read;
     loop {
         dispatch(&mut queue, &mut state)?;
+        state.judge_offer();
         for (mime_type, fd) in state.requests.drain(..) {
             readers.accept(&mime_type, fd, previous_read);
         }
-        let ended = state.cancelled || withdrawn;
+        let end = state.offer_end();
+        let ended = end.is_some() || withdrawn;
         if ended {
             cut_off_at.get_or_insert_with(|| Instant::now() + LAST_READERS);
         }
@@ -735,8 +791,8 @@ fn serve(
         publisher.publish(OfferStatus {
             formats: readers.uses.clone(),
             access: readers.access,
-            replaced_newer_copy: state.taking.as_ref().and_then(|t| t.replaced_newer_copy),
-            end: state.cancelled.then_some(OfferEnd::Replaced),
+            replaced_newer_copy: state.replaced_newer_copy(),
+            end,
             checks_answered: state.roundtrips_done.saturating_sub(earlier_roundtrips),
         });
         if ended && readers.transfers.is_empty() {
@@ -894,6 +950,8 @@ impl Access {
 pub(crate) enum OfferEnd {
     /// Something else was copied, or the clipboard was cleared.
     Replaced,
+    /// The compositor never set it, and the clipboard is as it was.
+    Refused,
     /// The connection to the compositor failed.
     Lost(String),
 }
@@ -951,6 +1009,20 @@ impl ActiveOffer {
             .context("the clipboard did not get there in time")?
             .context("the clipboard thread stopped")?;
         Ok(status.clone())
+    }
+
+    /// Wait until the compositor has set the offer. Returns whether that replaced
+    /// a newer copy: see [`OfferStatus::replaced_newer_copy`].
+    pub(crate) async fn wait_until_set(&mut self, limit: Duration) -> Result<bool> {
+        let is_set = |status: &OfferStatus| status.replaced_newer_copy.is_some();
+        let status = self.wait_until(limit, is_set).await?;
+        match (status.replaced_newer_copy, status.end) {
+            (Some(replaced), _) => Ok(replaced),
+            (None, Some(OfferEnd::Lost(error))) => {
+                bail!("the compositor did not set the clipboard: {error}")
+            }
+            (None, _) => bail!("the compositor refused to set the clipboard"),
+        }
     }
 
     /// Let readers have the formats that were held back. This does nothing if they

@@ -1,4 +1,4 @@
-use super::fake_compositor::{copied, FakeCompositor, Protocols};
+use super::fake_compositor::{copied, FakeCompositor, Protocols, ONLY_REPLACE_EMPTY};
 use super::*;
 use std::{io::Read, path::Path};
 
@@ -135,6 +135,36 @@ fn only_so_many_format_names_are_kept() {
     assert!(format!("{error:#}").contains("64 formats"), "{error:#}");
     let (_, kept) = clipboard.state.selection.as_ref().unwrap();
     assert!(kept.names.len() <= MAX_FORMATS, "{}", kept.names.len());
+}
+
+/// Klipper's note to KWin is not part of what the user copied, and KWin would
+/// refuse to take it back.
+#[test]
+fn a_note_for_the_compositor_is_not_read() {
+    let text: (String, Vec<u8>) = ("text/plain".into(), b"old".into());
+    let note = || (ONLY_REPLACE_EMPTY.to_string(), b"1".to_vec());
+    for protocols in EACH {
+        let compositor = FakeCompositor::start(protocols);
+        let mut clipboard = open(&compositor);
+        // It counts neither towards the size,
+        compositor.copy(vec![note(), text.clone()]);
+        let read = clipboard.read(3, soon()).unwrap();
+        assert_eq!(read, formats(&[("text/plain", b"old")]));
+        // nor towards the number of formats,
+        let names = (0..MAX_FORMATS).map(|n| (format!("x-example/{n}"), Vec::new()));
+        compositor.copy(names.chain([note()]).collect());
+        let read = clipboard.read(LIMIT, soon()).unwrap();
+        assert_eq!(read.len(), MAX_FORMATS);
+        // and without anything else the clipboard is as good as empty.
+        compositor.copy(vec![note()]);
+        assert_eq!(clipboard.read(LIMIT, soon()).unwrap(), []);
+        assert_eq!(clipboard.mime_types(soon()).unwrap(), [""; 0]);
+        // An owner that does not answer for it holds up nothing.
+        compositor.stick_owner_for(ONLY_REPLACE_EMPTY);
+        compositor.copy(vec![text.clone(), note()]);
+        assert_eq!(clipboard.read(LIMIT, soon()).unwrap().len(), 1);
+        assert!(!compositor.received().contains(&note().0));
+    }
 }
 
 const PNG_FIRST: &[(&str, &[u8])] = &[
@@ -515,36 +545,72 @@ async fn a_newer_offer_replaces_an_older_one() {
 async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
     let typed = formats(&[("text/plain", b"typed")]);
     let newer = || copied(&[("text/plain", b"newer")]);
-    let known = |status: &OfferStatus| status.replaced_newer_copy.is_some();
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
         compositor.copy(copied(&[("text/plain", b"old")]));
         let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();
-        let status = offer.wait_until(WAIT, known).await.unwrap();
-        assert_eq!(status.replaced_newer_copy, Some(false));
+        assert!(!offer.wait_until_set(WAIT).await.unwrap());
 
         // Between the last check and the offer.
         let mut clipboard = open(&compositor);
         clipboard.mime_types(soon()).unwrap();
         compositor.copy(newer());
         let mut offer = clipboard.offer(typed.clone(), None).unwrap();
-        let status = offer.wait_until(WAIT, known).await.unwrap();
-        assert_eq!(status.replaced_newer_copy, Some(true));
+        assert!(offer.wait_until_set(WAIT).await.unwrap());
 
         // Copied after the offer, so nothing was lost.
         compositor.copy_after_next_offer(newer());
         let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();
+        assert!(!offer.wait_until_set(WAIT).await.unwrap());
         let status = offer.wait_until(WAIT, |_| false).await.unwrap();
         assert_eq!(status.end, Some(OfferEnd::Replaced));
-        assert_eq!(status.replaced_newer_copy, Some(false));
 
         // A cleared clipboard holds nothing to lose.
         let clipboard = open(&compositor);
         compositor.clear();
         let mut offer = clipboard.offer(typed.clone(), None).unwrap();
-        let status = offer.wait_until(WAIT, known).await.unwrap();
-        assert_eq!(status.replaced_newer_copy, Some(false));
+        assert!(!offer.wait_until_set(WAIT).await.unwrap());
     }
+}
+
+/// KWin does this to a source with this format while the clipboard is not empty.
+#[tokio::test]
+async fn an_offer_that_the_compositor_refuses_is_never_set() {
+    let contents = formats(&[("text/plain", b"old"), (ONLY_REPLACE_EMPTY, b"1")]);
+    for protocols in EACH {
+        for copied_meanwhile in [false, true] {
+            let compositor = FakeCompositor::start(protocols);
+            compositor.copy(copied(&[("text/plain", b"typed")]));
+            let clipboard = open(&compositor);
+            if copied_meanwhile {
+                compositor.copy(copied(&[("text/plain", b"new")]));
+                compositor.copy(copied(&[("text/plain", b"newer")]));
+            }
+            let mut offer = clipboard.offer(contents.clone(), None).unwrap();
+            let error = offer.wait_until_set(WAIT).await.unwrap_err();
+            assert!(error.to_string().contains("refused"), "{error:#}");
+            assert_eq!(offer.status().end, Some(OfferEnd::Refused));
+            assert_eq!(offer.status().replaced_newer_copy, None);
+            assert!(!offer.check_current(WAIT).await.unwrap());
+        }
+
+        // An empty clipboard takes it.
+        let compositor = FakeCompositor::start(protocols);
+        let mut offer = open(&compositor).offer(contents.clone(), None).unwrap();
+        assert!(!offer.wait_until_set(WAIT).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn an_offer_that_is_cleared_at_once_was_set() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    compositor.clear_after_next_offer();
+    let mut offer = open(&compositor)
+        .offer(formats(&[("text/plain", b"typed")]), None)
+        .unwrap();
+    assert!(!offer.wait_until_set(WAIT).await.unwrap());
+    let status = offer.wait_until(WAIT, |_| false).await.unwrap();
+    assert_eq!(status.end, Some(OfferEnd::Replaced));
 }
 
 const MARK: &str = "x-example-mark";
