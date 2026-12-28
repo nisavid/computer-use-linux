@@ -492,13 +492,17 @@ async fn an_answer_says_after_which_time_it_was_asked_for() {
     std::thread::sleep(SHORT);
     let drained = Instant::now();
     assert_eq!(read_all(slow), image);
-    // A quick one later does not hide the slow one.
-    drop(read_all(compositor.request("image/png")));
-    let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 2);
+    let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 1);
     let answer = status.await.unwrap().formats[0].slowest_answer.unwrap();
     assert!(checked - WAIT < answer.asked_after && answer.asked_after <= asked);
     assert!(drained <= answer.ended);
     assert!(answer.longest_wait() >= SHORT);
+    // A quicker one later does not hide the slow one. On a busy machine it can be
+    // the slower one.
+    drop(read_all(compositor.request("image/png")));
+    let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 2);
+    let slowest = status.await.unwrap().formats[0].slowest_answer.unwrap();
+    assert!(slowest.longest_wait() >= answer.longest_wait());
 }
 
 #[tokio::test]
