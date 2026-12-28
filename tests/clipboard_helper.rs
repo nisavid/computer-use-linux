@@ -304,10 +304,15 @@ async fn a_marked_secret_is_offered_again_after_a_late_answer() {
 }
 
 /// The protocol cannot prevent this. But the old contents must not stay in the
-/// place of the user's copy.
+/// place of the user's copy, nor come back after the user has cleared them.
 #[tokio::test]
-async fn a_helper_that_overwrites_a_newer_copy_gives_up_the_clipboard() {
-    for protocols in [Protocols::Ext, Protocols::Wlr] {
+async fn a_helper_that_overwrites_a_newer_copy_or_a_clear_gives_up_the_clipboard() {
+    for (protocols, clear) in [
+        (Protocols::Ext, false),
+        (Protocols::Ext, true),
+        (Protocols::Wlr, false),
+        (Protocols::Wlr, true),
+    ] {
         let desktop = Desktop::new(protocols);
         let compositor = &desktop.compositor;
         let old = contents(&[("text/plain", b"old"), (MARK, b"secret")], Some(1));
@@ -316,15 +321,31 @@ async fn a_helper_that_overwrites_a_newer_copy_gives_up_the_clipboard() {
         let (sender, changes) = std::sync::mpsc::channel();
         compositor.watch(sender);
         let mark = desktop.ask_late(helper, || {
-            compositor.copy_before_next_offer(copied(&[("text/new", b"new")]));
+            if clear {
+                compositor.clear_before_next_offer();
+            } else {
+                compositor.copy_before_next_offer(copied(&[("text/new", b"new")]));
+            }
         });
         assert_eq!(read_all(mark), b"secret");
         wait_for("the helper stays", || has_ended(helper));
         compositor.wait_for_mime_types(&[]);
         let changes: Vec<_> = changes.try_iter().map(|change| change.mime_types).collect();
+        let newer: &[&str] = if clear { &[] } else { &["text/new"] };
         // Now a clipboard manager can put the user's copy back.
-        assert_eq!(changes, [&["text/new"][..], &["text/plain", MARK], &[]]);
+        assert_eq!(changes, [newer, &["text/plain", MARK], &[]]);
     }
+}
+
+/// Only a repeated offer gives way to a clear.
+#[tokio::test]
+async fn the_first_offer_stays_after_a_clear() {
+    let desktop = Desktop::new(Protocols::Ext);
+    desktop.compositor.clear_before_next_offer();
+    let old = contents(&[("text/plain", b"old"), (MARK, b"secret")], Some(1));
+    assert_eq!(desktop.restore(&old).await, RESTORED);
+    sleep(Duration::from_millis(300));
+    assert_eq!(desktop.compositor.mime_types(), ["text/plain", MARK]);
 }
 
 /// Longer than any step of the helper may take.

@@ -7,7 +7,9 @@
 //! it, reports, and then stays until something else is copied. It never gets the
 //! text that was pasted.
 
-use crate::data_control::{wayland_socket, Access, ActiveOffer, Clipboard, Guard, OfferStatus};
+use crate::data_control::{
+    wayland_socket, Access, ActiveOffer, Clipboard, Guard, OfferStatus, Replaced,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -285,7 +287,7 @@ async fn take_over(contents: Contents) -> Result<Option<(Outcome, Keeper)>> {
     }
     let mut offer = clipboard.offer(formats.clone(), guard)?;
     let outcome = Outcome::Restored {
-        overwrote_newer_copy: offer.wait_until_set(STEP_LIMIT).await?,
+        overwrote_newer_copy: offer.wait_until_set(STEP_LIMIT).await? == Replaced::NewerCopy,
     };
     let keeper = Keeper {
         offer,
@@ -310,8 +312,9 @@ impl Keeper {
     /// again. If that is late too often, this ends. The contents are then lost,
     /// and Klipper may put its newest entry on the clipboard.
     ///
-    /// This also ends if a new offer has overwritten a newer copy. That copy may
-    /// be Klipper's newest entry.
+    /// This also ends if a new offer has overwritten a newer copy, which may be
+    /// Klipper's newest entry, or if it has undone a clear, which a password
+    /// manager does on purpose.
     async fn keep(mut self) -> Result<()> {
         for repeats_left in (0..=REPEATS).rev() {
             let refused = |status: &OfferStatus| status.access == Access::Refused;
@@ -326,7 +329,7 @@ impl Keeper {
             loop {
                 match self.offer_again().await {
                     Ok(false) => break,
-                    Ok(true) => bail!("a newer copy was overwritten"),
+                    Ok(true) => bail!("a newer copy or a clear was overwritten"),
                     // The old offer still keeps the clipboard from being empty.
                     Err(_) => {
                         let ended = self.offer.wait_until(RETRY_AFTER, |_| false);
@@ -344,9 +347,9 @@ impl Keeper {
     /// an error, the old one is as it was.
     ///
     /// The protocol can only set the clipboard unconditionally. So this overwrites
-    /// a copy that is made after the check but before the compositor handles the
-    /// new offer. Returns whether that happened. The only report has been sent, so
-    /// nobody else learns of it.
+    /// a copy or a clear that comes after the check but before the compositor
+    /// handles the new offer. Returns whether that happened. The only report has
+    /// been sent, so nobody else learns of it.
     async fn offer_again(&mut self) -> Result<bool> {
         let clipboard = Clipboard::connect(Instant::now() + STEP_LIMIT)?;
         if !self.offer.check_current(STEP_LIMIT).await? {
@@ -356,8 +359,9 @@ impl Keeper {
         // From now on the compositor can set it at any time, however slow it is. To
         // withdraw it, or the old one before that, would empty the clipboard. So
         // this waits for as long as it takes.
-        let overwrote_newer_copy = next.wait_until_set(Duration::MAX).await?;
+        let replaced = next.wait_until_set(Duration::MAX).await?;
         self.offer = next;
-        Ok(overwrote_newer_copy)
+        // The old offer was there at the check.
+        Ok(replaced != Replaced::Known)
     }
 }

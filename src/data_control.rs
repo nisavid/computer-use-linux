@@ -243,8 +243,20 @@ struct Cancelled {
 /// What the compositor did with an offer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Taken {
-    Set { replaced_newer_copy: bool },
+    Set(Replaced),
     Refused,
+}
+
+/// What the clipboard held when the compositor set an offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Replaced {
+    /// Nothing. It may have been cleared since the caller last asked the
+    /// compositor about it.
+    Nothing,
+    /// The same as when the caller last asked.
+    Known,
+    /// A copy that was made since then, and is lost.
+    NewerCopy,
 }
 
 /// The names of an offer's formats, each once and without those that are no
@@ -328,9 +340,11 @@ impl State {
                 return;
             }
         };
-        taking.result = Some(Taken::Set {
-            replaced_newer_copy: replaced.is_some_and(|copy| copy > taking.known_selections),
-        });
+        taking.result = Some(Taken::Set(match replaced {
+            None => Replaced::Nothing,
+            Some(copy) if copy > taking.known_selections => Replaced::NewerCopy,
+            Some(_) => Replaced::Known,
+        }));
     }
 
     /// The compositor says this before it reports what comes next.
@@ -345,11 +359,10 @@ impl State {
         });
     }
 
-    fn replaced_newer_copy(&self) -> Option<bool> {
+    /// None until the compositor has set the offer.
+    fn replaced_by_offer(&self) -> Option<Replaced> {
         match self.taking.as_ref()?.result? {
-            Taken::Set {
-                replaced_newer_copy,
-            } => Some(replaced_newer_copy),
+            Taken::Set(replaced) => Some(replaced),
             Taken::Refused => None,
         }
     }
@@ -359,7 +372,7 @@ impl State {
     fn offer_end(&self) -> Option<OfferEnd> {
         let taken = self.taking.as_ref()?.result?;
         self.cancelled.is_some().then_some(match taken {
-            Taken::Set { .. } => OfferEnd::Replaced,
+            Taken::Set(_) => OfferEnd::Replaced,
             Taken::Refused => OfferEnd::Refused,
         })
     }
@@ -564,7 +577,7 @@ impl Clipboard {
         let (sender, status) = watch::channel(OfferStatus {
             formats: vec![FormatUse::default(); formats.len()],
             access: Access::initial(guard),
-            replaced_newer_copy: None,
+            replaced: None,
             end: None,
             checks_answered: 0,
         });
@@ -905,7 +918,7 @@ fn serve(
         publisher.publish(OfferStatus {
             formats: readers.uses.clone(),
             access: readers.access,
-            replaced_newer_copy: state.replaced_newer_copy(),
+            replaced: state.replaced_by_offer(),
             end,
             checks_answered: state.roundtrips_done.saturating_sub(earlier_roundtrips),
         });
@@ -1068,9 +1081,8 @@ pub(crate) struct OfferStatus {
     /// In the order of the offered formats.
     pub(crate) formats: Vec<FormatUse>,
     pub(crate) access: Access,
-    /// Whether the offer replaced a copy that was made since the caller last asked
-    /// the compositor about the clipboard. None until the offer is set.
-    pub(crate) replaced_newer_copy: Option<bool>,
+    /// None until the offer is set.
+    pub(crate) replaced: Option<Replaced>,
     pub(crate) end: Option<OfferEnd>,
     checks_answered: u64,
 }
@@ -1111,12 +1123,11 @@ impl ActiveOffer {
         Ok(status.clone())
     }
 
-    /// Wait until the compositor has set the offer. Returns whether that replaced
-    /// a newer copy: see [`OfferStatus::replaced_newer_copy`].
-    pub(crate) async fn wait_until_set(&mut self, limit: Duration) -> Result<bool> {
-        let is_set = |status: &OfferStatus| status.replaced_newer_copy.is_some();
+    /// Wait until the compositor has set the offer. Returns what that replaced.
+    pub(crate) async fn wait_until_set(&mut self, limit: Duration) -> Result<Replaced> {
+        let is_set = |status: &OfferStatus| status.replaced.is_some();
         let status = self.wait_until(limit, is_set).await?;
-        match (status.replaced_newer_copy, status.end) {
+        match (status.replaced, status.end) {
             (Some(replaced), _) => Ok(replaced),
             (None, Some(OfferEnd::Lost(error))) => {
                 bail!("the compositor did not set the clipboard: {error}")

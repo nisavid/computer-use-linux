@@ -416,6 +416,11 @@ impl FakeCompositor {
         changes.push(Selection::Application(copied));
     }
 
+    pub(super) fn clear_before_next_offer(&self) {
+        let mut inner = self.lock();
+        inner.world.changes_before_offer.push(Selection::Empty);
+    }
+
     pub(super) fn copy_after_next_offer(&self, copied: Copied) {
         let mut inner = self.lock();
         let changes = &mut inner.world.changes_after_offer;

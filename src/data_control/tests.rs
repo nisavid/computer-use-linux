@@ -665,21 +665,24 @@ async fn a_newer_offer_replaces_an_older_one() {
 }
 
 #[tokio::test]
-async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
+async fn an_offer_says_what_it_replaced() {
     let typed = formats(&[("text/plain", b"typed")]);
     let newer = || copied(&[("text/plain", b"newer")]);
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
         compositor.copy(copied(&[("text/plain", b"old")]));
         let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();
-        assert!(!offer.wait_until_set(WAIT).await.unwrap());
+        assert_eq!(offer.wait_until_set(WAIT).await.unwrap(), Replaced::Known);
 
         // Between the last check and the offer.
         let mut clipboard = open(&compositor);
         clipboard.mime_types(soon()).unwrap();
         compositor.copy(newer());
         let mut offer = clipboard.offer(typed.clone(), None).unwrap();
-        assert!(offer.wait_until_set(WAIT).await.unwrap());
+        assert_eq!(
+            offer.wait_until_set(WAIT).await.unwrap(),
+            Replaced::NewerCopy
+        );
 
         // What happens right after the offer does not hide that.
         for clear in [false, true] {
@@ -692,20 +695,29 @@ async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
                 compositor.copy_after_next_offer(newer());
             }
             let mut offer = clipboard.offer(typed.clone(), None).unwrap();
-            assert!(offer.wait_until_set(WAIT).await.unwrap(), "{clear}");
+            let replaced = offer.wait_until_set(WAIT).await.unwrap();
+            assert_eq!(replaced, Replaced::NewerCopy, "{clear}");
         }
 
         // Copied after the offer, so nothing was lost.
+        compositor.copy(newer());
         compositor.copy_after_next_offer(newer());
         let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();
-        assert!(!offer.wait_until_set(WAIT).await.unwrap());
+        assert_eq!(offer.wait_until_set(WAIT).await.unwrap(), Replaced::Known);
         let status = offer.wait_until(WAIT, |_| false).await.unwrap();
         assert_eq!(status.end, Some(OfferEnd::Replaced));
 
         compositor.copy_after_next_offer(newer());
         compositor.copy_after_next_offer(newer());
         let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();
-        assert!(!offer.wait_until_set(WAIT).await.unwrap());
+        assert_eq!(offer.wait_until_set(WAIT).await.unwrap(), Replaced::Known);
+
+        // A clear after the offer was not overwritten.
+        let clipboard = open(&compositor);
+        compositor.clear_after_next_offer();
+        let mut offer = clipboard.offer(typed.clone(), None).unwrap();
+        assert_eq!(offer.wait_until_set(WAIT).await.unwrap(), Replaced::Known);
+        compositor.copy(newer());
 
         // A cleared clipboard holds nothing to lose.
         for copied_before in [false, true] {
@@ -715,7 +727,7 @@ async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
             }
             compositor.clear();
             let mut offer = clipboard.offer(typed.clone(), None).unwrap();
-            assert!(!offer.wait_until_set(WAIT).await.unwrap());
+            assert_eq!(offer.wait_until_set(WAIT).await.unwrap(), Replaced::Nothing);
         }
     }
 }
@@ -777,7 +789,7 @@ async fn an_offer_that_the_compositor_refuses_is_never_set() {
             let error = offer.wait_until_set(WAIT).await.unwrap_err();
             assert!(error.to_string().contains("refused"), "{error:#}");
             assert_eq!(offer.status().end, Some(OfferEnd::Refused));
-            assert_eq!(offer.status().replaced_newer_copy, None);
+            assert_eq!(offer.status().replaced, None);
             assert!(!offer.check_current(WAIT).await.unwrap());
         }
 
@@ -793,7 +805,7 @@ async fn an_offer_that_the_compositor_refuses_is_never_set() {
         // An empty clipboard takes it.
         let compositor = FakeCompositor::start(protocols);
         let mut offer = open(&compositor).offer(contents.clone(), None).unwrap();
-        assert!(!offer.wait_until_set(WAIT).await.unwrap());
+        assert_eq!(offer.wait_until_set(WAIT).await.unwrap(), Replaced::Nothing);
     }
 }
 
@@ -816,7 +828,7 @@ fn an_offer_whose_replacement_is_not_reported_yet_was_set() {
     state.end_roundtrip(2);
     state.cancel();
     state.judge_offer();
-    assert_eq!(state.replaced_newer_copy(), Some(false));
+    assert_eq!(state.replaced_by_offer(), Some(Replaced::Nothing));
     assert_eq!(state.offer_end(), Some(OfferEnd::Replaced));
 }
 
@@ -827,7 +839,7 @@ async fn an_offer_that_is_cleared_at_once_was_set() {
     let mut offer = open(&compositor)
         .offer(formats(&[("text/plain", b"typed")]), None)
         .unwrap();
-    assert!(!offer.wait_until_set(WAIT).await.unwrap());
+    assert_eq!(offer.wait_until_set(WAIT).await.unwrap(), Replaced::Nothing);
     let status = offer.wait_until(WAIT, |_| false).await.unwrap();
     assert_eq!(status.end, Some(OfferEnd::Replaced));
 }
