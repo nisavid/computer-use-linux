@@ -270,19 +270,25 @@ The fork carries these runtime behavior changes:
   `image/svg+xml;windows_formatname="image/svg+xml"`, and in any case; a format
   keeps its full name. `application/x-qt-image`, `image/x-xcf`, `image/bmp`, and
   `image/jpeg` follow in this order, until one of them hits a limit: that one and
-  the rest are left out. Other image names are not requested, so a vector image
-  with a name outside the list is lost beside a PNG. Only a format named exactly
-  `image/png` has this effect. So far only `src/clipboard_helper.rs` uses the
-  module; the KDE paste route will (#130). A read never requests the X11 protocol
-  names that some programs offer, such as `SAVE_TARGETS`: GTK 3, which Firefox and GIMP use, never finishes the
-  answer to that one, and answers nothing else until the next copy. It also
-  leaves out `application/x-kde-onlyReplaceEmpty`, which Klipper adds when it
-  refills an empty clipboard, because KWin refuses such contents while the
-  clipboard holds anything. An offer that the compositor refuses is normally
-  reported as an error, not as set. But the protocol does not say who set the
-  clipboard, so the module recognizes its offer only by the names of the formats.
-  If another copy has exactly the same names, a refused offer can be reported as
-  set, so that report does not prove that the offer owns the clipboard.
+  the rest are left out. Other names that start with `image/`, and
+  `application/ico` and `text/ico`, are not requested. So a vector image is lost
+  beside a PNG if its name starts with `image/` and is not in the list. Only a
+  format named exactly `image/png` has this effect. So far only
+  `src/clipboard_helper.rs` uses the module; the KDE paste route will (#130). A
+  read never requests the X11 protocol names that some programs offer, such as
+  `SAVE_TARGETS`: GTK 3, which Firefox and GIMP use, never finishes the answer to
+  that one, and answers nothing else until the next copy. It also leaves out
+  `application/x-kde-onlyReplaceEmpty`, which Klipper adds when it refills an
+  empty clipboard, because KWin refuses such contents while the clipboard holds
+  anything. An offer that the compositor refuses is normally reported as an error,
+  not as set. But the protocol does not say who set the clipboard, so the module
+  recognizes its offer only by the names of the formats. It ignores their order,
+  repeats, the X11 protocol names, and `application/x-kde-onlyReplaceEmpty`.
+  Another copy with the same names can therefore pass for the offer, with two
+  effects. A refused offer can be reported as set. And if such a copy is made
+  before the compositor applies the offer, the offer can overwrite it and still be
+  reported as if no newer copy was lost. So a report that the offer is set does not
+  prove that it owns the clipboard, or that it overwrote nothing newer.
   `src/data_control/io.rs` adapts helpers from upstream v0.7.77's
   `src/niri_clipboard.rs`. The tests run against
   `src/data_control/fake_compositor.rs`, which needs the development dependency
@@ -299,12 +305,14 @@ The fork carries these runtime behavior changes:
   mark. They are then gone from the clipboard, and Klipper may put its newest
   entry there. Before each new offer it checks that nothing else was copied. The
   protocol cannot set the clipboard only on a condition, so a copy or a clear
-  between that check and the new offer is overwritten. The helper then ends, so
-  that the old contents do not stay. Klipper may put its newest entry on the
-  clipboard, but both the old contents and the newer copy can be gone, and nobody
-  is told. Nothing starts the process yet (#130).
-  The module is public, but hidden from the documentation, so that
-  `tests/clipboard_helper.rs` can use it with the built program.
+  between that check and the new offer is overwritten. If the helper notices that,
+  it ends, so that the old contents do not stay. It can miss a copy with the same
+  format names as its offer, as described for `src/data_control.rs`: the old
+  contents then stay in the place of the newer copy. After the helper has ended,
+  Klipper may put its newest entry on the clipboard, but both the old contents and
+  the newer copy can be gone, and nobody is told. Nothing starts the
+  process yet (#130). The module is public, but hidden from the documentation, so
+  that `tests/clipboard_helper.rs` can use it with the built program.
 - `src/x11_display.rs`: pre-capture image budgets, bounded incoming X11 frames
   and independent reply/unsolicited-event byte budgets, and rejection of
   unsolicited descriptors. Source pixel and decoded-byte limits are shared through `src/screenshot.rs`/`src/lib.rs`.
