@@ -10,6 +10,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
         Arc, Mutex, MutexGuard,
     },
     thread::{sleep, spawn, JoinHandle},
@@ -96,6 +97,15 @@ struct World {
     /// The formats that clients asked for.
     received: Vec<String>,
     live_offers: usize,
+    watcher: Option<Sender<Change>>,
+}
+
+/// The clipboard has changed.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Change {
+    pub(super) mime_types: Vec<String>,
+    /// A client offers it, and not another application.
+    pub(super) by_client: bool,
 }
 
 const PRIMARY: &str = "text/x-primary";
@@ -114,6 +124,15 @@ impl World {
         }
     }
 
+    fn report_change(&self) {
+        if let Some(watcher) = &self.watcher {
+            let _ = watcher.send(Change {
+                mime_types: self.mime_types(),
+                by_client: matches!(self.selection, Selection::Client(_)),
+            });
+        }
+    }
+
     fn select(&mut self, selection: Selection, dh: &DisplayHandle) {
         self.copies += 1;
         match std::mem::replace(&mut self.selection, selection) {
@@ -124,6 +143,7 @@ impl World {
         for index in 0..self.devices.len() {
             self.announce(index, dh);
         }
+        self.report_change();
     }
 
     fn announce(&mut self, index: usize, dh: &DisplayHandle) {
@@ -301,6 +321,11 @@ impl FakeCompositor {
         client.get_credentials(&inner.display.handle()).unwrap().pid
     }
 
+    /// Report every change of the clipboard from now on.
+    pub(super) fn watch(&self, watcher: Sender<Change>) {
+        self.lock().world.watcher = Some(watcher);
+    }
+
     /// Another application copies something.
     pub(super) fn copy(&self, copied: Copied) {
         self.select(Selection::Application(copied));
@@ -386,12 +411,31 @@ impl FakeCompositor {
 
     /// An application asks for the client's data. Returns the end to read.
     pub(super) fn request(&self, mime_type: &str) -> File {
+        let reader = self.request_if_offered(mime_type);
+        reader.expect("no client owns the clipboard")
+    }
+
+    /// The same, unless no client offers the format now.
+    pub(super) fn request_if_offered(&self, mime_type: &str) -> Option<File> {
+        let world = &self.lock().world;
+        let Selection::Client(source) = &world.selection else {
+            return None;
+        };
         let (reader, writer) = pipe().unwrap();
+        send(source, mime_type, writer.into());
+        Some(File::from(OwnedFd::from(reader)))
+    }
+
+    /// What another application has on the clipboard in this format.
+    pub(super) fn copied_bytes(&self, mime_type: &str) -> Option<Vec<u8>> {
         match &self.lock().world.selection {
-            Selection::Client(source) => send(source, mime_type, writer.into()),
-            _ => panic!("no client owns the clipboard"),
+            Selection::Application(copied) => {
+                let mut formats = copied.iter();
+                let (_, bytes) = formats.find(|(name, _)| name == mime_type)?;
+                Some(bytes.clone())
+            }
+            _ => None,
         }
-        File::from(OwnedFd::from(reader))
     }
 
     /// Wait until the clipboard holds these formats, in this order.
@@ -550,6 +594,7 @@ macro_rules! serve_data_control {
                     if owns {
                         world.selection = Selection::Empty;
                         world.withdrawals += 1;
+                        world.report_change();
                     }
                 }
             }

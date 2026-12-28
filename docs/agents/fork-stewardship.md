@@ -269,6 +269,9 @@ The fork carries these runtime behavior changes:
   `src/niri_clipboard.rs`. The tests run against
   `src/data_control/fake_compositor.rs`, which needs the development dependency
   `wayland-server`.
+  `examples/fake_compositor.rs` makes the same compositor a program that the
+  Python fixtures can start and control; its header describes the protocol. No
+  fixture uses it yet.
 - `src/clipboard_helper.rs`: the process that keeps the clipboard's old contents
   after a paste, also when the server ends. The server starts it from its own
   program with the argument `keep-clipboard`, which the help does not list, and
