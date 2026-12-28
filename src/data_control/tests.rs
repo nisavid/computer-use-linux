@@ -532,6 +532,20 @@ async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
         let mut offer = clipboard.offer(typed.clone(), None).unwrap();
         assert!(offer.wait_until_set(WAIT).await.unwrap());
 
+        // What happens right after the offer does not hide that.
+        for clear in [false, true] {
+            let mut clipboard = open(&compositor);
+            clipboard.mime_types(soon()).unwrap();
+            compositor.copy(newer());
+            if clear {
+                compositor.clear_after_next_offer();
+            } else {
+                compositor.copy_after_next_offer(newer());
+            }
+            let mut offer = clipboard.offer(typed.clone(), None).unwrap();
+            assert!(offer.wait_until_set(WAIT).await.unwrap(), "{clear}");
+        }
+
         // Copied after the offer, so nothing was lost.
         compositor.copy_after_next_offer(newer());
         let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();

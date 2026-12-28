@@ -133,8 +133,10 @@ struct State {
     copies: u64,
     /// The device is no longer usable.
     finished: bool,
-    /// The compositor dropped this client's selection, or never took it.
-    cancelled: bool,
+    /// The compositor dropped this client's selection, or never took it. This is
+    /// [`Self::copies`] at that time. The compositor says so before it reports
+    /// what comes next, so nothing that was copied later is counted.
+    cancelled: Option<u64>,
     /// Requests for the data of this client's selection.
     requests: Vec<(String, OwnedFd)>,
     roundtrips_started: u64,
@@ -227,13 +229,14 @@ impl State {
             return;
         }
         // This client's own offer, and what has already replaced it.
-        let accounted = 1 + u64::from(self.cancelled);
+        let accounted = 1 + u64::from(self.cancelled.is_some());
         if self.selections - taking.selections_before >= accounted {
-            let newer = self.copies - taking.known_copies;
+            // The last of these copies is this client's own offer.
+            let copies = self.cancelled.unwrap_or(self.copies);
             taking.result = Some(Taken::Set {
-                replaced_newer_copy: newer > accounted,
+                replaced_newer_copy: copies - taking.known_copies > 1,
             });
-        } else if self.cancelled {
+        } else if self.cancelled.is_some() {
             taking.result = Some(Taken::Refused);
         }
     }
@@ -251,7 +254,7 @@ impl State {
     /// for a cancellation is not known yet, this waits for it.
     fn offer_end(&self) -> Option<OfferEnd> {
         let taken = self.taking.as_ref()?.result?;
-        self.cancelled.then_some(match taken {
+        self.cancelled.is_some().then_some(match taken {
             Taken::Set { .. } => OfferEnd::Replaced,
             Taken::Refused => OfferEnd::Refused,
         })
@@ -793,7 +796,7 @@ fn serve(
         if ended && readers.transfers.is_empty() {
             return Ok(());
         }
-        ensure!(state.cancelled || !state.finished, SEAT_GONE);
+        ensure!(state.cancelled.is_some() || !state.finished, SEAT_GONE);
 
         let mut fds = vec![io::poll_fd(control, libc::POLLIN)];
         if withdrawn {
