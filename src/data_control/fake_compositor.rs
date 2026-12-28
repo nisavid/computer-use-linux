@@ -90,10 +90,10 @@ struct World {
     withdrawals: u64,
     /// Another application copies this while a client reads the clipboard.
     copy_during_read: Option<Copied>,
-    /// Another application copies this right before a client's next offer, or
-    /// changes the clipboard to this right after it.
-    copy_before_offer: Option<Copied>,
-    change_after_offer: Option<Selection>,
+    /// Other applications change the clipboard to these right before and after a
+    /// client's next offer.
+    changes_before_offer: Vec<Selection>,
+    changes_after_offer: Vec<Selection>,
     /// A client's next offer is handled this much later than what comes after it.
     offer_delay: Option<Duration>,
     delayed_offer: Option<(Instant, Option<Source>)>,
@@ -150,8 +150,8 @@ impl World {
             self.delayed_offer = Some((Instant::now() + delay, source));
             return;
         }
-        if let Some(next) = self.copy_before_offer.take() {
-            self.select(Selection::Application(next), dh);
+        for next in std::mem::take(&mut self.changes_before_offer) {
+            self.select(next, dh);
         }
         match source {
             // As KWin does. It also cancels it if the clipboard is empty because
@@ -167,7 +167,7 @@ impl World {
             }
             source => self.select(source.map_or(Selection::Empty, Selection::Client), dh),
         }
-        if let Some(next) = self.change_after_offer.take() {
+        for next in std::mem::take(&mut self.changes_after_offer) {
             self.select(next, dh);
         }
     }
@@ -405,15 +405,20 @@ impl FakeCompositor {
     }
 
     pub(super) fn copy_before_next_offer(&self, copied: Copied) {
-        self.lock().world.copy_before_offer = Some(copied);
+        let mut inner = self.lock();
+        let changes = &mut inner.world.changes_before_offer;
+        changes.push(Selection::Application(copied));
     }
 
     pub(super) fn copy_after_next_offer(&self, copied: Copied) {
-        self.lock().world.change_after_offer = Some(Selection::Application(copied));
+        let mut inner = self.lock();
+        let changes = &mut inner.world.changes_after_offer;
+        changes.push(Selection::Application(copied));
     }
 
     pub(super) fn clear_after_next_offer(&self) {
-        self.lock().world.change_after_offer = Some(Selection::Empty);
+        let mut inner = self.lock();
+        inner.world.changes_after_offer.push(Selection::Empty);
     }
 
     pub(super) fn delay_next_offer(&self, delay: Duration) {

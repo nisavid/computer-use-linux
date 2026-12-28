@@ -198,7 +198,7 @@ macro_rules! dispatch_data_control {
                         source::Event::Send { mime_type, fd } => {
                             state.requests.push((mime_type, fd))
                         }
-                        source::Event::Cancelled => state.cancelled = Some(state.copies),
+                        source::Event::Cancelled => state.cancel(),
                         _ => {}
                     }
                 }

@@ -553,11 +553,21 @@ async fn an_offer_says_whether_it_replaced_a_copy_that_was_not_checked() {
         let status = offer.wait_until(WAIT, |_| false).await.unwrap();
         assert_eq!(status.end, Some(OfferEnd::Replaced));
 
-        // A cleared clipboard holds nothing to lose.
-        let clipboard = open(&compositor);
-        compositor.clear();
-        let mut offer = clipboard.offer(typed.clone(), None).unwrap();
+        compositor.copy_after_next_offer(newer());
+        compositor.copy_after_next_offer(newer());
+        let mut offer = open(&compositor).offer(typed.clone(), None).unwrap();
         assert!(!offer.wait_until_set(WAIT).await.unwrap());
+
+        // A cleared clipboard holds nothing to lose.
+        for copied_before in [false, true] {
+            let clipboard = open(&compositor);
+            if copied_before {
+                compositor.copy(newer());
+            }
+            compositor.clear();
+            let mut offer = clipboard.offer(typed.clone(), None).unwrap();
+            assert!(!offer.wait_until_set(WAIT).await.unwrap());
+        }
     }
 }
 
@@ -599,11 +609,43 @@ async fn an_offer_that_the_compositor_refuses_is_never_set() {
             assert!(!offer.check_current(WAIT).await.unwrap());
         }
 
+        // Other copies right before and after do not make it look replaced.
+        let compositor = FakeCompositor::start(protocols);
+        compositor.copy(copied(&[("text/plain", b"typed")]));
+        compositor.copy_before_next_offer(copied(&[("text/new", b"new")]));
+        compositor.copy_after_next_offer(copied(&[("text/newer", b"newer")]));
+        let mut offer = open(&compositor).offer(contents.clone(), None).unwrap();
+        let error = offer.wait_until_set(WAIT).await.unwrap_err();
+        assert!(error.to_string().contains("refused"), "{error:#}");
+
         // An empty clipboard takes it.
         let compositor = FakeCompositor::start(protocols);
         let mut offer = open(&compositor).offer(contents.clone(), None).unwrap();
         assert!(!offer.wait_until_set(WAIT).await.unwrap());
     }
+}
+
+/// The cancellation and the report of what comes next can arrive separately.
+#[test]
+fn an_offer_whose_replacement_is_not_reported_yet_was_set() {
+    let mut state = State {
+        taking: Some(Taking {
+            before: 1,
+            after: 2,
+            selections_before: 0,
+            known_selections: 0,
+            mime_types: vec!["text/plain".into()],
+            result: None,
+        }),
+        ..State::default()
+    };
+    state.end_roundtrip(1);
+    state.select(None);
+    state.end_roundtrip(2);
+    state.cancel();
+    state.judge_offer();
+    assert_eq!(state.replaced_newer_copy(), Some(false));
+    assert_eq!(state.offer_end(), Some(OfferEnd::Replaced));
 }
 
 #[tokio::test]

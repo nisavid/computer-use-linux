@@ -129,14 +129,13 @@ struct State {
     selection: Option<(Offer, MimeTypes)>,
     /// How often the clipboard has changed, counting the first report.
     selections: u64,
-    /// How many of these changes were copies: the clipboard was not just emptied.
-    copies: u64,
+    /// What the clipboard held before the last change, as [`Self::selections`] at
+    /// that time. None if it was empty.
+    replaced: Option<u64>,
     /// The device is no longer usable.
     finished: bool,
-    /// The compositor dropped this client's selection, or never took it. This is
-    /// [`Self::copies`] at that time. The compositor says so before it reports
-    /// what comes next, so nothing that was copied later is counted.
-    cancelled: Option<u64>,
+    /// The compositor dropped this client's selection, or never took it.
+    cancelled: Option<Cancelled>,
     /// Requests for the data of this client's selection.
     requests: Vec<(String, OwnedFd)>,
     roundtrips_started: u64,
@@ -154,9 +153,22 @@ struct Taking {
     after: u64,
     /// [`State::selections`] at the end of the first one.
     selections_before: u64,
-    /// [`State::copies`] when the caller last knew what was on the clipboard.
-    known_copies: u64,
+    /// [`State::selections`] when the caller last knew what was on the clipboard.
+    known_selections: u64,
+    /// The names in the offer, as the compositor would report them.
+    mime_types: Vec<String>,
     result: Option<Taken>,
+}
+
+/// The state of the clipboard when the compositor cancelled the offer.
+#[derive(Clone, Copy)]
+struct Cancelled {
+    /// The clipboard held formats with the names of this client's offer. Nothing
+    /// else tells a client whose formats these are. So after a refusal, another
+    /// copy with exactly these names can pass for the offer.
+    looked_set: bool,
+    /// [`State::replaced`] at that time.
+    replaced: Option<u64>,
 }
 
 /// What the compositor did with an offer.
@@ -174,6 +186,19 @@ struct MimeTypes {
     too_many: bool,
 }
 
+impl MimeTypes {
+    fn add(&mut self, mime_type: String) {
+        if mime_type == ONLY_REPLACE_EMPTY || self.names.contains(&mime_type) {
+            return;
+        }
+        if self.names.len() < MAX_FORMATS {
+            self.names.push(mime_type);
+        } else {
+            self.too_many = true;
+        }
+    }
+}
+
 impl State {
     fn global(&self, wanted: &str) -> Option<u32> {
         let mut globals = self.globals.iter();
@@ -185,16 +210,8 @@ impl State {
     }
 
     fn add_mime_type(&mut self, offer: &ObjectId, mime_type: String) {
-        let Some(mime_types) = self.introduced.get_mut(offer) else {
-            return;
-        };
-        if mime_type == ONLY_REPLACE_EMPTY || mime_types.names.contains(&mime_type) {
-            return;
-        }
-        if mime_types.names.len() < MAX_FORMATS {
-            mime_types.names.push(mime_type);
-        } else {
-            mime_types.too_many = true;
+        if let Some(mime_types) = self.introduced.get_mut(offer) {
+            mime_types.add(mime_type);
         }
     }
 
@@ -203,7 +220,7 @@ impl State {
             let mime_types = self.introduced.remove(&offer.id()).unwrap_or_default();
             (offer, mime_types)
         });
-        self.copies += u64::from(selection.is_some());
+        self.replaced = self.selection.is_some().then_some(self.selections);
         if let Some((old, _)) = std::mem::replace(&mut self.selection, selection) {
             old.destroy();
         }
@@ -229,16 +246,33 @@ impl State {
             return;
         }
         // This client's own offer, and what has already replaced it.
-        let accounted = 1 + u64::from(self.cancelled.is_some());
-        if self.selections - taking.selections_before >= accounted {
-            // The last of these copies is this client's own offer.
-            let copies = self.cancelled.unwrap_or(self.copies);
-            taking.result = Some(Taken::Set {
-                replaced_newer_copy: copies - taking.known_copies > 1,
-            });
-        } else if self.cancelled.is_some() {
-            taking.result = Some(Taken::Refused);
-        }
+        let expected = 1 + u64::from(self.cancelled.is_some());
+        let is_complete = self.selections - taking.selections_before >= expected;
+        // Its offer is the last change, or was until the cancellation.
+        let replaced = match self.cancelled {
+            None if is_complete => self.replaced,
+            None => return,
+            Some(cancelled) if is_complete && cancelled.looked_set => cancelled.replaced,
+            Some(_) => {
+                taking.result = Some(Taken::Refused);
+                return;
+            }
+        };
+        taking.result = Some(Taken::Set {
+            replaced_newer_copy: replaced.is_some_and(|copy| copy > taking.known_selections),
+        });
+    }
+
+    /// The compositor says this before it reports what comes next.
+    fn cancel(&mut self) {
+        // It may have set the offer some time ago.
+        self.judge_offer();
+        let names = self.selection.as_ref().map(|(_, offered)| &offered.names);
+        let own_names = self.taking.as_ref().map(|taking| &taking.mime_types);
+        self.cancelled = Some(Cancelled {
+            looked_set: names == own_names,
+            replaced: self.replaced,
+        });
     }
 
     fn replaced_newer_copy(&self) -> Option<bool> {
@@ -754,6 +788,8 @@ fn serve(
         ..
     } = clipboard;
     let names = formats.iter().map(|format| format.mime_type.as_str());
+    let mut offered = MimeTypes::default();
+    names.clone().for_each(|name| offered.add(name.to_string()));
     let source = manager.source(names, &queue.handle());
     let before = start_roundtrip(&connection, &queue, &mut state);
     device.set_selection(&source);
@@ -762,7 +798,8 @@ fn serve(
         before,
         after,
         selections_before: state.selections,
-        known_copies: state.copies,
+        known_selections: state.selections,
+        mime_types: offered.names,
         result: None,
     });
 
