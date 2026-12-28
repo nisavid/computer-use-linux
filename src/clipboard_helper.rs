@@ -330,6 +330,10 @@ impl Keeper {
 
     /// Replace the offer with a new one, unless something else already did. After
     /// an error, the old one is as it was.
+    ///
+    /// The protocol can only set the clipboard unconditionally. So this overwrites
+    /// a copy that is made after the check but before the compositor handles the
+    /// new offer, and nobody is told: the only report has been sent.
     async fn offer_again(&mut self) -> Result<()> {
         let clipboard = Clipboard::connect(Instant::now() + STEP_LIMIT)?;
         if self.offer.check_current(STEP_LIMIT).await? {

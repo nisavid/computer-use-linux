@@ -283,7 +283,10 @@ The fork carries these runtime behavior changes:
   names, and ends once something else is copied. If the contents are marked as
   secret, it also gives them up after the fourth late answer to a request for the
   mark. They are then gone from the clipboard, and Klipper may put its newest
-  entry there. Nothing starts the process yet (#130).
+  entry there. Before each new offer it checks that nothing else was copied. A
+  copy made between that check and the new offer is overwritten without notice,
+  because the protocol cannot set the clipboard only on a condition. Nothing
+  starts the process yet (#130).
   The module is public, but hidden from the documentation, so that
   `tests/clipboard_helper.rs` can use it with the built program.
 - `src/x11_display.rs`: pre-capture image budgets, bounded incoming X11 frames
