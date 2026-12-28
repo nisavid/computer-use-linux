@@ -263,7 +263,8 @@ The fork carries these runtime behavior changes:
   can hold formats back until they are released, and give them out no more once
   the answer to a request for one of them, the mark, was late. If a limit is hit,
   a read leaves out image encodings only where it has a PNG, and otherwise
-  fails. Nothing uses the module yet; the KDE paste route will (#130). Its one
+  fails. So far only `src/clipboard_helper.rs` uses the module; the KDE paste
+  route will (#130). Its one
   KDE-specific behavior: a read leaves out `application/x-kde-onlyReplaceEmpty`,
   which Klipper adds when it refills an empty clipboard, because KWin refuses
   such contents while the clipboard holds anything. An offer that the compositor
@@ -279,7 +280,10 @@ The fork carries these runtime behavior changes:
   after a paste, also when the server ends. The server starts it from its own
   program with the argument `keep-clipboard`, which the help does not list, and
   hands it the contents over a pipe. It replaces only the paste that the server
-  names, and ends once something else is copied. Nothing starts it yet (#130).
+  names, and ends once something else is copied. If the contents are marked as
+  secret, it also gives them up after the fourth late answer to a request for the
+  mark. They are then gone from the clipboard, and Klipper may put its newest
+  entry there. Nothing starts the process yet (#130).
   The module is public, but hidden from the documentation, so that
   `tests/clipboard_helper.rs` can use it with the built program.
 - `src/x11_display.rs`: pre-capture image budgets, bounded incoming X11 frames

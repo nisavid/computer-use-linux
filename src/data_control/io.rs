@@ -17,8 +17,16 @@ use std::{
     time::Instant,
 };
 
+/// The compositor's socket, as the environment names it.
+pub(crate) fn wayland_socket() -> Result<PathBuf> {
+    socket_path(
+        std::env::var_os("WAYLAND_DISPLAY"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
 pub(super) fn connect(deadline: Instant) -> Result<UnixStream> {
-    let path = super::wayland_socket()?;
+    let path = wayland_socket()?;
     let path = path.to_str().context("Wayland socket path is not UTF-8")?;
     crate::x11_display::connect_unix(path, deadline)
         .context("failed to connect to the Wayland compositor")

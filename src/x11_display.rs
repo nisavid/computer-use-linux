@@ -206,7 +206,12 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "X server query deadline exceeded"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the display server did not answer in time",
+            )
+        })
 }
 
 fn poll_until(fd: RawFd, mode: PollMode, deadline: Instant) -> io::Result<()> {

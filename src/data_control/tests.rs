@@ -311,7 +311,6 @@ async fn an_offer_serves_every_format_and_reports_each_use() {
     ];
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
-        let before = Instant::now();
         let mut offer = open(&compositor).offer(formats(contents), None).unwrap();
         compositor.wait_for_mime_types(&["x-example-mark", "text/plain", "image/png"]);
         assert_eq!(offer.status().formats, vec![FormatUse::default(); 3]);
@@ -321,13 +320,6 @@ async fn an_offer_serves_every_format_and_reports_each_use() {
         let status = status.await.unwrap();
         let mark = &status.formats[0];
         assert_eq!((mark.requested, mark.failed), (1, 0));
-        let answer = mark.slowest_answer.unwrap();
-        assert!(before <= offer.offered_at());
-        assert!(offer.offered_at() <= answer.asked_after);
-        assert!(answer.asked_after <= answer.seen);
-        assert_eq!(mark.first_requested, Some(answer.seen));
-        assert!(answer.seen <= answer.ended);
-        assert_eq!(mark.last_delivered, Some(answer.ended));
         assert_eq!(status.formats[1], FormatUse::default());
 
         for _ in 0..2 {
@@ -363,7 +355,7 @@ async fn an_answer_says_after_which_time_it_was_asked_for() {
     let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 2);
     let answer = status.await.unwrap().formats[0].slowest_answer.unwrap();
     assert!(checked - WAIT < answer.asked_after && answer.asked_after <= asked);
-    assert!(asked <= answer.seen && drained <= answer.ended);
+    assert!(drained <= answer.ended);
     assert!(answer.longest_wait() >= SHORT);
 }
 
@@ -398,27 +390,9 @@ async fn a_slow_reader_is_not_delivered_and_holds_up_nobody() {
         (0, 0)
     );
 
-    let drained = Instant::now();
     assert_eq!(read_all(slow), image);
     let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 1);
-    assert!(status.await.unwrap().formats[0].last_delivered.unwrap() >= drained);
-}
-
-#[tokio::test]
-async fn a_stalled_compositor_counts_towards_the_delivery_time() {
-    let compositor = FakeCompositor::start(Protocols::Ext);
-    let clipboard = open(&compositor);
-    compositor.freeze();
-    let mut offer = clipboard
-        .offer(formats(&[("text/plain", b"typed")]), None)
-        .unwrap();
-    std::thread::sleep(SHORT);
-    compositor.thaw();
-    compositor.wait_for_mime_types(&["text/plain"]);
-    assert_eq!(read_all(compositor.request("text/plain")), b"typed");
-    let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 1);
-    let delivered = status.await.unwrap().formats[0].last_delivered.unwrap();
-    assert!(delivered - offer.offered_at() >= SHORT);
+    status.await.unwrap();
 }
 
 #[tokio::test]

@@ -10,7 +10,8 @@ mod cli;
 pub mod clipboard_helper;
 mod command_runner;
 mod cosmic_helper;
-// Nothing uses it until the KDE paste route does (#130).
+// So far only the clipboard helper uses it, and not all of it. The KDE paste
+// route will use the rest (#130).
 #[expect(dead_code)]
 mod data_control;
 #[path = "diagnostics.rs"]

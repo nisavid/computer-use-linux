@@ -7,9 +7,7 @@
 //! it, reports, and then stays until something else is copied. It never gets the
 //! text that was pasted.
 
-use crate::data_control::{
-    wayland_socket, Access, ActiveOffer, Clipboard, Guard, OfferStatus, MAX_FORMATS,
-};
+use crate::data_control::{wayland_socket, Access, ActiveOffer, Clipboard, Guard, OfferStatus};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,8 +28,8 @@ pub use crate::data_control::Format;
 /// users, so the help does not list it.
 pub(crate) const COMMAND: &str = "keep-clipboard";
 
-/// The most that one process keeps.
-const MAX_BYTES: usize = 64 << 20;
+/// The most that one process keeps, so the most that the server may save.
+pub(crate) const MAX_BYTES: usize = 64 << 20;
 const MAX_HEADER_BYTES: u64 = 1 << 20;
 const MAX_REPORT_BYTES: u64 = 64 << 10;
 
@@ -39,8 +37,8 @@ const MAX_REPORT_BYTES: u64 = 64 << 10;
 const STEP_LIMIT: Duration = Duration::from_secs(2);
 
 /// Klipper gives up on the mark after a second. An answer that can have taken
-/// longer than this counts as too late.
-const MARK_LIMIT: Duration = Duration::from_millis(500);
+/// longer than this counts as too late, for the paste as for the old contents.
+pub(crate) const MARK_LIMIT: Duration = Duration::from_millis(500);
 
 /// How often the contents are offered again after a late answer to a request for
 /// the mark.
@@ -237,14 +235,6 @@ fn receive(mut input: impl BufRead) -> Result<Contents> {
         .read_until(b'\n', &mut line)?;
     ensure!(line.last() == Some(&b'\n'), "the header is incomplete");
     let header: Header = serde_json::from_slice(&line).context("the header is invalid")?;
-    ensure!(
-        (1..=MAX_FORMATS).contains(&header.formats.len()),
-        "the number of formats is invalid"
-    );
-    ensure!(
-        header.mark.is_none_or(|mark| mark < header.formats.len()),
-        "the mark is not one of the formats"
-    );
     let mut sizes = header.formats.iter().map(|format| format.bytes);
     let total = sizes.try_fold(0usize, |total, bytes| total.checked_add(bytes));
     ensure!(

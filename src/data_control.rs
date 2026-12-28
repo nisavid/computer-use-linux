@@ -16,6 +16,8 @@ mod fake_compositor;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use io::wayland_socket;
+
 use anyhow::{bail, ensure, Context, Result};
 use protocol::{Device, Manager, Offer};
 use std::{
@@ -25,7 +27,6 @@ use std::{
     io::{pipe, ErrorKind, Read, Write},
     os::fd::{AsFd, OwnedFd},
     os::unix::net::UnixStream,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -36,7 +37,7 @@ use wayland_client::{
     Connection, EventQueue, Proxy,
 };
 
-pub(crate) const MAX_FORMATS: usize = 64;
+const MAX_FORMATS: usize = 64;
 const MAX_MIME_TYPE_BYTES: usize = 1024;
 
 /// The image encoding to keep if a limit does not allow all of them.
@@ -105,14 +106,6 @@ pub(crate) struct Guard {
     /// Hold back the other formats until [`ActiveOffer::release`]. Readers that
     /// ask earlier wait for that.
     pub(crate) hold: bool,
-}
-
-/// The compositor's socket, as the environment names it.
-pub(crate) fn wayland_socket() -> Result<PathBuf> {
-    io::socket_path(
-        std::env::var_os("WAYLAND_DISPLAY"),
-        std::env::var_os("XDG_RUNTIME_DIR"),
-    )
 }
 
 /// A connection to the compositor's clipboard. Its methods block, each no longer
@@ -459,7 +452,6 @@ impl Clipboard {
             end: None,
             checks_answered: 0,
         });
-        let offered_at = Instant::now();
         std::thread::Builder::new()
             .name("clipboard-offer".to_string())
             .spawn(move || {
@@ -476,7 +468,6 @@ impl Clipboard {
             status,
             control,
             checks_sent: 0,
-            offered_at,
         })
     }
 }
@@ -562,7 +553,6 @@ struct Transfer {
     file: File,
     format: usize,
     asked_after: Instant,
-    seen: Instant,
     sent: usize,
     last_progress: Instant,
 }
@@ -618,6 +608,15 @@ struct Readers<'a> {
     transfers: Vec<Transfer>,
 }
 
+enum Turn {
+    Now,
+    /// After the caller has released it.
+    Release,
+    /// After the mark, whose answer decides about it.
+    Mark,
+    Never,
+}
+
 impl<'a> Readers<'a> {
     fn new(formats: &'a [Format], guard: Option<Guard>) -> Self {
         Self {
@@ -638,6 +637,17 @@ impl<'a> Readers<'a> {
         self.transfers.iter().any(|t| self.is_mark(t.format))
     }
 
+    /// When a reader of this format gets data.
+    fn turn(&self, format: usize, mark_is_open: bool) -> Turn {
+        match self.access {
+            _ if self.is_mark(format) => Turn::Now,
+            Access::Refused => Turn::Never,
+            Access::Held => Turn::Release,
+            Access::Open if mark_is_open => Turn::Mark,
+            Access::Open => Turn::Now,
+        }
+    }
+
     /// Take a request that had not arrived by `asked_after`.
     fn accept(&mut self, mime_type: &str, fd: OwnedFd, asked_after: Instant) {
         let mut formats = self.formats.iter();
@@ -645,19 +655,16 @@ impl<'a> Readers<'a> {
         let Some(format) = formats.position(|format| format.mime_type == mime_type) else {
             return;
         };
-        let seen = Instant::now();
         self.uses[format].requested += 1;
-        self.uses[format].first_requested.get_or_insert(seen);
         match io::nonblocking(fd) {
             Ok(file) => self.transfers.push(Transfer {
                 file,
                 format,
                 asked_after,
-                seen,
                 sent: 0,
-                last_progress: seen,
+                last_progress: Instant::now(),
             }),
-            Err(_) => self.end(format, asked_after, seen, false),
+            Err(_) => self.end(format, asked_after, false),
         }
     }
 
@@ -676,15 +683,12 @@ impl<'a> Readers<'a> {
                 self.transfers.push(transfer);
                 continue;
             }
-            let progress = match self.access {
-                _ if marks => transfer.advance(&self.formats[transfer.format].bytes),
-                Access::Refused => Err(ErrorKind::PermissionDenied.into()),
+            let progress = match self.turn(transfer.format, mark_is_open) {
                 // Nothing can release it any more.
-                Access::Held if ended => Err(ErrorKind::PermissionDenied.into()),
-                Access::Open if !mark_is_open => {
-                    transfer.advance(&self.formats[transfer.format].bytes)
-                }
-                Access::Held | Access::Open => transfer.hold().map(|()| false),
+                Turn::Release if ended => Err(ErrorKind::PermissionDenied.into()),
+                Turn::Release | Turn::Mark => transfer.hold().map(|()| false),
+                Turn::Now => transfer.advance(&self.formats[transfer.format].bytes),
+                Turn::Never => Err(ErrorKind::PermissionDenied.into()),
             };
             let delivered = match progress {
                 Ok(false) if !cut_off => {
@@ -694,23 +698,15 @@ impl<'a> Readers<'a> {
                 Ok(done) => done,
                 Err(_) => false,
             };
-            let Transfer {
-                file,
-                format,
-                asked_after,
-                seen,
-                ..
-            } = transfer;
             // Tells the reader that this was all.
-            drop(file);
-            self.end(format, asked_after, seen, delivered);
+            drop(transfer.file);
+            self.end(transfer.format, transfer.asked_after, delivered);
         }
     }
 
-    fn end(&mut self, format: usize, asked_after: Instant, seen: Instant, delivered: bool) {
+    fn end(&mut self, format: usize, asked_after: Instant, delivered: bool) {
         let answer = Answer {
             asked_after,
-            seen,
             ended: Instant::now(),
         };
         self.uses[format].add(answer, delivered);
@@ -725,12 +721,11 @@ impl<'a> Readers<'a> {
     fn poll_fds(&self) -> impl Iterator<Item = libc::pollfd> + '_ {
         let mark_is_open = self.mark_is_open();
         self.transfers.iter().map(move |transfer| {
-            let waits = self.access == Access::Held || mark_is_open;
-            // Without an event to wait for, poll still tells when a reader leaves.
-            let events = if waits && !self.is_mark(transfer.format) {
-                0
-            } else {
-                libc::POLLOUT
+            let events = match self.turn(transfer.format, mark_is_open) {
+                Turn::Now => libc::POLLOUT,
+                // Without an event to wait for, poll still tells when a reader
+                // leaves.
+                _ => 0,
             };
             io::poll_fd(&transfer.file, events)
         })
@@ -884,10 +879,6 @@ pub(crate) struct FormatUse {
     pub(crate) delivered: u32,
     /// The reader left, stalled, or was cut off or refused.
     pub(crate) failed: u32,
-    /// When the thread first saw a request. The client can have asked earlier: see
-    /// [`Answer::asked_after`].
-    pub(crate) first_requested: Option<Instant>,
-    pub(crate) last_delivered: Option<Instant>,
     /// Of all answers so far, the one that may have kept its reader waiting
     /// longest.
     pub(crate) slowest_answer: Option<Answer>,
@@ -897,7 +888,6 @@ impl FormatUse {
     fn add(&mut self, answer: Answer, delivered: bool) {
         if delivered {
             self.delivered += 1;
-            self.last_delivered = Some(answer.ended);
         } else {
             self.failed += 1;
         }
@@ -912,8 +902,6 @@ pub(crate) struct Answer {
     /// The thread's previous read of the connection, at which the request had not
     /// arrived. Nothing tells the thread when it did arrive.
     pub(crate) asked_after: Instant,
-    /// When the thread saw the request.
-    pub(crate) seen: Instant,
     /// When the pipe was closed, whether or not everything was delivered.
     pub(crate) ended: Instant,
 }
@@ -975,16 +963,9 @@ pub(crate) struct ActiveOffer {
     /// Carries orders to the thread, a byte each.
     control: UnixStream,
     checks_sent: u64,
-    offered_at: Instant,
 }
 
 impl ActiveOffer {
-    /// A time just before the compositor was asked to set the clipboard, so
-    /// before any client could see the offer.
-    pub(crate) fn offered_at(&self) -> Instant {
-        self.offered_at
-    }
-
     pub(crate) fn status(&self) -> OfferStatus {
         self.status.borrow().clone()
     }
