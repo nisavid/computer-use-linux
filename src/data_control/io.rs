@@ -89,6 +89,13 @@ pub(super) fn nonblocking(fd: OwnedFd) -> io::Result<File> {
     Ok(File::from(fd))
 }
 
+/// Whether nobody holds the reading end of a pipe any more.
+pub(super) fn reader_is_gone(writer: &File) -> io::Result<bool> {
+    let mut fds = [poll_fd(writer, 0)];
+    poll(&mut fds, Some(Instant::now()))?;
+    Ok(fds[0].revents & libc::POLLERR != 0)
+}
+
 pub(super) fn should_retry(error: &io::Error) -> bool {
     matches!(
         error.kind(),

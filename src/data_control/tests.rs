@@ -122,6 +122,22 @@ fn the_size_limit_covers_all_formats_together() {
 }
 
 #[test]
+fn only_so_many_format_names_are_kept() {
+    let names: Vec<_> = (0..1000).map(|n| format!("x-example/{n}")).collect();
+    let copy = |count| names[..count].iter().map(|name| (name.clone(), Vec::new()));
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    let mut clipboard = open(&compositor);
+    compositor.copy(copy(MAX_FORMATS).collect());
+    assert_eq!(clipboard.read(LIMIT, soon()).unwrap().len(), MAX_FORMATS);
+
+    compositor.copy(copy(names.len()).collect());
+    let error = clipboard.read(LIMIT, soon()).unwrap_err();
+    assert!(format!("{error:#}").contains("64 formats"), "{error:#}");
+    let (_, kept) = clipboard.state.selection.as_ref().unwrap();
+    assert!(kept.names.len() <= MAX_FORMATS, "{}", kept.names.len());
+}
+
+#[test]
 fn a_copy_made_during_a_read_is_read_instead() {
     for protocols in EACH {
         let compositor = FakeCompositor::start(protocols);
@@ -183,9 +199,13 @@ async fn an_offer_serves_every_format_and_reports_each_use() {
         let status = status.await.unwrap();
         let mark = &status.formats[0];
         assert_eq!((mark.requested, mark.failed), (1, 0));
+        let answer = mark.slowest_answer.unwrap();
         assert!(before <= offer.offered_at());
-        assert!(offer.offered_at() <= mark.first_requested.unwrap());
-        assert!(mark.first_requested <= mark.last_delivered);
+        assert!(offer.offered_at() <= answer.asked_after);
+        assert!(answer.asked_after <= answer.seen);
+        assert_eq!(mark.first_requested, Some(answer.seen));
+        assert!(answer.seen <= answer.ended);
+        assert_eq!(mark.last_delivered, Some(answer.ended));
         assert_eq!(status.formats[1], FormatUse::default());
 
         for _ in 0..2 {
@@ -196,6 +216,33 @@ async fn an_offer_serves_every_format_and_reports_each_use() {
         assert_eq!(status.await.unwrap().formats[1].delivered, 2);
         assert!(offer.is_current());
     }
+}
+
+/// The thread cannot see when a request arrived, only that it was not there at
+/// the read before.
+#[tokio::test]
+async fn an_answer_says_after_which_time_it_was_asked_for() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    let image = image();
+    let contents: &[(&str, &[u8])] = &[("image/png", &image), ("text/plain", b"typed")];
+    let mut offer = open(&compositor).offer(formats(contents)).unwrap();
+    compositor.wait_for_mime_types(&["image/png", "text/plain"]);
+    // Each check makes the thread read the connection.
+    assert!(offer.check_current(WAIT).await.unwrap());
+    let checked = Instant::now();
+    assert!(offer.check_current(WAIT).await.unwrap());
+    let asked = Instant::now();
+    let slow = compositor.request("image/png");
+    std::thread::sleep(SHORT);
+    let drained = Instant::now();
+    assert_eq!(read_all(slow), image);
+    // A quick one later does not hide the slow one.
+    drop(read_all(compositor.request("image/png")));
+    let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 2);
+    let answer = status.await.unwrap().formats[0].slowest_answer.unwrap();
+    assert!(checked - WAIT < answer.asked_after && answer.asked_after <= asked);
+    assert!(asked <= answer.seen && drained <= answer.ended);
+    assert!(answer.longest_wait() >= SHORT);
 }
 
 #[tokio::test]
@@ -229,9 +276,27 @@ async fn a_slow_reader_is_not_delivered_and_holds_up_nobody() {
         (0, 0)
     );
 
+    let drained = Instant::now();
     assert_eq!(read_all(slow), image);
     let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 1);
-    status.await.unwrap();
+    assert!(status.await.unwrap().formats[0].last_delivered.unwrap() >= drained);
+}
+
+#[tokio::test]
+async fn a_stalled_compositor_counts_towards_the_delivery_time() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    let clipboard = open(&compositor);
+    compositor.freeze();
+    let mut offer = clipboard
+        .offer(formats(&[("text/plain", b"typed")]))
+        .unwrap();
+    std::thread::sleep(SHORT);
+    compositor.thaw();
+    compositor.wait_for_mime_types(&["text/plain"]);
+    assert_eq!(read_all(compositor.request("text/plain")), b"typed");
+    let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 1);
+    let delivered = status.await.unwrap().formats[0].last_delivered.unwrap();
+    assert!(delivered - offer.offered_at() >= SHORT);
 }
 
 #[tokio::test]
@@ -256,6 +321,54 @@ async fn a_reader_that_leaves_or_stalls_is_a_failed_delivery() {
         (2, 0)
     );
     assert!(offer.is_current());
+}
+
+#[tokio::test]
+async fn an_empty_format_is_not_delivered_to_a_reader_that_left() {
+    let compositor = FakeCompositor::start(Protocols::Ext);
+    let offer = open(&compositor).offer(formats(&[("x-example-empty", b"")]));
+    let mut offer = offer.unwrap();
+    compositor.wait_for_mime_types(&["x-example-empty"]);
+    drop(compositor.request("x-example-empty"));
+    let status = offer.wait_until(WAIT, |status| {
+        status.formats[0].delivered + status.formats[0].failed == 1
+    });
+    assert_eq!(status.await.unwrap().formats[0].failed, 1);
+    assert_eq!(read_all(compositor.request("x-example-empty")), b"");
+    let status = offer.wait_until(WAIT, |status| status.formats[0].delivered == 1);
+    status.await.unwrap();
+}
+
+/// Each read makes room, so this reader never counts as stalled.
+#[tokio::test]
+async fn a_trickling_reader_does_not_keep_an_ended_offer_alive() {
+    let image = vec![7; 4_000_000];
+    for replaced in [true, false] {
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        let offer = open(&compositor).offer(formats(&[("image/png", &image)]));
+        let mut offer = offer.unwrap();
+        compositor.wait_for_mime_types(&["image/png"]);
+        let mut slow = compositor.request("image/png");
+        let status = offer.wait_until(WAIT, |status| status.formats[0].requested == 1);
+        status.await.unwrap();
+        if replaced {
+            compositor.copy(copied(&[("text/plain", b"newer")]));
+        } else {
+            drop(offer);
+        }
+        let started = Instant::now();
+        let mut left = image.len();
+        loop {
+            let count = slow.read(&mut [0; 8192]).unwrap();
+            if count == 0 {
+                break;
+            }
+            left -= count;
+            assert!(started.elapsed() < LAST_READERS + WAIT);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(left > 0);
+    }
 }
 
 #[tokio::test]
@@ -356,6 +469,19 @@ async fn a_lost_compositor_ends_the_offer() {
         let status = offer.wait_until(WAIT, |_| false).await.unwrap();
         assert!(matches!(status.end, Some(OfferEnd::Lost(_))), "{status:?}");
         assert!(!offer.check_current(WAIT).await.unwrap());
+    }
+}
+
+/// A check can meet the end of the offer at any point.
+#[tokio::test]
+async fn a_check_of_a_lost_offer_says_that_it_is_gone() {
+    for _ in 0..50 {
+        let compositor = FakeCompositor::start(Protocols::Ext);
+        let offer = open(&compositor).offer(formats(&[("text/plain", b"typed")]));
+        let mut offer = offer.unwrap();
+        assert!(offer.check_current(WAIT).await.unwrap());
+        compositor.finish_devices();
+        while offer.check_current(WAIT).await.unwrap() {}
     }
 }
 
