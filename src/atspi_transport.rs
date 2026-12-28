@@ -415,9 +415,11 @@ async fn open_socket(address: &Address) -> Result<(BoxedSplit, Address)> {
     bail!("too many indirect accessibility bus addresses")
 }
 
-/// Descriptors received with the fixed header must reach zbus as descriptors
-/// of the current message. Its `already_received_fds` argument instead denotes
-/// descriptors buffered across messages, so deliver ours on the next body read.
+/// Holds descriptors received with the fixed header and delivers them to zbus
+/// on the next body read. zbus queues every descriptor in
+/// `already_received_fds`, and each message takes as many as its header counts.
+/// Extras wait there for later messages and count toward `MAX_FRAME_FDS`, so an
+/// excess fails the connection.
 #[derive(Debug)]
 struct DeferredRead {
     inner: Box<dyn ReadHalf>,
@@ -748,8 +750,7 @@ mod tests {
         message[12..16].copy_from_slice(&fields.to_ne_bytes());
         message.resize(message.len().next_multiple_of(8), 0);
 
-        // The session bus is read through zbus's own transport, the accessibility
-        // bus through the bounded one.
+        // Cover both transports the server uses: zbus's own and the bounded one.
         for bounded in [false, true] {
             let (server, client) = tokio::net::UnixStream::pair().unwrap();
             let server = server.into_std().unwrap();
