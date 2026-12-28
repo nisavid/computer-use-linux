@@ -309,6 +309,9 @@ impl Keeper {
     /// but the mark. The same contents in a new offer make clipboard managers ask
     /// again. If that is late too often, this ends. The contents are then lost,
     /// and Klipper may put its newest entry on the clipboard.
+    ///
+    /// This also ends if a new offer has overwritten a newer copy. That copy may
+    /// be Klipper's newest entry.
     async fn keep(mut self) -> Result<()> {
         for repeats_left in (0..=REPEATS).rev() {
             let refused = |status: &OfferStatus| status.access == Access::Refused;
@@ -317,11 +320,20 @@ impl Keeper {
                 self.offer.finished().await;
                 return Ok(());
             }
-            while repeats_left > 0 && self.offer_again().await.is_err() {
-                // The old offer still keeps the clipboard from being empty.
-                let ended = self.offer.wait_until(RETRY_AFTER, |_| false);
-                if ended.await.is_ok() {
-                    break;
+            if repeats_left == 0 {
+                break;
+            }
+            loop {
+                match self.offer_again().await {
+                    Ok(false) => break,
+                    Ok(true) => bail!("a newer copy was overwritten"),
+                    // The old offer still keeps the clipboard from being empty.
+                    Err(_) => {
+                        let ended = self.offer.wait_until(RETRY_AFTER, |_| false);
+                        if ended.await.is_ok() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -333,17 +345,19 @@ impl Keeper {
     ///
     /// The protocol can only set the clipboard unconditionally. So this overwrites
     /// a copy that is made after the check but before the compositor handles the
-    /// new offer, and nobody is told: the only report has been sent.
-    async fn offer_again(&mut self) -> Result<()> {
+    /// new offer. Returns whether that happened. The only report has been sent, so
+    /// nobody else learns of it.
+    async fn offer_again(&mut self) -> Result<bool> {
         let clipboard = Clipboard::connect(Instant::now() + STEP_LIMIT)?;
-        if self.offer.check_current(STEP_LIMIT).await? {
-            let mut next = clipboard.offer(self.formats.clone(), self.guard)?;
-            // From now on the compositor can set it at any time, however slow it
-            // is. To withdraw it, or the old one before that, would empty the
-            // clipboard. So this waits for as long as it takes.
-            next.wait_until_set(Duration::MAX).await?;
-            self.offer = next;
+        if !self.offer.check_current(STEP_LIMIT).await? {
+            return Ok(false);
         }
-        Ok(())
+        let mut next = clipboard.offer(self.formats.clone(), self.guard)?;
+        // From now on the compositor can set it at any time, however slow it is. To
+        // withdraw it, or the old one before that, would empty the clipboard. So
+        // this waits for as long as it takes.
+        let overwrote_newer_copy = next.wait_until_set(Duration::MAX).await?;
+        self.offer = next;
+        Ok(overwrote_newer_copy)
     }
 }

@@ -303,6 +303,30 @@ async fn a_marked_secret_is_offered_again_after_a_late_answer() {
     assert_eq!(compositor.withdrawals(), 1);
 }
 
+/// The protocol cannot prevent this. But the old contents must not stay in the
+/// place of the user's copy.
+#[tokio::test]
+async fn a_helper_that_overwrites_a_newer_copy_gives_up_the_clipboard() {
+    for protocols in [Protocols::Ext, Protocols::Wlr] {
+        let desktop = Desktop::new(protocols);
+        let compositor = &desktop.compositor;
+        let old = contents(&[("text/plain", b"old"), (MARK, b"secret")], Some(1));
+        assert_eq!(desktop.restore(&old).await, RESTORED);
+        let helper = compositor.owner();
+        let (sender, changes) = std::sync::mpsc::channel();
+        compositor.watch(sender);
+        let mark = desktop.ask_late(helper, || {
+            compositor.copy_before_next_offer(copied(&[("text/new", b"new")]));
+        });
+        assert_eq!(read_all(mark), b"secret");
+        wait_for("the helper stays", || has_ended(helper));
+        compositor.wait_for_mime_types(&[]);
+        let changes: Vec<_> = changes.try_iter().map(|change| change.mime_types).collect();
+        // Now a clipboard manager can put the user's copy back.
+        assert_eq!(changes, [&["text/new"][..], &["text/plain", MARK], &[]]);
+    }
+}
+
 /// Longer than any step of the helper may take.
 #[tokio::test]
 async fn a_slow_compositor_after_a_late_answer_loses_nothing() {
