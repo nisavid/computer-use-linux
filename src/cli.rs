@@ -131,6 +131,8 @@ pub(crate) async fn run_from_env() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
+            // A KWin listing leaves its temporary script to unload.
+            crate::windowing::backends::kwin::finish_unloads().await;
             Ok(())
         }
         Some("setup-window-targeting") => {
