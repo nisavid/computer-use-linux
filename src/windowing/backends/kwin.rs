@@ -24,9 +24,11 @@ pub const KWIN_BACKEND: &str = "kwin";
 const KWIN_SCRIPT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The time one `unloadScript` call may take before it is given up.
 const KWIN_UNLOAD_TIMEOUT: Duration = Duration::from_secs(1);
-/// The most window queries that can have a script in KWin at once. Each holds a
-/// slot from before it loads its script until that script's unload has ended, so
-/// that unloads cannot pile up while KWin does not answer them.
+/// The most window queries and pending unloads, taken together, that can exist
+/// at once, so that unloads cannot pile up while KWin does not answer them. A
+/// query holds a slot from before it loads its script until that script's unload
+/// has ended. An unload is given up after `KWIN_UNLOAD_TIMEOUT`, which can leave
+/// its script loaded, so this is no limit on the scripts in KWin.
 const KWIN_SCRIPT_SLOTS: u32 = 16;
 const KWIN_SCRIPTING_SERVICE: &str = "org.kde.KWin";
 const KWIN_SCRIPTING_OBJECT_PATH: &str = "/Scripting";
@@ -36,7 +38,7 @@ const KWIN_CALLBACK_INTERFACE: &str = "dev.avifenesh.ComputerUseLinux.KWinWindow
 static KWIN_PLUGIN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static KWIN_SCRIPTS: KwinScripts = KwinScripts::new(KWIN_SCRIPT_SLOTS);
 
-/// The slots for scripts in KWin.
+/// The slots that window queries and their pending unloads hold.
 struct KwinScripts {
     slots: Semaphore,
     count: u32,
@@ -1633,7 +1635,7 @@ mod transaction_tests {
     }
 
     #[tokio::test]
-    async fn scripts_that_kwin_does_not_unload_are_limited() {
+    async fn a_query_waits_while_pending_unloads_hold_every_slot() {
         let kwin = FakeKwin::start(FakeKwinBehavior::Answer, FakeUnload::Never).await;
         let scripts = own_scripts(2);
         let paths = QueryPaths::default();

@@ -130,9 +130,11 @@ pub(crate) async fn run_from_env() -> Result<()> {
                     })
                 }
             };
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            // A KWin listing leaves its temporary script to unload.
+            // A KWin listing leaves its temporary script to unload. Wait for that
+            // before printing: `println!` panics on a closed stdout, which would
+            // drop the unload, and the output can be what prompts a Ctrl-C.
             crate::windowing::backends::kwin::finish_unloads().await;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Some("setup-window-targeting") => {

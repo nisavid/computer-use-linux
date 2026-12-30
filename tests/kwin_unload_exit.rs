@@ -1,6 +1,8 @@
-//! A KWin window query returns before its temporary script is unloaded, and the
-//! program still exits only once it has been. A fake KWin serves a private bus,
-//! and the program cannot find the desktop that runs the test.
+//! A KWin window query returns before its temporary script is unloaded. Before
+//! the program exits, it waits until KWin has unloaded the script, or until the
+//! unload is given up after 1 s. The fake KWin here does unload, after 0.5 s. It
+//! serves a private bus, and the program cannot find the desktop that runs the
+//! test.
 
 use serde_json::{json, Value};
 use std::{
@@ -200,6 +202,28 @@ async fn the_windows_command_exits_after_its_unload() {
     desktop.assert_nothing_left();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("fixture window"));
+}
+
+#[tokio::test]
+async fn the_windows_command_unloads_before_it_prints_to_a_closed_stdout() {
+    let desktop = Desktop::start().await;
+    let mut command = desktop.program("windows");
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The command cannot have printed yet: the fake KWin answers on this thread,
+    // which has not yielded since the spawn.
+    drop(child.stdout.take());
+    let output = timeout(WAIT, child.wait_with_output())
+        .await
+        .expect("the command did not exit")
+        .unwrap();
+    desktop.assert_nothing_left();
+    // The print did reach the closed pipe.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Broken pipe"), "{stderr}");
 }
 
 #[tokio::test]
