@@ -38,8 +38,13 @@ digests with incomplete upstream metadata. The locked dependency tree departs
 from that published shrinkwrap where the fork carries security updates; see
 `docs/agents/fork-stewardship.md` for the departures. Run the dependency-free
 check before installing after any lockfile regeneration; do not restore
-shrinkwrap reload flags. The npm regression test checks both a valid install
-and rejection of substituted bytes.
+shrinkwrap reload flags. The same check reads the `overrides` in the
+`package.json` beside the lock and requires every locked copy of each
+overridden package, at any depth, to have that version. It refuses an override
+that is not one exact version. It says nothing about packages without an
+override, or about copies bundled inside a package's published files. The npm
+regression test checks both a valid install and rejection of substituted
+bytes.
 
 ## Before Opening a PR
 

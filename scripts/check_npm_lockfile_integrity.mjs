@@ -1,20 +1,34 @@
 #!/usr/bin/env node
 
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+
+const EXACT_VERSION = /^\d+\.\d+\.\d+(-[\dA-Za-z.-]+)?(\+[\dA-Za-z.-]+)?$/;
 
 /**
  * Validate a project lock before installing executable dependencies.
  * @param {object} lock Parsed npm version 3 lockfile, including its packages map.
+ * @param {Record<string, string>} [overrides] The overrides of the package.json beside the lock.
  * @returns {void}
- * @throws {Error} If remote packages lack explicit URLs or authoritative SHA-512 pins.
+ * @throws {Error} If remote packages lack explicit URLs or authoritative SHA-512 pins,
+ *   an override is not one exact version, or a locked copy differs from its override.
  */
-export function checkLockfileIntegrity(lock) {
+export function checkLockfileIntegrity(lock, overrides = {}) {
 	if (lock.lockfileVersion !== 3 || !lock.packages ||
 		typeof lock.packages !== "object" || Array.isArray(lock.packages)) {
 		throw new Error("expected a version 3 npm lockfile with packages");
 	}
+	if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) {
+		throw new Error("package.json overrides must be an object");
+	}
 	const errors = [];
+	for (const [name, version] of Object.entries(overrides)) {
+		// An "@" after the first character selects versions of the package by key.
+		if (name.lastIndexOf("@") > 0 || typeof version !== "string" || !EXACT_VERSION.test(version)) {
+			errors.push(`override ${name}: ${JSON.stringify(version)} is not one exact version of one package name, so it cannot be checked`);
+		}
+	}
 	for (const [path, entry] of Object.entries(lock.packages)) {
 		// npm 11 reloads a dependency's published shrinkwrap during ci, replacing
 		// even complete outer integrity metadata with the publisher's metadata.
@@ -23,7 +37,13 @@ export function checkLockfileIntegrity(lock) {
 		}
 		// A registry entry may omit resolved; npm then fetches name@version.
 		// Exempt only the root and explicitly local dependencies.
-		if (path === "" || entry.link === true ||
+		if (path === "") continue;
+		// An aliased install records the package's real name in the entry.
+		const name = entry.name ?? path.split("node_modules/").pop();
+		if (Object.hasOwn(overrides, name) && entry.version !== overrides[name]) {
+			errors.push(`${path}: version ${entry.version} does not match override ${overrides[name]}`);
+		}
+		if (entry.link === true ||
 			(typeof entry.resolved === "string" && entry.resolved.startsWith("file:"))) continue;
 		if (typeof entry.resolved !== "string" || !/^https?:\/\//i.test(entry.resolved)) {
 			errors.push(`${path}: remote tarball requires an explicit HTTP(S) resolved URL`);
@@ -42,7 +62,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 	const paths = process.argv.slice(2);
 	if (!paths.length) throw new Error("usage: check_npm_lockfile_integrity.mjs <package-lock.json> ...");
 	for (const path of paths) {
-		checkLockfileIntegrity(JSON.parse(readFileSync(path, "utf8")));
-		console.log(`${path}: remote dependency integrity OK`);
+		const { overrides } = JSON.parse(readFileSync(join(dirname(path), "package.json"), "utf8"));
+		checkLockfileIntegrity(JSON.parse(readFileSync(path, "utf8")), overrides);
+		console.log(`${path}: remote dependency integrity and override versions OK`);
 	}
 }

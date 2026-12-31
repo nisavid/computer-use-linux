@@ -361,7 +361,10 @@ The fork also carries development dependency integrity enforcement:
   (`cross-spawn`, `brace-expansion`, `protobufjs`, `undici`) and remove the
   nested `@aws-sdk/xml-builder` 3.972.24 subtree.
 - `scripts/check_npm_lockfile_integrity.mjs` and its npm regression test run
-  before the Pi CI job installs dependencies.
+  before the Pi CI job installs dependencies. The script checks remote tarball
+  URLs, SHA-512 digests, shrinkwrap reload flags, and that every locked copy of
+  a package in `pi/package.json`'s `overrides` has the exact version named
+  there.
 - `CONTRIBUTING.md` records the Pi installation checks and lock regeneration
   constraint.
 
