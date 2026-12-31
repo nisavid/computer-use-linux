@@ -772,6 +772,8 @@ else:
                 assert not call('perform_action', a_button)['ok']
                 processes[1].kill()
                 processes[1].wait()
+                result = call('click', a_button)
+                assert not result['ok'] and 'accessibility edit' not in result['message'], result
                 back = subprocess.Popen(['/usr/bin/python3', __file__, '--application', address, 'A'],
                                         env=env, stdout=subprocess.PIPE, text=True)
                 processes.append(back)

@@ -143,15 +143,22 @@ after a single read, with no window raised, while changes to the other
 application, keys, and scrolls go through. Only the key and the scroll that name
 the first application's window or element carry the warning. Changes must be
 accepted without either sentence once it has answered, and after it is killed and
-started again. The fork's AT-SPI bus
-connection can time out before the owner lookup's own deadline, so
-`owner-timeout` accepts either bound as long as the action refuses.
+started again. In between, a click on its old element must fail without either
+sentence. The fork's AT-SPI bus connection can time out before the owner
+lookup's own deadline, so `owner-timeout` accepts either bound as long as the
+action refuses.
 
 `cargo test` checks the same rules on a private bus, in
-`src/unanswered_edits/tests.rs`, along with what the script does not cover: a
-connection that is lost after the change was sent, and a bus that stops waiting
-for the answer while the application is still there and recovers later,
-and another accessibility bus with the same bus names.
+`src/unanswered_edits/tests.rs`, along with what the script does not cover:
+
+- a connection that is lost after the change was sent;
+- a bus that stops waiting for the answer while the application is still there
+  and recovers later;
+- an answer that comes while the next change waits for its read;
+- an application that answers the read with an error, also with the one that the
+  bus sends for an application that is gone;
+- a bus that does not say, or not in time, whether the application is gone;
+- another accessibility bus with the same bus names.
 
 ## KWin focus answer
 

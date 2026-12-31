@@ -8,7 +8,9 @@
 //!
 //! This assumes that an application handles its messages in order: it cannot
 //! answer the read before it has started the earlier edit. An application that
-//! handles them out of order could still apply that edit later.
+//! handles them out of order could still apply that edit later. The read uses
+//! another connection than that edit, so the bus must also deliver the two in the
+//! order they were sent.
 //!
 //! Each edit runs in a task of its own, which goes on listening after the call
 //! has ended.
@@ -28,14 +30,16 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use zbus::{fdo, OwnedGuid};
+use tokio::time::{timeout_at, Instant};
+use zbus::{fdo, names::BusName, OwnedGuid};
 
 const REFUSAL: &str = "An earlier accessibility edit to this application has not been answered and may still be applied, so it could overwrite this one. Accessibility edits to the application are refused until it answers or leaves the accessibility bus; keyboard and pointer input is not.";
 const UNCONFIRMED: &str =
     "An earlier accessibility edit to this application is still unconfirmed. It may have opened a dialog.";
 const WARNING: &str =
     "Warning: an earlier accessibility edit to this application is unanswered and may still be applied.";
-/// How long the application has to answer the read before the next edit.
+/// How long the application has to answer the read before the next edit. The
+/// question to the bus after an error has the same deadline.
 const READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// An edit that was sent. Its task holds it until the answer comes, or until
@@ -53,7 +57,8 @@ struct Records {
     /// Applications with an edit whose answer cannot come any more, and their
     /// bus. A bus never reuses a unique name, but another bus can have the same
     /// one. Process ids are not kept, because another process could get the
-    /// same one after the application has left.
+    /// same one after the application has left. A record ends with the first
+    /// successful read, or when the bus says that the application has left.
     given_up: HashMap<String, OwnedGuid>,
 }
 
@@ -124,22 +129,31 @@ impl CallEdits {
         // the application hangs. GLib's D-Bus thread also reports a missing
         // object by itself (read from its source, not tested), so the read goes
         // to the object of the edit, which then gets the same error.
-        let read = conn.call_method(
-            Some(app),
-            &object_ref[app.len()..],
-            Some("org.a11y.atspi.Accessible"),
-            "GetRole",
-            &(),
-        );
-        let result = match scope.run(tokio::time::timeout(READ_TIMEOUT, read)).await? {
-            Ok(result) if is_answer(&result, conn) => result,
-            _ => return Err(Stopped::refused(REFUSAL).into()),
+        let path = &object_ref[app.len()..];
+        let accessible = Some("org.a11y.atspi.Accessible");
+        let read = conn.call_method(Some(app), path, accessible, "GetRole", &());
+        let deadline = Instant::now() + READ_TIMEOUT;
+        let Ok(result) = scope.run(timeout_at(deadline, read)).await? else {
+            return Err(Stopped::refused(REFUSAL).into());
         };
-        // An error lets this edit go, but does not end the record.
-        if result.is_ok() {
-            self.unanswered.0.lock().unwrap().given_up.remove(app);
+        // If the bus does not say so in time, the application has not left.
+        let left = result.is_err() && {
+            let answer = scope.run(timeout_at(deadline, has_left(conn, app))).await?;
+            matches!(answer, Ok(Ok(true)))
+        };
+        if !left && !is_answer(&result, conn) {
+            return Err(Stopped::refused(REFUSAL).into());
         }
-        *self.note.lock().unwrap() = Some(UNCONFIRMED);
+        let mut records = self.unanswered.0.lock().unwrap();
+        // The earlier edit may have been answered since. If the application has
+        // left, this edit fails as it would without the record.
+        if !left && records.owes(app) {
+            *self.note.lock().unwrap() = Some(UNCONFIRMED);
+        }
+        // Any other error lets this edit go, but does not end the record.
+        if left || result.is_ok() {
+            records.given_up.remove(app);
+        }
         Ok(())
     }
 
@@ -228,6 +242,14 @@ fn is_answer<T>(result: &zbus::Result<T>, conn: &BoundedConnection) -> bool {
         Err(zbus::Error::InputOutput(_)) => false,
         Err(_) => !conn.is_broken(),
     }
+}
+
+/// Whether the bus says that nothing has the unique name `app` any more. An
+/// error does not show that: an application can send the same ones, and zbus does
+/// not keep the sender of a standard error.
+async fn has_left(conn: &BoundedConnection, app: &str) -> Result<bool> {
+    let bus = fdo::DBusProxy::new(conn).await?;
+    Ok(!bus.name_has_owner(BusName::try_from(app)?).await?)
 }
 
 #[cfg(test)]

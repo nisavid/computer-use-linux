@@ -5,7 +5,7 @@ use crate::{
     atspi_tree_impl::{perform_action_on_connection, set_element_value_on_connection},
     input_gate::{testing, CallScope, InputCalls, Target},
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -29,8 +29,8 @@ struct State {
     finished: watch::Sender<bool>,
     /// Whether anything else gets one.
     responsive: watch::Sender<bool>,
-    /// Whether the read before an edit gets an error.
-    read_fails: Arc<AtomicBool>,
+    /// The error that the read before an edit gets.
+    read_error: Arc<Mutex<Option<fdo::Error>>>,
 }
 
 impl State {
@@ -68,10 +68,8 @@ impl Accessible {
 
     async fn get_role(&self) -> fdo::Result<u32> {
         self.0.call().await;
-        if self.0.read_fails.load(Ordering::SeqCst) {
-            return Err(fdo::Error::UnknownObject("no such object".to_string()));
-        }
-        Ok(43)
+        let error = self.0.read_error.lock().unwrap().clone();
+        error.map_or(Ok(43), Err)
     }
 }
 
@@ -111,7 +109,7 @@ impl StandIn {
             changes: watch::Sender::new(0),
             finished: watch::Sender::new(finished),
             responsive: watch::Sender::new(true),
-            read_fails: Arc::default(),
+            read_error: Arc::default(),
         };
         let objects = connection.object_server();
         objects.at(PATH, Accessible(state.clone())).await.unwrap();
@@ -122,6 +120,12 @@ impl StandIn {
 
     fn calls(&self) -> usize {
         self.state.calls.load(Ordering::SeqCst)
+    }
+
+    async fn gets_a_call_after(&self, calls: usize) {
+        while self.calls() <= calls {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     fn object_ref(&self) -> String {
@@ -239,7 +243,7 @@ async fn an_application_that_answers_nothing_gets_no_further_edit() {
     hung.state.responsive.send_replace(false);
 
     let calls = hung.calls();
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let action = act(&bus, &begin(&server), &hung_ref).await.map(drop);
     let text = set_text(&bus, &begin(&server), &hung_ref).await;
     assert_eq!([action, text], [Err(refusal()), Err(refusal())]);
@@ -249,9 +253,15 @@ async fn an_application_that_answers_nothing_gets_no_further_edit() {
 
     // The wait for the read ends with the call.
     let scope = begin(&server);
-    drop(scope.cancel_on_drop());
-    let message = act(&bus, &scope, &hung_ref).await.unwrap_err();
-    assert_eq!(message, crate::input_gate::INPUT_CANCELLED);
+    let started = Instant::now();
+    let cancel = async {
+        hung.gets_a_call_after(calls + 2).await;
+        drop(scope.cancel_on_drop());
+    };
+    let (result, ()) = tokio::join!(act(&bus, &scope, &hung_ref), cancel);
+    let cancelled = crate::input_gate::INPUT_CANCELLED.to_string();
+    assert_eq!(result, Err(cancelled));
+    assert!(started.elapsed() < READ_TIMEOUT);
 
     // The other application is not held up.
     let others = async {
@@ -267,6 +277,28 @@ async fn an_application_that_answers_nothing_gets_no_further_edit() {
     hung.state.responsive.send_replace(true);
     hung.state.finished.send_replace(true);
     settled(&bus, &server, &hung_ref).await;
+}
+
+#[tokio::test]
+async fn an_edit_answered_during_the_read_is_not_called_unconfirmed() {
+    let bus = TestBus::start();
+    let app = StandIn::start(&bus, false).await;
+    let app_ref = app.object_ref();
+    let server = InputCalls::default();
+    leave_unanswered(&bus, &server, &app).await;
+    app.state.responsive.send_replace(false);
+
+    let calls = app.calls();
+    let recover = async {
+        app.gets_a_call_after(calls).await;
+        app.state.finished.send_replace(true);
+        while begin(&server).edits().needs_read(&app_ref) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        app.state.responsive.send_replace(true);
+    };
+    let (note, ()) = tokio::join!(note_of_edit(&bus, &server, &app_ref), recover);
+    assert_eq!(note, None);
 }
 
 #[tokio::test]
@@ -310,6 +342,11 @@ async fn an_application_that_leaves_and_comes_back_accepts_edits() {
 /// left an edit unanswered for longer. at-spi2 gives dbus-daemon such a limit.
 /// The bus then says that no answer came, but the application is still there.
 async fn given_up(name: &str) -> (TestBus, StandIn, InputCalls) {
+    given_up_with_rule(name, "").await
+}
+
+/// The same with one more rule in the policy of the bus.
+async fn given_up_with_rule(name: &str, rule: &str) -> (TestBus, StandIn, InputCalls) {
     let folder = std::env::temp_dir();
     let config = folder.join(format!("cul-{name}-{}.conf", std::process::id()));
     let listen = folder.display();
@@ -318,7 +355,7 @@ async fn given_up(name: &str) -> (TestBus, StandIn, InputCalls) {
         format!(
             r#"<busconfig><type>session</type><listen>unix:tmpdir={listen}</listen>
             <policy context="default"><allow own="*"/><allow send_destination="*"/>
-            <allow receive_sender="*"/></policy><limit name="reply_timeout">200</limit></busconfig>"#
+            <allow receive_sender="*"/>{rule}</policy><limit name="reply_timeout">200</limit></busconfig>"#
         ),
     )
     .unwrap();
@@ -336,6 +373,13 @@ async fn given_up(name: &str) -> (TestBus, StandIn, InputCalls) {
 async fn an_application_that_recovers_after_the_bus_gave_up_accepts_edits() {
     let (bus, hung, server) = given_up("recovers").await;
     let hung_ref = hung.object_ref();
+    // Only an element still tells that input is for this application.
+    let edits = begin(&server).edits().clone();
+    edits.name_window(Some(PID));
+    assert_eq!(edits.note(), None);
+    edits.name_element(&hung_ref);
+    assert_eq!(edits.note().as_deref(), Some(WARNING));
+
     // The bus gives up on the read as well, which is no answer either.
     hung.state.responsive.send_replace(false);
     for _ in 0..2 {
@@ -354,7 +398,8 @@ async fn an_application_that_recovers_after_the_bus_gave_up_accepts_edits() {
 async fn an_error_lets_one_edit_go_but_keeps_the_record() {
     let (bus, app, server) = given_up("error").await;
     let app_ref = app.object_ref();
-    app.state.read_fails.store(true, Ordering::SeqCst);
+    let missing = fdo::Error::UnknownObject("no such object".to_string());
+    *app.state.read_error.lock().unwrap() = Some(missing);
     for _ in 0..2 {
         let note = note_of_edit(&bus, &server, &app_ref).await;
         assert_eq!(note.as_deref(), Some(UNCONFIRMED));
@@ -365,10 +410,74 @@ async fn an_error_lets_one_edit_go_but_keeps_the_record() {
     assert_eq!(refused, Err(refusal()));
 
     app.state.responsive.send_replace(true);
-    app.state.read_fails.store(false, Ordering::SeqCst);
+    *app.state.read_error.lock().unwrap() = None;
     let note = note_of_edit(&bus, &server, &app_ref).await;
     assert_eq!(note.as_deref(), Some(UNCONFIRMED));
     assert_eq!(note_of_edit(&bus, &server, &app_ref).await, None);
+}
+
+#[tokio::test]
+async fn an_application_that_is_gone_ends_its_record() {
+    let (bus, app, server) = given_up("gone").await;
+    let app_ref = app.object_ref();
+    app.connection.close().await.unwrap();
+    assert!(begin(&server).edits().needs_read(&app_ref));
+    // The edit fails as it does for a server without a record.
+    let scope = begin(&server);
+    let result = act(&bus, &scope, &app_ref).await;
+    let without = act(&bus, &begin(&InputCalls::default()), &app_ref).await;
+    assert!(result.is_err());
+    assert_eq!(result, without);
+    assert_eq!(scope.edits().note(), None);
+    assert!(!begin(&server).edits().needs_read(&app_ref));
+}
+
+/// Only the bus can say that an application is gone.
+#[tokio::test]
+async fn an_application_that_sends_the_error_of_the_bus_keeps_its_record() {
+    let (bus, app, server) = given_up("imitates").await;
+    let app_ref = app.object_ref();
+    let imitated = fdo::Error::ServiceUnknown("no such name".to_string());
+    *app.state.read_error.lock().unwrap() = Some(imitated);
+    let note = note_of_edit(&bus, &server, &app_ref).await;
+    assert_eq!(note.as_deref(), Some(UNCONFIRMED));
+    assert!(begin(&server).edits().needs_read(&app_ref));
+}
+
+/// The bus refuses to say whether the application is gone.
+#[tokio::test]
+async fn a_record_stays_if_the_bus_does_not_say_who_is_gone() {
+    let rule = r#"<deny send_destination="org.freedesktop.DBus"
+        send_interface="org.freedesktop.DBus" send_member="NameHasOwner"/>"#;
+    let (bus, app, server) = given_up_with_rule("denied", rule).await;
+    let app_ref = app.object_ref();
+    app.connection.close().await.unwrap();
+    let scope = begin(&server);
+    let error = act(&bus, &scope, &app_ref).await.unwrap_err();
+    assert_ne!(error, refusal());
+    assert_eq!(scope.edits().note().as_deref(), Some(UNCONFIRMED));
+    assert!(begin(&server).edits().needs_read(&app_ref));
+}
+
+/// The application answers the read with an error, but the bus says nothing.
+#[tokio::test]
+async fn a_record_stays_if_the_bus_does_not_answer_in_time() {
+    let bus = test_bus::TestBus::new();
+    let (conn, mut peer) = bus.connect(None).await;
+    let server = InputCalls::default();
+    let scope = begin(&server);
+    let app_ref = ":1.9/stand/in";
+    let guid = conn.server_guid().clone();
+    let records = &scope.edits().unanswered.0;
+    let given_up = (app_of(app_ref).to_string(), guid);
+    records.lock().unwrap().given_up.extend([given_up]);
+
+    let started = Instant::now();
+    scope.edits().check(&scope, &conn, app_ref).await.unwrap();
+    assert!(started.elapsed() < 2 * READ_TIMEOUT);
+    assert!(peer.waiting.try_recv().is_ok(), "the bus was not asked");
+    assert_eq!(scope.edits().note().as_deref(), Some(UNCONFIRMED));
+    assert!(begin(&server).edits().needs_read(app_ref));
 }
 
 /// Unique names start again on another bus.

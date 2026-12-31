@@ -738,6 +738,12 @@ pub(crate) mod test_bus {
             let _ = self.waiting.send(());
             std::future::pending().await
         }
+
+        /// Never answers either.
+        async fn name_has_owner(&self, _name: &str) -> bool {
+            self.wait().await;
+            false
+        }
     }
 
     pub(crate) struct TestBus {
@@ -750,7 +756,7 @@ pub(crate) mod test_bus {
     pub(crate) struct Peer {
         _server: Connection,
         raw: UnixStream,
-        /// Receives once for each `Wait` call that arrived.
+        /// Receives once for each call that arrived and gets no answer.
         pub(crate) waiting: mpsc::UnboundedReceiver<()>,
     }
 

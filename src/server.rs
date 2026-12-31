@@ -21,6 +21,7 @@ use crate::screenshot::{
     ScreenshotOutputFormat, ScreenshotPayloadOptions,
 };
 use crate::terminal::{terminal_paste_shortcut, TerminalPasteShortcut};
+use crate::unanswered_edits::CallEdits;
 use crate::windowing::registry;
 use crate::windows::{
     focus_window_target, focused_window, list_windows, refresh_window_focus, resolve_window_target,
@@ -952,8 +953,7 @@ impl ComputerUseLinux {
 
     async fn click_in_scope(&self, params: ClickParams, scope: CallScope) -> Json<ActionOutput> {
         let edits = scope.edits().clone();
-        let Json(output) = self.click_inner(params, scope).await;
-        Json(with_notes(output, edits.note()))
+        with_edit_note(self.click_inner(params, scope).await, &edits)
     }
 
     async fn click_inner(&self, mut params: ClickParams, scope: CallScope) -> Json<ActionOutput> {
@@ -1362,7 +1362,7 @@ impl ComputerUseLinux {
             Err(message) => return Json(action_result("set_value", Err(message), received)),
         };
         let target = self.input_target(None, Some((object_ref.clone(), None)));
-        let Json(output) = match set_element_value(
+        let output = match set_element_value(
             &object_ref,
             Some(owner_pid),
             scope.permit(admission, target),
@@ -1391,7 +1391,7 @@ impl ComputerUseLinux {
                 received,
             }),
         };
-        Json(with_notes(output, scope.edits().note()))
+        with_edit_note(output, scope.edits())
     }
 
     #[tool(
@@ -1416,8 +1416,7 @@ impl ComputerUseLinux {
 
     async fn scroll_in_scope(&self, params: ScrollParams, scope: CallScope) -> Json<ActionOutput> {
         let edits = scope.edits().clone();
-        let Json(output) = self.scroll_inner(params, scope).await;
-        Json(with_notes(output, edits.note()))
+        with_edit_note(self.scroll_inner(params, scope).await, &edits)
     }
 
     async fn scroll_inner(&self, mut params: ScrollParams, scope: CallScope) -> Json<ActionOutput> {
@@ -1815,8 +1814,7 @@ impl ComputerUseLinux {
         scope: CallScope,
     ) -> Json<ActionOutput> {
         let edits = scope.edits().clone();
-        let Json(output) = self.press_key_inner(params, scope).await;
-        Json(with_notes(output, edits.note()))
+        with_edit_note(self.press_key_inner(params, scope).await, &edits)
     }
 
     async fn press_key_inner(
@@ -3474,8 +3472,7 @@ impl ComputerUseLinux {
             },
         )
         .await;
-        let Json(output) = typing_output(result);
-        Json(with_notes(output, edits.note()))
+        with_edit_note(typing_output(result), &edits)
     }
 
     async fn type_text_inner(
@@ -4627,7 +4624,7 @@ impl ComputerUseLinux {
         };
         let target = self.input_target(None, Some((object_ref.clone(), None)));
         let permit = scope.permit(scope.admit_action(), target);
-        let Json(output) = match invoke_accessibility_action(
+        let output = match invoke_accessibility_action(
             &object_ref,
             Some(owner_pid),
             requested_action,
@@ -4670,7 +4667,7 @@ impl ComputerUseLinux {
                 received,
             }),
         };
-        Json(with_notes(output, scope.edits().note()))
+        with_edit_note(output, scope.edits())
     }
 }
 
@@ -5603,6 +5600,11 @@ fn with_notes(mut output: ActionOutput, notes: impl IntoIterator<Item = String>)
         output.message = format!("{} {note}", output.message);
     }
     output
+}
+
+/// Add what the call has to say about an unanswered accessibility edit.
+fn with_edit_note(Json(output): Json<ActionOutput>, edits: &CallEdits) -> Json<ActionOutput> {
+    Json(with_notes(output, edits.note()))
 }
 
 fn cleanup_warning(warning: impl std::fmt::Display) -> String {
