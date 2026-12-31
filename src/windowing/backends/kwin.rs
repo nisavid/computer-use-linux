@@ -8,10 +8,12 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::mpsc,
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::{mpsc, Semaphore, SemaphorePermit},
+    time::timeout,
+};
 use zbus::{
     message::Header,
     names::{BusName, OwnedUniqueName},
@@ -20,12 +22,48 @@ use zbus::{
 
 pub const KWIN_BACKEND: &str = "kwin";
 const KWIN_SCRIPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// The time one `unloadScript` call may take before it is given up.
+const KWIN_UNLOAD_TIMEOUT: Duration = Duration::from_secs(1);
+/// The most window queries and pending unloads, taken together, that can exist
+/// at once, so that unloads cannot pile up while KWin does not answer them. A
+/// query holds a slot from before it loads its script until that script's unload
+/// has ended. An unload is given up after `KWIN_UNLOAD_TIMEOUT`, which can leave
+/// its script loaded, so this is no limit on the scripts in KWin.
+const KWIN_SCRIPT_SLOTS: u32 = 16;
 const KWIN_SCRIPTING_SERVICE: &str = "org.kde.KWin";
 const KWIN_SCRIPTING_OBJECT_PATH: &str = "/Scripting";
 const KWIN_SCRIPTING_INTERFACE: &str = "org.kde.kwin.Scripting";
 const KWIN_CALLBACK_OBJECT_PATH_PREFIX: &str = "/dev/avifenesh/ComputerUseLinux/KWinWindowQuery";
 const KWIN_CALLBACK_INTERFACE: &str = "dev.avifenesh.ComputerUseLinux.KWinWindowQuery";
 static KWIN_PLUGIN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static KWIN_SCRIPTS: KwinScripts = KwinScripts::new(KWIN_SCRIPT_SLOTS);
+
+/// The slots that window queries and their pending unloads hold.
+struct KwinScripts {
+    slots: Semaphore,
+    count: u32,
+}
+
+impl KwinScripts {
+    const fn new(count: u32) -> Self {
+        Self {
+            slots: Semaphore::const_new(count as usize),
+            count,
+        }
+    }
+
+    async fn wait_until_unloaded(&self) {
+        // The semaphore is fair, so no new query gets a slot ahead of this wait.
+        // It is never closed, so the wait ends only with every slot free.
+        let _ = self.slots.acquire_many(self.count).await;
+    }
+}
+
+/// Wait until the window queries of this process have unloaded their KWin
+/// scripts, or given up on that. Call it before the process exits.
+pub(crate) async fn finish_unloads() {
+    KWIN_SCRIPTS.wait_until_unloaded().await;
+}
 
 pub fn probe() -> BackendProbe {
     let check = gdbus_introspect_contains(
@@ -139,6 +177,7 @@ where
         write_script,
         transaction_timeout,
         temporary_kwin_plugin_name()?,
+        &KWIN_SCRIPTS,
     )
     .await
 }
@@ -149,6 +188,7 @@ async fn call_kwin_script_on_connection_with_plugin_name<F>(
     write_script: F,
     transaction_timeout: Duration,
     plugin_name: String,
+    scripts: &'static KwinScripts,
 ) -> Result<String>
 where
     F: FnOnce(&str, &str, &str) -> Result<std::path::PathBuf>,
@@ -165,6 +205,13 @@ where
     );
 
     let transaction = async {
+        cleanup.slot = Some(
+            scripts
+                .slots
+                .acquire()
+                .await
+                .context("the slots for KWin scripts are closed")?,
+        );
         let dbus_proxy = zbus::fdo::DBusProxy::new(&connection)
             .await
             .context("failed to create session-bus identity proxy")?;
@@ -172,7 +219,7 @@ where
             .get_name_owner(BusName::try_from(KWIN_SCRIPTING_SERVICE)?)
             .await
             .context("failed to resolve the KWin session-bus owner")?;
-        let (sender, receiver) = mpsc::channel();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let rejected_callback = connection
             .object_server()
             .at(
@@ -194,39 +241,45 @@ where
 
         let path = write_script(&unique_name, &callback_object_path, &plugin_name)?;
         cleanup.script_path = Some(path.clone());
-        let scripting_proxy = Proxy::new(
-            &connection,
-            KWIN_SCRIPTING_SERVICE,
-            KWIN_SCRIPTING_OBJECT_PATH,
-            KWIN_SCRIPTING_INTERFACE,
-        )
-        .await
-        .context("failed to create KWin scripting proxy")?;
-
-        // Plasma 6 can return 0 here even when isScriptLoaded reports success;
-        // the callback below is the authoritative completion signal.
-        let _script_id: i32 = scripting_proxy
-            .call(
-                "loadScript",
-                &(path.to_string_lossy().as_ref(), plugin_name.as_str()),
+        let run_script = async {
+            let scripting_proxy = Proxy::new(
+                &connection,
+                KWIN_SCRIPTING_SERVICE,
+                KWIN_SCRIPTING_OBJECT_PATH,
+                KWIN_SCRIPTING_INTERFACE,
             )
             .await
-            .context("KWin loadScript failed")?;
+            .context("failed to create KWin scripting proxy")?;
 
-        let _: () = scripting_proxy
-            .call("start", &())
-            .await
-            .context("KWin start failed after loading the temporary script")?;
+            // Plasma 6 can return 0 here even when isScriptLoaded reports success;
+            // the callback below is the authoritative completion signal.
+            let _script_id: i32 = scripting_proxy
+                .call(
+                    "loadScript",
+                    &(path.to_string_lossy().as_ref(), plugin_name.as_str()),
+                )
+                .await
+                .context("KWin loadScript failed")?;
 
-        loop {
-            match receiver.try_recv() {
-                Ok(json) => return Ok(json),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    bail!("KWin temporary script callback disconnected before returning data");
-                }
-                Err(mpsc::TryRecvError::Empty) => sleep(Duration::from_millis(20)).await,
+            let _: () = scripting_proxy
+                .call("start", &())
+                .await
+                .context("KWin start failed after loading the temporary script")?;
+            anyhow::Ok(())
+        };
+
+        // The input that a focus check lets through follows this answer, so the
+        // answer ends the wait at once, also before KWin has replied to `start`.
+        let mut answer = std::pin::pin!(receiver.recv());
+        tokio::select! {
+            biased;
+            json = &mut answer => json,
+            ran = run_script => {
+                ran?;
+                answer.await
             }
         }
+        .context("KWin temporary script callback disconnected before returning data")
     };
     let result = match timeout(transaction_timeout, transaction).await {
         Ok(result) => result,
@@ -234,17 +287,18 @@ where
             "KWin temporary script transaction timed out"
         )),
     };
-    cleanup.run().await;
     result
 }
 
+/// What a query has to undo. Dropping it, however the query ends, leaves the
+/// unload to a task, so that nothing is awaited after the query's answer.
 struct KwinScriptCleanup {
     connection: zbus::Connection,
     plugin_name: String,
     callback_object_path: String,
     script_path: Option<std::path::PathBuf>,
     owns_callback: bool,
-    armed: bool,
+    slot: Option<SemaphorePermit<'static>>,
 }
 
 impl KwinScriptCleanup {
@@ -259,78 +313,63 @@ impl KwinScriptCleanup {
             callback_object_path,
             script_path: None,
             owns_callback: false,
-            armed: true,
+            slot: None,
         }
-    }
-
-    async fn run(&mut self) {
-        cleanup_kwin_script(
-            self.connection.clone(),
-            self.plugin_name.clone(),
-            self.callback_object_path.clone(),
-            self.script_path.clone(),
-            self.owns_callback,
-        )
-        .await;
-        self.script_path = None;
-        self.owns_callback = false;
-        self.armed = false;
     }
 }
 
 impl Drop for KwinScriptCleanup {
     fn drop(&mut self) {
-        if !self.armed {
+        // KWin reads the file before it runs the script, and `unloadScript` takes
+        // only the plugin name. A script that answered needs the file no more,
+        // and nothing waits for one that did not. Removed here, the file is not
+        // left behind if the process ends before the unload does.
+        if let Some(script_path) = self.script_path.take() {
+            let _ = fs::remove_file(script_path);
+        }
+        if !self.owns_callback {
             return;
         }
-        let connection = self.connection.clone();
-        let plugin_name = self.plugin_name.clone();
-        let callback_object_path = self.callback_object_path.clone();
-        let script_path = self.script_path.take();
-        let owns_callback = self.owns_callback;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(cleanup_kwin_script(
-                connection,
-                plugin_name,
-                callback_object_path,
-                script_path,
-                owns_callback,
-            ));
+            let unload = unload_kwin_script(
+                self.connection.clone(),
+                std::mem::take(&mut self.plugin_name),
+                std::mem::take(&mut self.callback_object_path),
+            );
+            let slot = self.slot.take();
+            runtime.spawn(async move {
+                unload.await;
+                drop(slot);
+            });
         }
     }
 }
 
-async fn cleanup_kwin_script(
+/// Unload one query's script, by the name that no other query has.
+async fn unload_kwin_script(
     connection: zbus::Connection,
     plugin_name: String,
     callback_object_path: String,
-    script_path: Option<std::path::PathBuf>,
-    owns_callback: bool,
 ) {
-    if owns_callback {
-        let _ = timeout(Duration::from_secs(1), async {
-            if let Ok(scripting_proxy) = Proxy::new(
-                &connection,
-                KWIN_SCRIPTING_SERVICE,
-                KWIN_SCRIPTING_OBJECT_PATH,
-                KWIN_SCRIPTING_INTERFACE,
-            )
-            .await
-            {
-                let _: Result<bool, _> = scripting_proxy
-                    .call("unloadScript", &(plugin_name.as_str()))
-                    .await;
-            }
-        })
+    let _ = timeout(KWIN_UNLOAD_TIMEOUT, async {
+        if let Ok(scripting_proxy) = Proxy::new(
+            &connection,
+            KWIN_SCRIPTING_SERVICE,
+            KWIN_SCRIPTING_OBJECT_PATH,
+            KWIN_SCRIPTING_INTERFACE,
+        )
+        .await
+        {
+            let _: Result<bool, _> = scripting_proxy
+                .call("unloadScript", &(plugin_name.as_str()))
+                .await;
+        }
+    })
+    .await;
+    let _: Result<bool, _> = connection
+        .object_server()
+        .remove::<KwinWindowCallback, _>(callback_object_path.as_str())
         .await;
-        let _: Result<bool, _> = connection
-            .object_server()
-            .remove::<KwinWindowCallback, _>(callback_object_path.as_str())
-            .await;
-    }
-    if let Some(script_path) = script_path {
-        let _ = fs::remove_file(script_path);
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -347,7 +386,7 @@ struct KwinCallbackEnvelope {
 }
 
 struct KwinWindowCallback {
-    sender: mpsc::Sender<String>,
+    sender: mpsc::UnboundedSender<String>,
     expected_sender: OwnedUniqueName,
     expected_kind: KwinCallbackKind,
     plugin_name: String,
@@ -1204,8 +1243,8 @@ mod adapter_tests {
 mod callback_tests {
     use super::*;
 
-    fn callback() -> (KwinWindowCallback, mpsc::Receiver<String>) {
-        let (sender, receiver) = mpsc::channel();
+    fn callback() -> (KwinWindowCallback, mpsc::UnboundedReceiver<String>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
         (
             KwinWindowCallback {
                 sender,
@@ -1220,7 +1259,7 @@ mod callback_tests {
 
     #[test]
     fn callback_accepts_only_the_kwin_owner_requested_method_nonce_and_first_response() {
-        let (callback, receiver) = callback();
+        let (callback, mut receiver) = callback();
         let valid = r#"{"backend":"kwin","pluginName":"computer_use_linux_kwin_window_query_test","windows":[]}"#;
 
         assert!(callback
@@ -1262,6 +1301,7 @@ mod transaction_tests {
     use std::{
         future::pending,
         io::{BufRead, BufReader},
+        path::PathBuf,
         process::{Child, Command, Stdio},
         sync::{
             atomic::{AtomicUsize, Ordering},
@@ -1270,42 +1310,124 @@ mod transaction_tests {
         time::Instant,
     };
 
+    /// Far below the unload timeout, and far above a round trip on a private bus.
+    const AT_ONCE: Duration = Duration::from_millis(500);
+
     #[derive(Clone, Copy)]
     enum FakeKwinBehavior {
         HangLoad,
         HangStart,
         NoCallback,
+        /// `start` replies, and each loaded script answers.
+        Answer,
+        /// Each loaded script answers, and `start` never replies.
+        AnswerWithoutStartReply,
+    }
+
+    #[derive(Clone)]
+    enum FakeUnload {
+        Reply,
+        Never,
+        /// Each call replies once the test adds a permit.
+        Held(Arc<Semaphore>),
+    }
+
+    #[derive(Default)]
+    struct FakeKwinCalls {
+        load: AtomicUsize,
+        start: AtomicUsize,
+        unload: AtomicUsize,
+        /// The script path and plugin name of each script that has not run.
+        waiting: Mutex<Vec<(String, String)>>,
+        /// The plugin names of the loaded scripts, and of the unloads answered.
+        loaded: Mutex<Vec<String>>,
+        unloaded: Mutex<Vec<String>>,
     }
 
     struct FakeKwinScripting {
         behavior: FakeKwinBehavior,
-        load_calls: Arc<AtomicUsize>,
-        start_calls: Arc<AtomicUsize>,
-        unload_calls: Arc<AtomicUsize>,
+        unload: FakeUnload,
+        calls: Arc<FakeKwinCalls>,
+    }
+
+    /// The string that the script assigns to `name`.
+    fn script_value(script: &str, name: &str) -> String {
+        let start = format!("var {name} = ");
+        let value = script
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(&start))
+            .unwrap();
+        serde_json::from_str(value.trim_end_matches(';')).unwrap()
     }
 
     #[zbus::interface(name = "org.kde.kwin.Scripting")]
     impl FakeKwinScripting {
         #[zbus(name = "loadScript")]
-        async fn load_script(&self, _path: &str, _plugin_name: &str) -> i32 {
-            self.load_calls.fetch_add(1, Ordering::SeqCst);
+        async fn load_script(&self, path: &str, plugin_name: &str) -> i32 {
+            self.calls.load.fetch_add(1, Ordering::SeqCst);
             if matches!(self.behavior, FakeKwinBehavior::HangLoad) {
                 pending::<()>().await;
             }
+            self.calls
+                .waiting
+                .lock()
+                .unwrap()
+                .push((path.to_string(), plugin_name.to_string()));
+            self.calls
+                .loaded
+                .lock()
+                .unwrap()
+                .push(plugin_name.to_string());
             1
         }
 
         #[zbus(name = "start")]
-        async fn start(&self) {
-            self.start_calls.fetch_add(1, Ordering::SeqCst);
-            if matches!(self.behavior, FakeKwinBehavior::HangStart) {
+        async fn start(&self, #[zbus(connection)] connection: &zbus::Connection) {
+            self.calls.start.fetch_add(1, Ordering::SeqCst);
+            match self.behavior {
+                FakeKwinBehavior::HangStart => pending::<()>().await,
+                FakeKwinBehavior::Answer | FakeKwinBehavior::AnswerWithoutStartReply => {}
+                FakeKwinBehavior::HangLoad | FakeKwinBehavior::NoCallback => return,
+            }
+            let waiting = std::mem::take(&mut *self.calls.waiting.lock().unwrap());
+            for (path, plugin_name) in waiting {
+                let script = fs::read_to_string(path).expect("KWin reads the script file");
+                let service = script_value(&script, "serviceName");
+                let object_path = script_value(&script, "objectPath");
+                let answer =
+                    format!(r#"{{"backend":"kwin","pluginName":"{plugin_name}","windows":[]}}"#);
+                let connection = connection.clone();
+                // Like KWin, do not wait for the reply to the callback.
+                tokio::spawn(async move {
+                    let _ = connection
+                        .call_method(
+                            Some(service.as_str()),
+                            object_path.as_str(),
+                            Some(KWIN_CALLBACK_INTERFACE),
+                            "ReceiveWindows",
+                            &(answer.as_str()),
+                        )
+                        .await;
+                });
+            }
+            if matches!(self.behavior, FakeKwinBehavior::AnswerWithoutStartReply) {
                 pending::<()>().await;
             }
         }
 
         #[zbus(name = "unloadScript")]
-        fn unload_script(&self, _plugin_name: &str) -> bool {
-            self.unload_calls.fetch_add(1, Ordering::SeqCst);
+        async fn unload_script(&self, plugin_name: &str) -> bool {
+            self.calls.unload.fetch_add(1, Ordering::SeqCst);
+            match &self.unload {
+                FakeUnload::Reply => {}
+                FakeUnload::Never => pending::<()>().await,
+                FakeUnload::Held(replies) => replies.acquire().await.unwrap().forget(),
+            }
+            self.calls
+                .unloaded
+                .lock()
+                .unwrap()
+                .push(plugin_name.to_string());
             true
         }
     }
@@ -1342,65 +1464,222 @@ mod transaction_tests {
         }
     }
 
-    async fn assert_transaction_timeout_cleans_up(behavior: FakeKwinBehavior) {
-        let bus = TestSessionBus::start();
-        let load_calls = Arc::new(AtomicUsize::new(0));
-        let start_calls = Arc::new(AtomicUsize::new(0));
-        let unload_calls = Arc::new(AtomicUsize::new(0));
-        let service_connection = zbus::connection::Builder::address(bus.address.as_str())
-            .name(KWIN_SCRIPTING_SERVICE)
-            .serve_at(
-                KWIN_SCRIPTING_OBJECT_PATH,
-                FakeKwinScripting {
-                    behavior,
-                    load_calls: Arc::clone(&load_calls),
-                    start_calls: Arc::clone(&start_calls),
-                    unload_calls: Arc::clone(&unload_calls),
-                },
-            )
-            .build()
-            .await
-            .unwrap();
-        let client_connection = zbus::connection::Builder::address(bus.address.as_str())
-            .build()
-            .await
-            .unwrap();
-        let callback_path = Arc::new(Mutex::new(None::<String>));
-        let script_path = Arc::new(Mutex::new(None::<std::path::PathBuf>));
-        let callback_path_for_writer = Arc::clone(&callback_path);
-        let script_path_for_writer = Arc::clone(&script_path);
-        let started = Instant::now();
+    /// A fake KWin on a private bus, and a client connection to it.
+    struct FakeKwin {
+        calls: Arc<FakeKwinCalls>,
+        client: zbus::Connection,
+        service: zbus::Connection,
+        _bus: TestSessionBus,
+    }
 
-        let error = call_kwin_script_on_connection(
-            client_connection.clone(),
-            KwinCallbackKind::Windows,
+    impl FakeKwin {
+        async fn start(behavior: FakeKwinBehavior, unload: FakeUnload) -> Self {
+            let bus = TestSessionBus::start();
+            let calls = Arc::new(FakeKwinCalls::default());
+            let service = zbus::connection::Builder::address(bus.address.as_str())
+                .name(KWIN_SCRIPTING_SERVICE)
+                .serve_at(
+                    KWIN_SCRIPTING_OBJECT_PATH,
+                    FakeKwinScripting {
+                        behavior,
+                        unload,
+                        calls: Arc::clone(&calls),
+                    },
+                )
+                .build()
+                .await
+                .unwrap();
+            let client = zbus::connection::Builder::address(bus.address.as_str())
+                .build()
+                .await
+                .unwrap();
+            Self {
+                calls,
+                client,
+                service,
+                _bus: bus,
+            }
+        }
+
+        async fn has_callback_object(&self, object_path: &str) -> bool {
+            self.client
+                .object_server()
+                .interface::<_, KwinWindowCallback>(object_path)
+                .await
+                .is_ok()
+        }
+
+        /// Wait for the unload that runs after a query to end.
+        async fn wait_for_removal(&self, object_path: &str) {
+            let deadline = Instant::now() + KWIN_UNLOAD_TIMEOUT + Duration::from_secs(2);
+            while self.has_callback_object(object_path).await {
+                assert!(Instant::now() < deadline, "the callback object was kept");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    /// Where a query put its script and its callback object.
+    #[derive(Clone, Default)]
+    struct QueryPaths(Arc<Mutex<Option<(PathBuf, String)>>>);
+
+    impl QueryPaths {
+        fn writer(&self) -> impl FnOnce(&str, &str, &str) -> Result<PathBuf> {
+            let seen = Arc::clone(&self.0);
             move |service_name, object_path, plugin_name| {
                 let path = write_kwin_window_script(service_name, object_path, plugin_name)?;
-                *callback_path_for_writer.lock().unwrap() = Some(object_path.to_string());
-                *script_path_for_writer.lock().unwrap() = Some(path.clone());
+                *seen.lock().unwrap() = Some((path.clone(), object_path.to_string()));
                 Ok(path)
-            },
+            }
+        }
+
+        fn get(&self) -> (PathBuf, String) {
+            self.0
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("a script was written")
+        }
+    }
+
+    /// A test's own slots, so that no test waits on another one's unloads.
+    fn own_scripts(count: u32) -> &'static KwinScripts {
+        Box::leak(Box::new(KwinScripts::new(count)))
+    }
+
+    async fn query_with(
+        kwin: &FakeKwin,
+        scripts: &'static KwinScripts,
+        paths: &QueryPaths,
+    ) -> Result<String> {
+        call_kwin_script_on_connection_with_plugin_name(
+            kwin.client.clone(),
+            KwinCallbackKind::Windows,
+            paths.writer(),
+            KWIN_SCRIPT_TIMEOUT,
+            temporary_kwin_plugin_name()?,
+            scripts,
+        )
+        .await
+    }
+
+    /// Run a query whose answer a focus check would send input after.
+    async fn assert_answers_at_once(behavior: FakeKwinBehavior) {
+        let kwin = FakeKwin::start(behavior, FakeUnload::Never).await;
+        let paths = QueryPaths::default();
+        let started = Instant::now();
+
+        let json = call_kwin_script_on_connection(
+            kwin.client.clone(),
+            KwinCallbackKind::Windows,
+            paths.writer(),
+            KWIN_SCRIPT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        let elapsed = started.elapsed();
+        assert!(elapsed < AT_ONCE, "the answer took {elapsed:?}");
+        assert!(json.contains(r#""windows":[]"#));
+        let (script_path, object_path) = paths.get();
+        assert!(
+            !script_path.exists(),
+            "temporary KWin script was not removed"
+        );
+        kwin.wait_for_removal(&object_path).await;
+        assert_eq!(kwin.calls.unload.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_query_answers_at_once_when_unload_script_never_replies() {
+        assert_answers_at_once(FakeKwinBehavior::Answer).await;
+    }
+
+    #[tokio::test]
+    async fn a_query_answers_at_once_when_start_never_replies() {
+        assert_answers_at_once(FakeKwinBehavior::AnswerWithoutStartReply).await;
+    }
+
+    #[tokio::test]
+    async fn waiting_for_unloads_covers_every_query_and_each_unloads_its_own_script() {
+        let replies = Arc::new(Semaphore::new(0));
+        let kwin = FakeKwin::start(
+            FakeKwinBehavior::Answer,
+            FakeUnload::Held(Arc::clone(&replies)),
+        )
+        .await;
+        let scripts = own_scripts(KWIN_SCRIPT_SLOTS);
+        let (first, second) = (QueryPaths::default(), QueryPaths::default());
+
+        // The second query runs while the first one's script is still loaded.
+        query_with(&kwin, scripts, &first).await.unwrap();
+        query_with(&kwin, scripts, &second).await.unwrap();
+        assert!(kwin.calls.unloaded.lock().unwrap().is_empty());
+        let mut waited = std::pin::pin!(scripts.wait_until_unloaded());
+        assert!(timeout(Duration::from_millis(100), &mut waited)
+            .await
+            .is_err());
+
+        replies.add_permits(2);
+        waited.await;
+
+        let mut loaded = kwin.calls.loaded.lock().unwrap().clone();
+        let mut unloaded = kwin.calls.unloaded.lock().unwrap().clone();
+        loaded.sort();
+        unloaded.sort();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(unloaded, loaded);
+        for paths in [first, second] {
+            assert!(!kwin.has_callback_object(&paths.get().1).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_waits_while_pending_unloads_hold_every_slot() {
+        let kwin = FakeKwin::start(FakeKwinBehavior::Answer, FakeUnload::Never).await;
+        let scripts = own_scripts(2);
+        let paths = QueryPaths::default();
+        query_with(&kwin, scripts, &paths).await.unwrap();
+        query_with(&kwin, scripts, &paths).await.unwrap();
+
+        // The third waits for a slot before it loads its script.
+        let mut third = std::pin::pin!(query_with(&kwin, scripts, &paths));
+        assert!(timeout(AT_ONCE, &mut third).await.is_err());
+        assert_eq!(kwin.calls.load.load(Ordering::SeqCst), 2);
+
+        // A slot is free once an unload has been given up.
+        third.await.unwrap();
+        assert_eq!(kwin.calls.load.load(Ordering::SeqCst), 3);
+    }
+
+    async fn assert_transaction_timeout_cleans_up(behavior: FakeKwinBehavior) {
+        let kwin = FakeKwin::start(behavior, FakeUnload::Reply).await;
+        let scripts = own_scripts(KWIN_SCRIPT_SLOTS);
+        let paths = QueryPaths::default();
+        let started = Instant::now();
+
+        let error = call_kwin_script_on_connection_with_plugin_name(
+            kwin.client.clone(),
+            KwinCallbackKind::Windows,
+            paths.writer(),
             Duration::from_millis(100),
+            temporary_kwin_plugin_name().unwrap(),
+            scripts,
         )
         .await
         .unwrap_err();
 
         assert!(error.to_string().contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(unload_calls.load(Ordering::SeqCst) >= 1);
+        let (script_path, object_path) = paths.get();
+        assert!(
+            !script_path.exists(),
+            "temporary KWin script was not removed"
+        );
 
-        let path = script_path.lock().unwrap().clone().unwrap();
-        assert!(!path.exists(), "temporary KWin script was not removed");
-        let object_path = callback_path.lock().unwrap().clone().unwrap();
-        assert!(client_connection
-            .object_server()
-            .interface::<_, KwinWindowCallback>(object_path.as_str())
-            .await
-            .is_err());
-
-        drop(service_connection);
-        drop(client_connection);
-        drop(bus);
+        scripts.wait_until_unloaded().await;
+        assert!(kwin.calls.unload.load(Ordering::SeqCst) >= 1);
+        assert!(!kwin.has_callback_object(&object_path).await);
     }
 
     #[tokio::test]
@@ -1420,34 +1699,15 @@ mod transaction_tests {
 
     #[tokio::test]
     async fn duplicate_callback_path_fails_without_disturbing_its_owner() {
-        let bus = TestSessionBus::start();
-        let load_calls = Arc::new(AtomicUsize::new(0));
-        let start_calls = Arc::new(AtomicUsize::new(0));
-        let unload_calls = Arc::new(AtomicUsize::new(0));
-        let service_connection = zbus::connection::Builder::address(bus.address.as_str())
-            .name(KWIN_SCRIPTING_SERVICE)
-            .serve_at(
-                KWIN_SCRIPTING_OBJECT_PATH,
-                FakeKwinScripting {
-                    behavior: FakeKwinBehavior::NoCallback,
-                    load_calls: Arc::clone(&load_calls),
-                    start_calls: Arc::clone(&start_calls),
-                    unload_calls: Arc::clone(&unload_calls),
-                },
-            )
-            .build()
-            .await
-            .unwrap();
-        let client_connection = zbus::connection::Builder::address(bus.address.as_str())
-            .build()
-            .await
-            .unwrap();
+        let kwin = FakeKwin::start(FakeKwinBehavior::NoCallback, FakeUnload::Reply).await;
+        let scripts = own_scripts(KWIN_SCRIPT_SLOTS);
         let plugin_name = "computer_use_linux_kwin_window_query_duplicate";
         let callback_path = format!("{KWIN_CALLBACK_OBJECT_PATH_PREFIX}/{plugin_name}");
-        let expected_sender = service_connection.unique_name().unwrap().to_owned();
+        let expected_sender = kwin.service.unique_name().unwrap().to_owned();
         let expected_sender_name = expected_sender.to_string();
-        let (sender, receiver) = mpsc::channel();
-        assert!(client_connection
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        assert!(kwin
+            .client
             .object_server()
             .at(
                 callback_path.as_str(),
@@ -1464,21 +1724,24 @@ mod transaction_tests {
             .is_none());
 
         let error = call_kwin_script_on_connection_with_plugin_name(
-            client_connection.clone(),
+            kwin.client.clone(),
             KwinCallbackKind::Windows,
             |_, _, _| bail!("script writer must not run after a callback collision"),
             Duration::from_millis(100),
             plugin_name.to_string(),
+            scripts,
         )
         .await
         .unwrap_err();
 
         assert!(error.to_string().contains("already registered"));
-        assert_eq!(load_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(start_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(unload_calls.load(Ordering::SeqCst), 0);
+        scripts.wait_until_unloaded().await;
+        assert_eq!(kwin.calls.load.load(Ordering::SeqCst), 0);
+        assert_eq!(kwin.calls.start.load(Ordering::SeqCst), 0);
+        assert_eq!(kwin.calls.unload.load(Ordering::SeqCst), 0);
 
-        let callback = client_connection
+        let callback = kwin
+            .client
             .object_server()
             .interface::<_, KwinWindowCallback>(callback_path.as_str())
             .await
@@ -1494,9 +1757,5 @@ mod transaction_tests {
             )
             .unwrap();
         assert_eq!(receiver.try_recv().unwrap(), payload);
-
-        drop(service_connection);
-        drop(client_connection);
-        drop(bus);
     }
 }

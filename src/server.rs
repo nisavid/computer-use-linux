@@ -2321,8 +2321,12 @@ pub async fn serve_mcp() -> Result<()> {
         Err(signal) => (Ok(()), Some(signal)),
     };
     // Clients often follow a closed stdin with SIGTERM. That first signal still
-    // leaves the cleanup its time; a second one ends it.
-    let mut cleanup = std::pin::pin!(calls.wait_idle(EXIT_CLEANUP_TIMEOUT));
+    // leaves the cleanup its time; a second one ends it. The KWin scripts that
+    // window queries left to unload share that time.
+    let mut cleanup = std::pin::pin!(timeout(EXIT_CLEANUP_TIMEOUT, async {
+        calls.wait_idle(EXIT_CLEANUP_TIMEOUT).await;
+        crate::windowing::backends::kwin::finish_unloads().await;
+    }));
     loop {
         tokio::select! {
             _ = &mut cleanup => break,

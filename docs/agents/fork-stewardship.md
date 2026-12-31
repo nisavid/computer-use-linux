@@ -130,6 +130,18 @@ The fork carries these runtime behavior changes:
   error, so another Qt version could change it; the session would then be tied
   as before. It was seen on Plasma 6.8.4 with Qt 6.12.1, where the other backend
   was KDE's own program under another bus name; no other program was tried.
+- `src/windowing/backends/kwin.rs`: a window query returns as soon as its
+  script answers, also before KWin has replied to `start`, and the script is
+  unloaded by a background task. Upstream awaits `unloadScript`, for up to a
+  second, before returning; a focus check is such a query, so that wait fell
+  between the check and the input. The temporary script file is removed at once.
+  A query holds one of 16 slots from before it loads its script until the unload
+  has ended, so at most 16 queries or pending unloads exist at once. Each unload
+  is given up after 1 s, and its script can then stay loaded. The server's exit,
+  within its wait for cleanup, and the `windows` command, before it prints, wait
+  until each unload has been answered or given up. An unload names its own
+  query's plugin, so it unloads no other query's script. The module's unit tests
+  and `tests/kwin_unload_exit.rs` cover it with a fake KWin.
 - Literal `type_text` never falls back to raw typing on its own: the xdotool
   and wtype fallback routes refuse, with no layout-safe route it refuses
   before input, and raw ydotool literal typing runs only under

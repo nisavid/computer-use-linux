@@ -139,3 +139,24 @@ current id, no id, and an `element_identifier` still act. In
 be repeated. The fork's AT-SPI bus
 connection can time out before the owner lookup's own deadline, so
 `owner-timeout` accepts either bound as long as the action refuses.
+
+## KWin focus answer
+
+On KDE, a named window's focus is read by a temporary KWin script, which sends
+its answer to the server over D-Bus. Nothing is awaited between that answer and
+what follows it: not KWin's reply to `start`, and not the unload of the script,
+which runs in the background for every KWin window query. A KDE paste still asks
+Klipper about the clipboard between the focus answer and the paste key.
+
+At most 16 queries or pending unloads exist at once, and each unload is given up
+after 1 s. A script whose unload is given up can stay loaded in KWin.
+
+`cargo test` checks this against a fake KWin on a private bus, not a real one:
+
+- The unit tests in `src/windowing/backends/kwin.rs`: a query answers at once
+  when KWin never replies to `unloadScript` or to `start`, each unload names its
+  own query's script, and a query waits while pending unloads hold every slot,
+  until one is given up.
+- `tests/kwin_unload_exit.rs`: with a fake KWin that takes 0.5 s to unload, the
+  server and the `windows` command exit only after it has unloaded the script,
+  also when the command's stdout is closed, and no script file is left.
