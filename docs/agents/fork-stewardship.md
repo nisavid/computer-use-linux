@@ -180,9 +180,9 @@ The fork carries these runtime behavior changes:
   and screen capture do not use the gate, and neither does input that a program
   started by `run_shell` sends. `tests/input_sinks.rs` lists the functions that
   name a known sink.
-- `src/unanswered_edits.rs`: an AT-SPI change runs in a task of its own, on its
-  own connection, which goes on listening for the answer after the call has
-  ended. An application can leave a change unanswered because it hangs, or
+- `src/unanswered_edits.rs`: the call itself starts its AT-SPI change, on a
+  connection of the change's own, so a call that has ended starts none. A task
+  then goes on listening for the answer after the call has ended. An application can leave a change unanswered because it hangs, or
   because the change opened a dialog and the answer comes when that closes. So
   before the next change (`perform_action`, `set_value`, or a plain click that
   would use the element's action) the server sends the element's object one
