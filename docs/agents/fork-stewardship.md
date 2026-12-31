@@ -190,7 +190,8 @@ The fork carries these runtime behavior changes:
   a D-Bus library can answer without the application. If an answer or an error
   comes within one second, the change is sent, and the reply says that an
   earlier one is still unconfirmed, unless that one has been answered by then.
-  Otherwise the change is refused, because the earlier one could overwrite it.
+  If the read gets no answer within that second, the change is refused, because
+  the earlier one could overwrite it.
   This rests on an assumption: an application handles its messages in order, so
   it cannot answer the read before it has started the earlier change. The read
   uses another connection than that change, so the bus must also deliver the two
@@ -217,8 +218,8 @@ The fork carries these runtime behavior changes:
   because the read goes to the object of the edit, that edit gets the same
   error. Of the three changes, only a plain click ends the record of an
   application that has already left: `perform_action` and `set_value` fail at
-  the owner check, before the read. Until then, a scroll on an element of an
-  application that has left can still carry the warning, which is harmless. A
+  the owner check, before the read. Until such a click, a scroll on an element of
+  an application that has left can still carry the warning, which is harmless. A
   record from another accessibility bus is dropped before the next edit; until
   then it can still cause a wrong warning for an element with the same bus name.
   Records are kept in memory for each server process.

@@ -154,8 +154,9 @@ action refuses.
 - a connection that is lost after the change was sent;
 - a bus that stops waiting for the answer while the application is still there
   and recovers later;
-- an answer that comes while the next change waits for its read: that change's
-  reply must not call the earlier one unconfirmed;
+- an answer that comes while the next change waits for its read: when it comes
+  well before the read's answer, that change's reply must not call the earlier
+  one unconfirmed;
 - an application that answers the read with an error, also with the one that the
   bus sends for an application that is gone;
 - a bus that does not say, or not in time, whether the application is gone;
