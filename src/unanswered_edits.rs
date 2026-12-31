@@ -4,7 +4,8 @@
 //! at work on it: an action that opens a dialog can stay unanswered until the
 //! dialog closes. So before the next edit the application gets one read. If it
 //! answers, the edit is sent, and the reply says that an earlier one is
-//! still unconfirmed. If it does not, the edit is refused.
+//! still unconfirmed, unless that one has been answered by then. If the
+//! read gets no answer, the edit is refused.
 //!
 //! This assumes that an application handles its messages in order: it cannot
 //! answer the read before it has started the earlier edit. An application that
@@ -145,8 +146,10 @@ impl CallEdits {
             return Err(Stopped::refused(REFUSAL).into());
         }
         let mut records = self.unanswered.0.lock().unwrap();
-        // The earlier edit may have been answered since. If the application has
-        // left, this edit fails as it would without the record.
+        // The earlier edit may have been answered since. This is best effort: its
+        // answer comes on another connection, so if it arrives together with the
+        // read's, its task may not have dropped the record yet. If the
+        // application has left, this edit fails as it would without the record.
         if !left && records.owes(app) {
             *self.note.lock().unwrap() = Some(UNCONFIRMED);
         }

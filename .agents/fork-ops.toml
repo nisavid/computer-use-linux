@@ -281,7 +281,7 @@ kind = "other"
 path = "src/unanswered_edits.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Accessibility edits that their application has not answered. Each edit goes on listening after its call has ended. Before another edit, the application gets one read: if it answers, the edit is sent and the reply says that an earlier one is still unconfirmed; if not, the edit is refused. This assumes that an application handles its messages in order. Keyboard and pointer input is not refused, but its reply carries a warning when the call names a window or element already known to belong to that application. src/unanswered_edits/tests.rs covers it."
+notes = "Accessibility edits that their application has not answered. Each edit goes on listening after its call has ended. Before another edit, the application gets one read: if it answers, the edit is sent and the reply says that an earlier one is still unconfirmed, unless that one has been answered by then; if it does not answer the read, the edit is refused. This assumes that an application handles its messages in order. Keyboard and pointer input is not refused, but its reply carries a warning when the call names a window or element already known to belong to that application. src/unanswered_edits/tests.rs covers it."
 
 [[local_surfaces]]
 kind = "other"

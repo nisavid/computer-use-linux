@@ -783,7 +783,8 @@ else:
                 state = call('get_app_state', {'pid': apps[0]['pid'], 'include_screenshot': False})
                 button = next(n for n in state['accessibility_tree'] if n.get('name') == 'Fixture A button')
                 result = call('perform_action', {'element_index': button['index']})
-                assert result['ok'] and read_app(apps[0])['activations'] == 1, result
+                assert result['ok'] and 'accessibility edit' not in result['message'], result
+                assert read_app(apps[0])['activations'] == 1, 'the action did not run once'
             elif case == 'discovery-miss':
                 service.delay_next_registry_child = True
                 state = call('get_app_state', {'window_id': 1, 'include_screenshot': False})
