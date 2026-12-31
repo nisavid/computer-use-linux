@@ -88,7 +88,8 @@ test("rejects an overridden registry entry whose tarball is not the locked versi
 test("reads a tarball name only from the registry's URL layout, without query or fragment", () => {
 	const lock = locked({ "node_modules/ws": "8.23.4" });
 	for (const resolved of ["https://registry.example/download/@o/p/1.0.0/0123abcd",
-		"https://registry.example/ws-8.23.4.tgz?x=1", `${tarballUrl("ws", "8.23.4")}?x=1`,
+		"https://registry.example/ws-8.23.4.tgz?x=1", "https://registry.example/dl/other-0.9.0.tgz",
+		`${tarballUrl("ws", "8.23.4")}?x=1`,
 		`${tarballUrl("ws", "8.23.4")}#sha`]) {
 		lock.packages["node_modules/ws"].resolved = resolved;
 		assert.doesNotThrow(() => checkLockfileIntegrity(lock, { ws: "8.23.4" }), resolved);
