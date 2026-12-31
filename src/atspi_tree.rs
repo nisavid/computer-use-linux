@@ -2048,4 +2048,40 @@ mod tests {
         let message = result.unwrap_err().to_string();
         assert!(message.contains("may still be applied later"), "{message}");
     }
+
+    async fn bad_message_fails_a_waiting_read(bad: Vec<u8>) {
+        use crate::atspi_transport::test_bus::{call, TestBus};
+
+        let bus = TestBus::new();
+        // No method timeout, so that only the bad message can end the wait.
+        let (client, mut peer) = bus.connect(None).await;
+        let waiting = with_live_connection(&client, call(&client, "Wait"));
+        tokio::pin!(waiting);
+        tokio::select! {
+            outcome = &mut waiting => panic!("answered: {outcome:?}"),
+            _ = peer.waiting.recv() => {}
+        }
+        peer.send(&bad);
+        let outcome = tokio::time::timeout(Duration::from_secs(2), waiting).await;
+        assert!(matches!(outcome, Ok(Err(_))), "{outcome:?}");
+        assert!(client.is_broken());
+
+        let (fresh, _peer) = bus.connect(None).await;
+        with_live_connection(&fresh, call(&fresh, "Ping"))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_message_fails_a_waiting_read() {
+        bad_message_fails_a_waiting_read(crate::atspi_transport::test_bus::zero_serial_message())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_type_fails_a_waiting_read() {
+        bad_message_fails_a_waiting_read(crate::atspi_transport::test_bus::unknown_type_message())
+            .await;
+    }
 }

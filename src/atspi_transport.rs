@@ -1,8 +1,14 @@
 //! A separate, bounded D-Bus connection for untrusted accessibility providers.
 //!
 //! A method timeout alone cannot bound an incoming D-Bus allocation: zbus reads
-//! the advertised frame length and allocates its buffer before dispatching the
-//! reply. Inspect the fixed header first, before its normal decoder runs.
+//! a whole frame, of up to 128 MiB, before dispatching it, and grows its buffer
+//! as the bytes arrive. Inspect the fixed header first, before its normal
+//! decoder runs.
+//!
+//! zbus 6.10.0 fixes RUSTSEC-2026-0740 on the ordinary connections, which skip
+//! an invalid message from the bus and stay open. This connection still gives up
+//! on a bad message, by design. That costs the one accessibility call that
+//! opened it, which fails or returns a truncated result.
 
 use std::{io, os::fd::OwnedFd, process::Stdio, time::Duration};
 
@@ -505,6 +511,12 @@ impl ReadHalf for CappedRead {
         bytes: &mut Vec<u8>,
         fds: &mut Vec<OwnedFd>,
     ) -> zbus::Result<Message> {
+        // After a failed read, zbus can drop the message and read on. That would
+        // leave the connection open, a call waiting on it, and the message's file
+        // descriptors held. Fail every later read, so that zbus closes it.
+        if *self.failure.borrow() {
+            return Err(limit_error("accessibility bus connection already failed").into());
+        }
         let result = self.receive_bounded_message(seq, bytes, fds).await;
         if result.is_err() {
             self.failure.send_replace(true);
@@ -683,6 +695,219 @@ async fn test_connection_pair_with_method_timeout(
     .context("test authentication timed out")?
 }
 
+/// A fake message bus on an abstract Unix socket. It answers `Hello`, so the
+/// program's own connect gets a bus connection, as in production, on which zbus
+/// tries to skip a bad message. A test writes raw frames to the client through
+/// `Peer`.
+#[cfg(test)]
+pub(crate) mod test_bus {
+    use super::*;
+    use std::{
+        io::Write,
+        os::{
+            fd::BorrowedFd,
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixListener, UnixStream},
+        },
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+    use tokio::sync::mpsc;
+
+    const PATH: &str = "/org/freedesktop/DBus";
+    const NAME: &str = "org.freedesktop.DBus";
+
+    struct Bus {
+        waiting: mpsc::UnboundedSender<()>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.DBus")]
+    impl Bus {
+        fn hello(&self) -> String {
+            ":1.43".to_owned()
+        }
+
+        fn ping(&self) -> bool {
+            true
+        }
+
+        /// Never answers.
+        async fn wait(&self) {
+            let _ = self.waiting.send(());
+            std::future::pending().await
+        }
+    }
+
+    pub(crate) struct TestBus {
+        listener: tokio::net::UnixListener,
+        socket: SocketAddr,
+        address: Address,
+    }
+
+    /// The bus side of one client connection.
+    pub(crate) struct Peer {
+        _server: Connection,
+        raw: UnixStream,
+        /// Receives once for each `Wait` call that arrived.
+        pub(crate) waiting: mpsc::UnboundedReceiver<()>,
+    }
+
+    impl Peer {
+        pub(crate) fn send(&mut self, bytes: &[u8]) {
+            self.raw.write_all(bytes).unwrap();
+        }
+
+        /// Send one frame with as many copies of `fd` as a frame may carry.
+        pub(crate) fn send_with_fds(&mut self, bytes: &[u8], fd: BorrowedFd<'_>) {
+            use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+            let fds = vec![fd; MAX_FRAME_FDS];
+            let mut storage =
+                [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FRAME_FDS))];
+            let mut ancillary = SendAncillaryBuffer::new(&mut storage);
+            assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
+            let sent = sendmsg(
+                &self.raw,
+                &[io::IoSlice::new(bytes)],
+                &mut ancillary,
+                SendFlags::NOSIGNAL,
+            )
+            .unwrap();
+            assert_eq!(sent, bytes.len());
+        }
+    }
+
+    impl TestBus {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let name = format!(
+                "cul-test-bus-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let socket = SocketAddr::from_abstract_name(&name).unwrap();
+            let listener = UnixListener::bind_addr(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            Self {
+                listener: tokio::net::UnixListener::from_std(listener).unwrap(),
+                socket,
+                address: format!("unix:abstract={name}").parse().unwrap(),
+            }
+        }
+
+        async fn accept(&self) -> Peer {
+            let stream = self.listener.accept().await.unwrap().0.into_std().unwrap();
+            let raw = stream.try_clone().unwrap();
+            let (sender, waiting) = mpsc::unbounded_channel();
+            let server = Builder::unix_stream(stream)
+                .server(zbus::Guid::generate())
+                .p2p()
+                .serve_at(PATH, Bus { waiting: sender })
+                .build()
+                .await
+                .unwrap();
+            Peer {
+                _server: server,
+                raw,
+                waiting,
+            }
+        }
+
+        /// Connect as the program does.
+        pub(crate) async fn connect(
+            &self,
+            method_timeout: Option<Duration>,
+        ) -> (BoundedConnection, Peer) {
+            let (client, peer) = tokio::join!(
+                connect_address_with_method_timeout(&self.address, method_timeout),
+                self.accept()
+            );
+            (client.unwrap(), peer)
+        }
+
+        /// Connect with a count of the bytes read off the client's socket.
+        pub(crate) async fn connect_counted(&self) -> (BoundedConnection, Peer, Arc<AtomicUsize>) {
+            let stream = UnixStream::connect_addr(&self.socket).unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let stream = tokio::net::UnixStream::from_std(stream).unwrap();
+            let (read, write) = unix_socket(stream).take();
+            let count = Arc::new(AtomicUsize::new(0));
+            let read: Box<dyn ReadHalf> = Box::new(CountedRead(read, count.clone()));
+            let (failure, read_failure) = tokio::sync::watch::channel(false);
+            let client = capped_builder(Split::new(read, write), None, None, failure);
+            let (connection, peer) = tokio::join!(client.build(), self.accept());
+            let client = BoundedConnection {
+                connection: connection.unwrap(),
+                read_failure,
+            };
+            (client, peer, count)
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountedRead(Box<dyn ReadHalf>, Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ReadHalf for CountedRead {
+        async fn recvmsg(&mut self, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+            let (read, fds) = self.0.recvmsg(buf).await?;
+            self.1.fetch_add(read, Ordering::SeqCst);
+            Ok((read, fds))
+        }
+
+        fn auth_mechanism(&self) -> AuthMechanism {
+            self.0.auth_mechanism()
+        }
+    }
+
+    fn signal() -> Vec<u8> {
+        Message::signal("/org/test", "org.test.Interface", "Changed")
+            .build(&())
+            .unwrap()
+            .data()
+            .to_vec()
+    }
+
+    /// Whole, but with serial number 0, which no message may have.
+    pub(crate) fn zero_serial_message() -> Vec<u8> {
+        let mut bytes = signal();
+        bytes[8..12].fill(0);
+        bytes
+    }
+
+    /// Whole, but with a dot in its member name.
+    pub(crate) fn dotted_member_message() -> Vec<u8> {
+        let mut bytes = signal();
+        let at = bytes
+            .windows(7)
+            .position(|name| name == b"Changed")
+            .unwrap();
+        bytes[at + 2] = b'.';
+        bytes
+    }
+
+    pub(crate) fn unknown_type_message() -> Vec<u8> {
+        let mut bytes = signal();
+        bytes[1] = 5;
+        bytes
+    }
+
+    /// An unknown type with no header fields: the fixed header is the whole frame.
+    pub(crate) fn unknown_type_header() -> Vec<u8> {
+        let mut bytes = vec![0; PRIMARY_HEADER_BYTES];
+        bytes[..4].copy_from_slice(&[b'l', 5, 0, 1]);
+        bytes[8] = 1;
+        bytes
+    }
+
+    pub(crate) async fn call(connection: &Connection, method: &str) -> zbus::Result<Message> {
+        connection
+            .call_method(Some(NAME), PATH, Some(NAME), method, &())
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     struct UnixService;
@@ -824,6 +1049,113 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
+    // The tests below go through zbus's reader on a bus connection, where zbus
+    // can drop a message it failed on and read on.
+
+    async fn fails_a_waiting_change(bad: Vec<u8>) {
+        let bus = TestBus::new();
+        // A change has no method timeout and does not watch `broken()`.
+        let (client, mut peer) = bus.connect(None).await;
+        let waiting = call(&client, "Wait");
+        tokio::pin!(waiting);
+        tokio::select! {
+            outcome = &mut waiting => panic!("answered: {outcome:?}"),
+            _ = peer.waiting.recv() => {}
+        }
+        peer.send(&bad);
+        let outcome = tokio::time::timeout(CONNECT_TIMEOUT, waiting).await;
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "{outcome:?}, is_broken: {}",
+            client.is_broken()
+        );
+        assert!(client.is_broken());
+
+        let (fresh, _peer) = bus.connect(Some(METHOD_TIMEOUT)).await;
+        call(&fresh, "Ping").await.unwrap();
+        assert!(!fresh.is_broken());
+    }
+
+    #[tokio::test]
+    async fn an_invalid_message_fails_a_waiting_change() {
+        fails_a_waiting_change(zero_serial_message()).await;
+    }
+
+    #[tokio::test]
+    async fn an_unknown_type_fails_a_waiting_change() {
+        fails_a_waiting_change(unknown_type_message()).await;
+    }
+
+    async fn leaves_an_oversized_frame_unread(bad: Vec<u8>) {
+        let bus = TestBus::new();
+        let (client, mut peer, read) = bus.connect_counted().await;
+        read.store(0, Ordering::SeqCst);
+        let mut bytes = bad.clone();
+        bytes.extend(primary_header(Endian::Little, MAX_MESSAGE_BYTES as u32, 0));
+        bytes.extend([0; 1024]);
+        peer.send(&bytes);
+        let closed = tokio::time::timeout(CONNECT_TIMEOUT, client.closed())
+            .await
+            .is_ok();
+        // At most the fixed header of the oversized frame, so no buffer for it.
+        let read = read.load(Ordering::SeqCst);
+        assert!(
+            closed && read <= bad.len() + PRIMARY_HEADER_BYTES,
+            "closed: {closed}, read {read} bytes after a {}-byte message",
+            bad.len()
+        );
+        assert!(client.is_broken());
+    }
+
+    #[tokio::test]
+    async fn no_oversized_frame_is_read_after_an_invalid_message() {
+        leaves_an_oversized_frame_unread(zero_serial_message()).await;
+    }
+
+    #[tokio::test]
+    async fn no_oversized_frame_is_read_after_an_unknown_type() {
+        leaves_an_oversized_frame_unread(unknown_type_message()).await;
+    }
+
+    #[tokio::test]
+    async fn no_oversized_frame_is_read_after_a_header_only_unknown_type() {
+        leaves_an_oversized_frame_unread(unknown_type_header()).await;
+    }
+
+    async fn closes_and_releases_descriptors(bad: Vec<u8>) {
+        use std::os::fd::AsFd;
+        use tokio::io::AsyncReadExt;
+
+        let bus = TestBus::new();
+        let (client, mut peer) = bus.connect(Some(METHOD_TIMEOUT)).await;
+        let (reader, writer) = std::io::pipe().unwrap();
+        peer.send_with_fds(&bad, writer.as_fd());
+        drop(writer);
+        let closed = tokio::time::timeout(CONNECT_TIMEOUT, client.closed())
+            .await
+            .is_ok();
+        // A pipe reaches its end once every copy of its writing end is closed.
+        let mut reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).unwrap();
+        let end = tokio::time::timeout(CONNECT_TIMEOUT, reader.read(&mut [0])).await;
+        let released = matches!(end, Ok(Ok(0)));
+        assert!(closed && released, "closed: {closed}, released: {released}");
+        assert!(client.is_broken());
+    }
+
+    #[tokio::test]
+    async fn descriptors_of_a_header_only_unknown_type_are_released() {
+        closes_and_releases_descriptors(unknown_type_header()).await;
+    }
+
+    #[tokio::test]
+    async fn descriptors_of_an_invalid_message_are_released() {
+        closes_and_releases_descriptors(dotted_member_message()).await;
+    }
+
+    use super::test_bus::{
+        call, dotted_member_message, unknown_type_header, unknown_type_message,
+        zero_serial_message, TestBus,
+    };
     use super::*;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
