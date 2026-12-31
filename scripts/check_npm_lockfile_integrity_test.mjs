@@ -43,8 +43,10 @@ test("rejects shrinkwrap reloads even when the outer lock is integrity-complete"
 	}
 });
 
+const tarballUrl = (name, version) => `https://registry.example/${name}/-/${name.split("/").pop()}-${version}.tgz`;
 const locked = (copies) => ({ lockfileVersion: 3, packages: Object.fromEntries(Object.entries(copies).map(
-	([path, version]) => [path, { version, resolved: "https://registry.example/ws.tgz", integrity: validDigest }])) });
+	([path, version]) => [path,
+		{ version, resolved: tarballUrl(path.split("node_modules/").pop(), version), integrity: validDigest }])) });
 const nested = "node_modules/parent/node_modules/ws";
 
 test("rejects a nested copy that is not at its override's version", () => {
@@ -53,6 +55,44 @@ test("rejects a nested copy that is not at its override's version", () => {
 		{ message: `${nested}: version 8.21.0 does not match override 8.23.4` });
 	lock.packages["node_modules/alias"] = { ...lock.packages[nested], name: "ws" };
 	assert.throws(() => checkLockfileIntegrity(lock, { ws: "8.23.4" }), /node_modules\/alias: version 8\.21\.0/);
+});
+
+test("applies an override to a copy's folder name and to its real name", () => {
+	for (const [key, path] of [["my-ws", "node_modules/my-ws"], ["ws", "node_modules/ws"]]) {
+		const lock = locked({ [path]: "8.21.0" });
+		lock.packages[path].name = "other";
+		lock.packages[path].resolved = tarballUrl("other", "8.21.0");
+		assert.throws(() => checkLockfileIntegrity(lock, { [key]: "8.23.4" }),
+			{ message: `${path}: version 8.21.0 does not match override 8.23.4` });
+	}
+});
+
+test("rejects an overridden registry entry whose tarball is not the locked version's", () => {
+	for (const [path, name, real] of [["node_modules/ws", undefined, "ws"],
+		["node_modules/@scope/ws", undefined, "@scope/ws"], ["node_modules/my-ws", "ws", "ws"],
+		["node_modules/ws", "@scope/other", "@scope/other"]]) {
+		const key = path.slice("node_modules/".length);
+		const lock = locked({ [path]: "8.23.4" });
+		Object.assign(lock.packages[path], { name, resolved: tarballUrl(real, "8.23.4") });
+		assert.doesNotThrow(() => checkLockfileIntegrity(lock, { [key]: "8.23.4" }));
+		const tarball = `${real.split("/").pop()}-8.23.4.tgz`;
+		for (const resolved of [tarballUrl(real, "8.21.0"), tarballUrl(`not-${real.split("/").pop()}`, "8.23.4")]) {
+			lock.packages[path].resolved = resolved;
+			assert.throws(() => checkLockfileIntegrity(lock, { [key]: "8.23.4" }),
+				{ message: `${path}: resolved URL of an overridden package must end in /${tarball}` });
+		}
+	}
+});
+
+test("checks the version of local and linked copies", () => {
+	for (const entry of [{ version: "8.21.0", resolved: "file:ws-8.21.0.tgz" },
+		{ version: "8.21.0", resolved: "../ws", link: true }]) {
+		assert.throws(() => checkLockfileIntegrity(lockWith(entry), { child: "8.23.4" }),
+			/version 8\.21\.0 does not match override 8\.23\.4/);
+	}
+	assert.throws(() => checkLockfileIntegrity(
+		{ lockfileVersion: 3, packages: { "node_modules/ws": { version: "8.21.0", resolved: "file:ws-8.21.0.tgz" } } },
+		{ ws: "8.23.4" }), { message: "node_modules/ws: version 8.21.0 does not match override 8.23.4" });
 });
 
 test("accepts copies that all match their override", () => {

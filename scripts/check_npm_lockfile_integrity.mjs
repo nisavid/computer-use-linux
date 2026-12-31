@@ -12,7 +12,8 @@ const EXACT_VERSION = /^\d+\.\d+\.\d+(-[\dA-Za-z.-]+)?(\+[\dA-Za-z.-]+)?$/;
  * @param {Record<string, string>} [overrides] The overrides of the package.json beside the lock.
  * @returns {void}
  * @throws {Error} If remote packages lack explicit URLs or authoritative SHA-512 pins,
- *   an override is not one exact version, or a locked copy differs from its override.
+ *   an override is not one exact version, or a locked copy's version or tarball name
+ *   differs from its override.
  */
 export function checkLockfileIntegrity(lock, overrides = {}) {
 	if (lock.lockfileVersion !== 3 || !lock.packages ||
@@ -38,15 +39,26 @@ export function checkLockfileIntegrity(lock, overrides = {}) {
 		// A registry entry may omit resolved; npm then fetches name@version.
 		// Exempt only the root and explicitly local dependencies.
 		if (path === "") continue;
-		// An aliased install records the package's real name in the entry.
-		const name = entry.name ?? path.split("node_modules/").pop();
-		if (Object.hasOwn(overrides, name) && entry.version !== overrides[name]) {
-			errors.push(`${path}: version ${entry.version} does not match override ${overrides[name]}`);
+		// npm applies an override by folder name. An aliased install also records
+		// the package's real name in the entry, so match both.
+		const folder = path.split("node_modules/").pop();
+		const name = entry.name ?? folder;
+		const overridden = [...new Set([folder, name])].filter((key) => Object.hasOwn(overrides, key));
+		for (const key of overridden) {
+			if (entry.version !== overrides[key]) {
+				errors.push(`${path}: version ${entry.version} does not match override ${overrides[key]}`);
+			}
 		}
 		if (entry.link === true ||
 			(typeof entry.resolved === "string" && entry.resolved.startsWith("file:"))) continue;
 		if (typeof entry.resolved !== "string" || !/^https?:\/\//i.test(entry.resolved)) {
 			errors.push(`${path}: remote tarball requires an explicit HTTP(S) resolved URL`);
+		} else if (overridden.length) {
+			// npm ci fetches this URL whatever the version field says.
+			const tarball = `${name.split("/").pop()}-${entry.version}.tgz`;
+			if (!entry.resolved.endsWith(`/${tarball}`)) {
+				errors.push(`${path}: resolved URL of an overridden package must end in /${tarball}`);
+			}
 		}
 		const digest = typeof entry.integrity === "string"
 			? /^sha512-([A-Za-z0-9+/]{86}==)$/.exec(entry.integrity)?.[1]
