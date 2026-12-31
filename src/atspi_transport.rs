@@ -484,6 +484,12 @@ impl CappedRead {
             }
         }
         let total = frame_length(&bytes[..PRIMARY_HEADER_BYTES])?;
+        // zbus skips a message of an unknown type and reads the next one in the
+        // same call, past the check above. Fail on such a message instead. The
+        // D-Bus message types are 1 to 4.
+        if !(1..=4).contains(&bytes[1]) {
+            return Err(zbus::Error::InvalidField);
+        }
         if total == PRIMARY_HEADER_BYTES && !self.inner.header_fds.is_empty() {
             return Err(zbus::Error::ExcessData);
         }
@@ -916,6 +922,32 @@ mod tests {
                 assert!(buffered.capacity() <= PRIMARY_HEADER_BYTES);
             }
         }
+    }
+
+    // zbus 6.10.0 skips a message of an unknown type and reads the next one in the
+    // same call, where the header check does not see it.
+    #[tokio::test]
+    async fn an_unknown_type_cannot_carry_an_oversized_frame_past_the_limit() {
+        let mut data = Message::signal("/org/test", "org.test.Interface", "Changed")
+            .build(&())
+            .unwrap()
+            .data()
+            .to_vec();
+        data[1] = 5;
+        let oversized = Message::signal("/org/test", "org.test.Interface", "Changed")
+            .build(&vec![0_u8; MAX_MESSAGE_BYTES])
+            .unwrap();
+        data.extend_from_slice(oversized.data());
+        let (mut read, offset) = scripted(data, usize::MAX, usize::MAX);
+        let received = read
+            .receive_message(0, &mut Vec::new(), &mut Vec::new())
+            .await
+            .map(|message| message.data().len());
+        assert!(
+            matches!(received, Err(zbus::Error::InvalidField)),
+            "{received:?}"
+        );
+        assert_eq!(offset.load(Ordering::Relaxed), PRIMARY_HEADER_BYTES);
     }
 
     #[tokio::test]
