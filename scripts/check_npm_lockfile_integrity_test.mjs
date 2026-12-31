@@ -76,11 +76,22 @@ test("rejects an overridden registry entry whose tarball is not the locked versi
 		Object.assign(lock.packages[path], { name, resolved: tarballUrl(real, "8.23.4") });
 		assert.doesNotThrow(() => checkLockfileIntegrity(lock, { [key]: "8.23.4" }));
 		const tarball = `${real.split("/").pop()}-8.23.4.tgz`;
-		for (const resolved of [tarballUrl(real, "8.21.0"), tarballUrl(`not-${real.split("/").pop()}`, "8.23.4")]) {
+		for (const resolved of [tarballUrl(real, "8.21.0"), tarballUrl(`not-${real.split("/").pop()}`, "8.23.4"),
+			`${tarballUrl(real, "8.21.0")}?x=1`, `${tarballUrl(real, "8.21.0")}#/-/${tarball}`]) {
 			lock.packages[path].resolved = resolved;
 			assert.throws(() => checkLockfileIntegrity(lock, { [key]: "8.23.4" }),
-				{ message: `${path}: resolved URL of an overridden package must end in /${tarball}` });
+				{ message: `${path}: resolved URL of an overridden package must name ${tarball}` });
 		}
+	}
+});
+
+test("reads a tarball name only from the registry's URL layout, without query or fragment", () => {
+	const lock = locked({ "node_modules/ws": "8.23.4" });
+	for (const resolved of ["https://registry.example/download/@o/p/1.0.0/0123abcd",
+		"https://registry.example/ws-8.23.4.tgz?x=1", `${tarballUrl("ws", "8.23.4")}?x=1`,
+		`${tarballUrl("ws", "8.23.4")}#sha`]) {
+		lock.packages["node_modules/ws"].resolved = resolved;
+		assert.doesNotThrow(() => checkLockfileIntegrity(lock, { ws: "8.23.4" }), resolved);
 	}
 });
 

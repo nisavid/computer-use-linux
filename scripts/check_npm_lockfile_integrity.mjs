@@ -54,10 +54,12 @@ export function checkLockfileIntegrity(lock, overrides = {}) {
 		if (typeof entry.resolved !== "string" || !/^https?:\/\//i.test(entry.resolved)) {
 			errors.push(`${path}: remote tarball requires an explicit HTTP(S) resolved URL`);
 		} else if (overridden.length) {
-			// npm ci fetches this URL whatever the version field says.
+			// npm ci fetches this URL whatever the version field says. Only the
+			// registry's /-/<file>.tgz layout names the version in a known place.
+			const file = /\/-\/([^/]+\.tgz)$/.exec(entry.resolved.replace(/[?#].*/, ""))?.[1];
 			const tarball = `${name.split("/").pop()}-${entry.version}.tgz`;
-			if (!entry.resolved.endsWith(`/${tarball}`)) {
-				errors.push(`${path}: resolved URL of an overridden package must end in /${tarball}`);
+			if (file && file !== tarball) {
+				errors.push(`${path}: resolved URL of an overridden package must name ${tarball}`);
 			}
 		}
 		const digest = typeof entry.integrity === "string"
