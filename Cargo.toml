@@ -46,11 +46,11 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 # origins for the EWMH backend (wmctrl -lG counts the frame offset twice, #157).
 x11rb = "0.14"
 xkeysym = "0.2.1"
-zbus = { version = "6.9.0", default-features = false, features = ["tokio", "proxy", "service", "unixexec", "ibus"] }
+zbus = { version = "6.10.0", default-features = false, features = ["tokio", "proxy", "service", "unixexec", "ibus"] }
 
 # In-memory authenticated D-Bus fixtures; production AT-SPI routing stays on the bus.
 [dev-dependencies]
-zbus = { version = "6.9.0", default-features = false, features = ["tokio", "proxy", "service", "bus-impl"] }
+zbus = { version = "6.10.0", default-features = false, features = ["tokio", "proxy", "service", "bus-impl"] }
 # The fake compositor in src/data_control/fake_compositor.rs.
 wayland-protocols = { version = "0.32.9", features = ["server", "staging"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["server"] }
