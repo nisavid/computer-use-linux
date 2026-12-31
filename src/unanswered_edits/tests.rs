@@ -520,6 +520,43 @@ async fn a_connection_lost_after_the_change_was_sent_leaves_it_unanswered() {
     assert!(message.ends_with("was lost. No input was sent."));
 }
 
+/// The call stops after its commit, before the change is first polled. The test
+/// has one thread, so a task that `send` spawned could run only after that.
+#[tokio::test]
+async fn a_call_that_stopped_before_the_change_sends_nothing() {
+    let bus = test_bus::TestBus::new();
+    let (conn, _peer) = bus.connect(None).await;
+    let element = (":1.9/stand/in", None);
+    let cancelled = testing::permit().commit().await.unwrap();
+    drop(cancelled.scope().cancel_on_drop());
+    let mut expired = testing::permit().commit().await.unwrap();
+    testing::expire_dispatch(&mut expired);
+    for (dispatch, why) in [(cancelled, "cancelled"), (expired, "60-second deadline")] {
+        let server = InputCalls::default();
+        let scope = begin(&server);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polled = polls.clone();
+        let change = async move {
+            polled.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<zbus::Result<()>>().await
+        };
+        let failure = "failed to set it".to_string();
+        let result = scope
+            .edits()
+            .send(&dispatch, &conn, element, failure, change)
+            .await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(why), "{message}");
+        assert!(message.contains("No input was sent."), "{message}");
+        assert!(!message.contains(CHANGE_MAY_STILL_APPLY), "{message}");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "{why}: the edit was sent");
+        assert!(!begin(&server).edits().needs_read(element.0));
+    }
+}
+
 #[tokio::test]
 async fn an_error_from_the_application_is_an_answer() {
     let bus = TestBus::start();

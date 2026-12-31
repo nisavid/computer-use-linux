@@ -13,8 +13,9 @@
 //! another connection than that edit, so the bus must also deliver the two in the
 //! order they were sent.
 //!
-//! Each edit runs in a task of its own, which goes on listening after the call
-//! has ended.
+//! The call itself starts its edit, so a call that has ended starts none. A task
+//! of its own then waits for the answer, and goes on listening after the call has
+//! ended.
 //!
 //! Keyboard and pointer input is never refused, because it may be what recovers
 //! the application. Its reply gets a warning if the call named a window or an
@@ -27,11 +28,16 @@ use crate::{
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
     collections::HashMap,
-    future::Future,
+    future::{poll_fn, Future},
+    pin::Pin,
     sync::{Arc, Mutex, Weak},
+    task::Poll,
     time::Duration,
 };
-use tokio::time::{timeout_at, Instant};
+use tokio::{
+    task::coop::unconstrained,
+    time::{timeout_at, Instant},
+};
 use zbus::{fdo, names::BusName, OwnedGuid};
 
 const REFUSAL: &str = "An earlier accessibility edit to this application has not been answered and may still be applied, so it could overwrite this one. Accessibility edits to the application are refused until it answers or leaves the accessibility bus; keyboard and pointer input is not.";
@@ -191,7 +197,8 @@ impl CallEdits {
     }
 
     /// Send `change` to the application that owns `object_ref`, and wait for its
-    /// answer until the call stops. `failure` says what failed.
+    /// answer until the call stops. A call that has already stopped sends
+    /// nothing. `failure` says what failed.
     pub(crate) async fn send<T: Send + 'static>(
         &self,
         dispatch: &Dispatch,
@@ -210,9 +217,22 @@ impl CallEdits {
         let unanswered = self.unanswered.clone();
         unanswered.0.lock().unwrap().add(&edit);
         let conn = conn.clone();
+        let mut change = Box::pin(change);
+        // The first poll writes the message, unless the socket is full. So it
+        // belongs to the call, right after the check: a task could first run
+        // after the call has ended. Tokio's cooperative budget must not put the
+        // write off either.
+        dispatch.check_step()?;
+        let first = poll_fn(|context| {
+            Poll::Ready(Pin::new(&mut unconstrained(change.as_mut())).poll(context))
+        })
+        .await;
         // Dropping the handle leaves the task running.
         let task = tokio::spawn(async move {
-            let result = change.await;
+            let result = match first {
+                Poll::Ready(result) => result,
+                Poll::Pending => change.await,
+            };
             let answered = is_answer(&result, &conn);
             if !answered {
                 let mut records = unanswered.0.lock().unwrap();
