@@ -358,10 +358,15 @@ The fork also carries development dependency integrity enforcement:
   `hasShrinkwrap` reload flag. The locked graph no longer matches
   `@earendil-works/pi-coding-agent` 0.84.4's published `npm-shrinkwrap.json`:
   the security dependency bumps below update four nested packages
-  (`cross-spawn`, `brace-expansion`, `protobufjs`, `undici`) and remove the
-  nested `@aws-sdk/xml-builder` 3.972.24 subtree.
+  (`cross-spawn`, `protobufjs`, `undici`, `ws`), replace the nested
+  `brace-expansion`, `balanced-match`, `minimatch`, and `semver` entries with
+  top-level ones, and remove the nested `@aws-sdk/xml-builder` 3.972.24
+  subtree.
 - `scripts/check_npm_lockfile_integrity.mjs` and its npm regression test run
-  before the Pi CI job installs dependencies.
+  before the Pi CI job installs dependencies. The script checks remote tarball
+  URLs, SHA-512 digests, shrinkwrap reload flags, and that every locked copy of
+  a package in `pi/package.json`'s `overrides` has the exact version named
+  there.
 - `CONTRIBUTING.md` records the Pi installation checks and lock regeneration
   constraint.
 
@@ -386,7 +391,8 @@ and rebuilding `pi/extension/mcp-client.bundle.cjs` and
     `siginfo` and `stackback` removed), `zod` 4.6.7, and nested under
     `@earendil-works/pi-coding-agent` 0.84.4 (top-level in upstream):
     `brace-expansion` 5.0.12, `protobufjs` 7.6.6, and `undici` 8.12.2 (via
-    `overrides.undici`). PR #122 also bumped `@modelcontextprotocol/client`
+    `overrides.undici`; the `brace-expansion` entry is superseded below). PR
+    #122 also bumped `@modelcontextprotocol/client`
     and `@modelcontextprotocol/core` to upstream's 2.3.1 (superseded below).
   - `scripts/zod-check/`: `@modelcontextprotocol/sdk` 1.32.0 (`^1.32.0`),
     `@hono/node-server` 2.1.8, `body-parser` 2.4.0 (with nested
@@ -394,9 +400,7 @@ and rebuilding `pi/extension/mcp-client.bundle.cjs` and
     4.13.28, `ip-address` 10.7.4, `qs` 6.16.1, and `zod` 4.6.7.
   - Departures from upstream `5979d6c` in `pi/`: `@earendil-works/pi-ai` and
     `@earendil-works/pi-coding-agent` stay at 0.84.4 (upstream: 1.10.0),
-    `typescript` stays at 5.9.3 (upstream: 7.0.2), nested `minimatch` stays at
-    10.2.5 (upstream overrides to 11.0.10, a major bump), nested `semver`
-    stays at 7.8.0 (upstream overrides to 7.8.6), and the nested
+    `typescript` stays at 5.9.3 (upstream: 7.0.2), and the nested
     `@aws-sdk/xml-builder` 3.972.24 entry (with its `fast-xml-parser` 5.7.3
     subtree) is removed so nested `@aws-sdk/core` 3.974.11 resolves to the
     existing top-level `@aws-sdk/xml-builder` 3.972.40 (upstream has top-level
@@ -408,6 +412,12 @@ and rebuilding `pi/extension/mcp-client.bundle.cjs` and
   3.1.9. The shipped bundle and notices carry `cross-spawn` 7.1.2, `zod`
   4.6.7, `@modelcontextprotocol/client` 2.6.0, `@modelcontextprotocol/core`
   2.6.0, and `@opentelemetry/api` 1.9.1.
+- PR #143, development dependencies in `pi/` only: `ws` 8.23.4 (top-level and
+  nested, via `overrides.ws`; upstream: 8.23.2), `minimatch` 11.0.31 (via
+  `overrides.minimatch`; upstream: 11.0.10) with `brace-expansion` 5.1.6
+  (upstream: 5.0.12) and `@isaacs/nonrecursive-glob-match` 1.1.14 (upstream:
+  1.1.0), and `semver` 7.8.6 (via `overrides.semver`, matching upstream). The
+  shipped bundle and notices are unchanged.
 
 The fork also pins automatic npm/plugin release downloads independently of
 downloaded checksums. Version-bound manifests ship with each installer; the
