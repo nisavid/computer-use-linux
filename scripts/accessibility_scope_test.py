@@ -48,6 +48,7 @@ XML = '''<node>
  <method name="ReadState"><arg type="s" direction="out"/></method>
  <method name="ReadProtocolState"><arg type="s" direction="out"/></method>
  <method name="HoldActions"><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
+ <method name="Hang"><arg type="b" direction="in"/><arg type="b" direction="out"/></method>
 </interface>
 <interface name="org.a11y.Bus">
  <method name="GetAddress"><arg type="s" direction="out"/></method>
@@ -99,6 +100,8 @@ class Service:
         self.pending_addresses = []
         self.hold_actions = False
         self.pending_actions = []
+        self.hung = False
+        self.hung_calls = []
         self.accessibility_reads = 0
         self.delay_next_registry_child = False
         self.delayed_registry_children = 0
@@ -144,6 +147,9 @@ class Service:
         args = parameters.unpack()
         if interface in (ACCESSIBLE, ACTION, EDITABLE, 'org.a11y.atspi.Component'):
             self.accessibility_reads += 1
+            if self.hung:
+                self.hung_calls.append((connection, sender, path, interface, method, parameters, invocation))
+                return
         if method == 'GetChildAtIndex':
             children = self.children(path)
             if not 0 <= args[0] < len(children):
@@ -172,13 +178,15 @@ class Service:
             result = GLib.Variant('(a(sss))', ([('click', 'activate button', '')],))
         elif method == 'DoAction':
             self.activations += 1
-            if self.hold_actions:
+            if self.hold_actions and not self.pending_actions:
+                # Like an action that opens a dialog: only this one waits.
                 self.pending_actions.append(invocation)
                 return
             result = GLib.Variant('(b)', (True,))
         elif method == 'SetTextContents':
             self.text = args[0]
-            if self.hold_actions:
+            if self.hold_actions and not self.pending_actions:
+                # Like an action that opens a dialog: only this one waits.
                 self.pending_actions.append(invocation)
                 return
             result = GLib.Variant('(b)', (True,))
@@ -195,6 +203,13 @@ class Service:
                 for pending in self.pending_actions:
                     pending.return_value(GLib.Variant('(b)', (True,)))
                 self.pending_actions.clear()
+            result = GLib.Variant('(b)', (True,))
+        elif method == 'Hang':
+            self.hung = args[0]
+            if not self.hung:
+                calls, self.hung_calls = self.hung_calls, []
+                for call in calls:
+                    self.method(*call)
             result = GLib.Variant('(b)', (True,))
         elif method == 'GetAddress':
             if self.hold_addresses:
@@ -289,8 +304,8 @@ def private_fixture(binary, case):
             shim.chmod(0o700)
         (base / 'bin' / 'gnome-screenshot').write_text(
             '#!/bin/sh\ncase "$1" in -f) printf "capture\\n" >> "$CUL_CAPTURE_TRACE";; esac\nexit 1\n')
-        if case == 'partial-coordinate-scroll':
-            # This disposable backend records requested pointer commands; it
+        if case in ('partial-coordinate-scroll', 'unanswered-change'):
+            # This disposable backend records requested input commands; it
             # never contacts a daemon or an input device. Capability probes
             # have no runtime environment and therefore emit no trace.
             (base / 'bin' / 'ydotool').write_text('''#!/usr/bin/python3
@@ -302,7 +317,7 @@ if args and args[0] in ('help', '--help'):
     print('Usage: ydotool <cmd> <args>\\nAvailable commands:\\n  click\\n  mousemove\\n  type\\n  key\\n  debug')
 elif 'XDG_RUNTIME_DIR' not in os.environ:
     sys.exit(0)
-elif len(args) == 5 and args[0] == 'mousemove' and args[1] in ('--absolute', '--wheel') and args[2] == '--':
+elif args[:1] == ['key'] or len(args) == 5 and args[0] == 'mousemove' and args[1] in ('--absolute', '--wheel') and args[2] == '--':
     with open(os.environ['CUL_POINTER_TRACE'], 'a') as trace:
         trace.write(json.dumps(args) + '\\n')
 else:
@@ -643,26 +658,41 @@ else:
                 assert pending_actions == 1 and not action_returned_early, 'the delayed action reply was not still in flight'
                 assert not snapshot_returned_early, 'snapshot replacement returned before the in-flight element action completed'
             elif case == 'unanswered-change':
-                # Application A never answers a change. Cancelling the call
-                # must free the input queue for application B.
+                # Application A does not answer a change. Cancelling the call
+                # must free the input queue for application B. While A answers
+                # reads, it gets further changes, and the reply says that one
+                # is still unconfirmed. Once it answers nothing, it gets no change,
+                # but keys and scrolls.
                 nodes = {n.get('name'): n['index'] for n in state['accessibility_tree']}
-                connection.call_sync(apps[0]['name'], ROOT, 'org.example.ScopeFixture', 'HoldActions',
-                    GLib.Variant('(b)', (True,)), None, Gio.DBusCallFlags.NONE, 2000, None)
-                for done, (tool, arguments) in enumerate([
-                        ('perform_action', {'element_index': nodes['Fixture A button']}),
-                        ('click', {'element_index': nodes['Fixture A button']}),
-                        ('set_value', {'element_index': nodes['Fixture A entry'], 'value': 'late'})], 1):
+                a_button = {'element_index': nodes['Fixture A button']}
+                b_button = {'element_index': nodes['Fixture B button']}
+                a_entry = {'element_index': nodes['Fixture A entry'], 'value': 'second'}
+                input_trace = base / 'pointer-commands'
+                warning = 'an earlier accessibility edit to this application is unanswered and may still be applied'
+                unconfirmed = ('An earlier accessibility edit to this application is still unconfirmed. '
+                              'It may have opened a dialog.')
+
+                def fixture_call(app, method, arguments=None):
+                    return connection.call_sync(app['name'], ROOT, 'org.example.ScopeFixture', method,
+                        arguments, None, Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+
+                def protocol_state(app):
+                    return json.loads(fixture_call(app, 'ReadProtocolState'))
+
+                def hold_actions(hold):
+                    fixture_call(apps[0], 'HoldActions', GLib.Variant('(b)', (hold,)))
+
+                def hang(hung):
+                    fixture_call(apps[0], 'Hang', GLib.Variant('(b)', (hung,)))
+
+                def leave_unanswered(tool, arguments):
                     held = start_call(tool, arguments)
                     deadline = time.monotonic() + 5
-                    while time.monotonic() < deadline:
-                        reply = connection.call_sync(apps[0]['name'], ROOT, 'org.example.ScopeFixture',
-                            'ReadProtocolState', None, None, Gio.DBusCallFlags.NONE, 2000, None)
-                        if json.loads(reply.unpack()[0])['pending_actions'] == done:
-                            break
+                    while protocol_state(apps[0])['pending_actions'] != 1:
+                        assert time.monotonic() < deadline, tool + ' did not reach the application'
                         poll_responses(.05)
-                    else:
-                        raise AssertionError(tool + ' did not reach the application')
-                    queued = start_call('perform_action', {'element_index': nodes['Fixture B button']})
+                    activations = read_app(apps[1])['activations']
+                    queued = start_call('perform_action', b_button)
                     poll_responses(.3)
                     assert held not in responses and queued not in responses, 'the change was not awaited'
                     mcp.stdin.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/cancelled',
@@ -673,8 +703,85 @@ else:
                         poll_responses(.05)
                     assert queued in responses, tool + ' kept the input queue after its cancellation'
                     assert tool_output(queued)['ok'], responses[queued]
-                    assert read_app(apps[1])['activations'] == done, 'the queued action did not run once'
-                assert read_app(apps[0]) == {'activations': 2, 'text': 'late'}, 'a cancelled change was repeated'
+                    assert read_app(apps[1])['activations'] == activations + 1, 'the queued action did not run once'
+
+                def check_input(tool, arguments, warned):
+                    before = input_trace.read_text() if input_trace.exists() else ''
+                    result = call(tool, arguments)
+                    assert result['ok'] and len(input_trace.read_text()) > len(before), (tool, result)
+                    assert (warning in result['message']) == warned, (tool, arguments, result)
+                    assert result['message'].count(warning) <= 1, result
+
+                edits = [('perform_action', a_button), ('set_value', a_entry),
+                         ('click', a_button), ('click', {**a_button, 'window_id': 1})]
+                activated = 0
+                for tool, arguments in [('perform_action', a_button), ('click', a_button),
+                                        ('set_value', {**a_entry, 'value': 'late'})]:
+                    hold_actions(True)
+                    leave_unanswered(tool, arguments)
+                    activated += tool != 'set_value'
+                    text = 'late' if tool == 'set_value' else read_app(apps[0])['text']
+                    assert read_app(apps[0]) == {'activations': activated, 'text': text}, (
+                        'a cancelled change was repeated')
+
+                    for again, accepted in edits:
+                        result = call(again, accepted)
+                        assert result['ok'], (again, result)
+                        assert result['message'].count(unconfirmed) == 1, (again, result)
+                        assert warning not in result['message'], (again, result)
+                    activated += 3
+                    changed = {'activations': activated, 'text': 'second'}
+                    assert read_app(apps[0]) == changed, 'a further change was not applied once'
+
+                    hang(True)
+                    for window in service.windows:
+                        window['focused'] = window['window_id'] == 2
+                    reads = protocol_state(apps[0])['accessibility_reads']
+                    for again, refused in edits:
+                        result = call(again, refused)
+                        assert not result['ok'], (again, result)
+                        assert 'has not been answered and may still be applied' in result['message'], result
+                        assert result['message'].endswith('No input was sent.'), result
+                    assert protocol_state(apps[0]) == {'accessibility_reads': reads + len(edits),
+                                                       'pending_actions': 1}, (
+                        'a refused change sent more than one read to the application')
+                    assert read_app(apps[0]) == changed, 'a refused change was applied'
+                    assert service.windows[1]['focused'], 'a refused click raised its window'
+
+                    started = time.monotonic()
+                    assert call('perform_action', b_button)['ok']
+                    assert time.monotonic() - started < 2, 'the other application was held up'
+                    check_input('press_key', {'key': 'a', 'window_id': 1}, True)
+                    check_input('scroll', {**a_button, 'direction': 'down'}, True)
+                    check_input('press_key', {'key': 'a', 'window_id': 2}, False)
+                    check_input('scroll', {**b_button, 'direction': 'down'}, False)
+                    check_input('press_key', {'key': 'a'}, False)
+
+                    hang(False)
+                    hold_actions(False)
+                    time.sleep(.5)
+                    check_input('scroll', {**a_button, 'direction': 'down'}, False)
+                    result = call('perform_action', a_button)
+                    assert result['ok'] and unconfirmed not in result['message'], result
+                    activated += 1
+
+                # A leaves the bus without an answer, and comes back.
+                hold_actions(True)
+                leave_unanswered('perform_action', a_button)
+                hang(True)
+                assert not call('perform_action', a_button)['ok']
+                processes[1].kill()
+                processes[1].wait()
+                back = subprocess.Popen(['/usr/bin/python3', __file__, '--application', address, 'A'],
+                                        env=env, stdout=subprocess.PIPE, text=True)
+                processes.append(back)
+                apps[0] = json.loads(back.stdout.readline())
+                service.roots[0] = (apps[0]['name'], apps[0]['root'])
+                service.windows[0]['pid'] = apps[0]['pid']
+                state = call('get_app_state', {'pid': apps[0]['pid'], 'include_screenshot': False})
+                button = next(n for n in state['accessibility_tree'] if n.get('name') == 'Fixture A button')
+                result = call('perform_action', {'element_index': button['index']})
+                assert result['ok'] and read_app(apps[0])['activations'] == 1, result
             elif case == 'discovery-miss':
                 service.delay_next_registry_child = True
                 state = call('get_app_state', {'window_id': 1, 'include_screenshot': False})

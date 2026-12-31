@@ -92,7 +92,7 @@ pub(crate) async fn connect_address(address: &Address) -> Result<BoundedConnecti
     connect_address_with_method_timeout(address, Some(METHOD_TIMEOUT)).await
 }
 
-async fn connect_address_with_method_timeout(
+pub(crate) async fn connect_address_with_method_timeout(
     address: &Address,
     method_timeout: Option<Duration>,
 ) -> Result<BoundedConnection> {

@@ -115,15 +115,20 @@ fn protocol_method_replies_decode_structs_and_separate_return_arguments() {
     );
 }
 
-struct TestBus {
+pub(crate) struct TestBus {
     child: Child,
-    address: String,
+    pub(crate) address: String,
 }
 
 impl TestBus {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
+        Self::start_with("--session")
+    }
+
+    /// `config` is dbus-daemon's option that names its configuration.
+    pub(crate) fn start_with(config: &str) -> Self {
         let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .args([config, "--nofork", "--nopidfile", "--print-address=1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -148,7 +153,7 @@ impl TestBus {
         }
     }
 
-    async fn connect(&self) -> Connection {
+    pub(crate) async fn connect(&self) -> Connection {
         zbus::connection::Builder::address(self.address.as_str())
             .method_timeout(Duration::from_secs(3))
             .build()

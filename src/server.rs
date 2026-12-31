@@ -1,5 +1,5 @@
 use crate::atspi_tree::{
-    focused_element_summary_in_app, list_accessible_apps, object_ref_owner_pid,
+    check_edit, focused_element_summary_in_app, list_accessible_apps, object_ref_owner_pid,
     perform_action as invoke_accessibility_action, perform_named_action, probe_focused_element,
     set_element_value, snapshot_accessibility_tree, AccessibilityAction, AccessibilityNode,
     AccessibleAppSummary, Bounds, FocusProbe, FocusedElementSummary, ValueSetInvocation,
@@ -950,11 +950,13 @@ impl ComputerUseLinux {
         self.click_in_scope(params, scope).await
     }
 
-    async fn click_in_scope(
-        &self,
-        mut params: ClickParams,
-        scope: CallScope,
-    ) -> Json<ActionOutput> {
+    async fn click_in_scope(&self, params: ClickParams, scope: CallScope) -> Json<ActionOutput> {
+        let edits = scope.edits().clone();
+        let Json(output) = self.click_inner(params, scope).await;
+        Json(with_notes(output, edits.note()))
+    }
+
+    async fn click_inner(&self, mut params: ClickParams, scope: CallScope) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
         let input_guard = match self.lock_input(&scope).await {
             Ok(guard) => guard,
@@ -974,8 +976,17 @@ impl ComputerUseLinux {
                 received,
             });
         }
+        // A click through the element's action is an accessibility edit.
+        if let Ok(ClickTarget::PrimaryAction { object_ref, .. }) =
+            self.resolve_click_target(&params)
+        {
+            if let Err(error) = check_edit(&scope, &object_ref).await {
+                return Json(action_result("click", Err(error.to_string()), received));
+            }
+        }
         let mut portal_target_point = None;
         let mut target_pid = params.pid;
+        let mut owner_pid = None;
         let mut window = None;
         let mut element = None;
         // Raise the target window first (if specified) so the click lands on the
@@ -1067,14 +1078,18 @@ impl ComputerUseLinux {
                 &params.selector(),
                 ElementResolvePurpose::Click,
             ) {
-                if let Err(message) = self.check_node_target(&node, target_pid).await {
-                    return Json(ActionOutput {
-                        ok: false,
-                        implemented: true,
-                        action: "click".to_string(),
-                        message,
-                        received,
-                    });
+                scope.edits().name_element(&node.object_ref);
+                match self.check_node_target(&node, target_pid).await {
+                    Ok(pid) => owner_pid = Some(pid),
+                    Err(message) => {
+                        return Json(ActionOutput {
+                            ok: false,
+                            implemented: true,
+                            action: "click".to_string(),
+                            message,
+                            received,
+                        });
+                    }
                 }
                 element = Some((node.object_ref, target_pid));
             }
@@ -1103,10 +1118,10 @@ impl ComputerUseLinux {
                 .as_deref()
                 .filter(|name| !name.trim().is_empty())
             {
-                perform_named_action(&object_ref, name, permit).await
+                perform_named_action(&object_ref, owner_pid, name, permit).await
             } else {
-                invoke_accessibility_action(&object_ref, Some(&action_index.to_string()), permit)
-                    .await
+                let index = action_index.to_string();
+                invoke_accessibility_action(&object_ref, owner_pid, Some(&index), permit).await
             };
             return match invocation {
                 Ok(invocation) => Json(ActionOutput {
@@ -1342,17 +1357,18 @@ impl ComputerUseLinux {
             }
         };
 
-        if let Err(message) = self.check_object_ref_target(&object_ref, None).await {
-            return Json(ActionOutput {
-                ok: false,
-                implemented: true,
-                action: "set_value".to_string(),
-                message,
-                received,
-            });
-        }
+        let owner_pid = match self.check_object_ref_target(&object_ref, None).await {
+            Ok(pid) => pid,
+            Err(message) => return Json(action_result("set_value", Err(message), received)),
+        };
         let target = self.input_target(None, Some((object_ref.clone(), None)));
-        match set_element_value(&object_ref, scope.permit(admission, target)).await {
+        let Json(output) = match set_element_value(
+            &object_ref,
+            Some(owner_pid),
+            scope.permit(admission, target),
+        )
+        .await
+        {
             Ok(ValueSetInvocation::Numeric { value }) => Json(ActionOutput {
                 ok: true,
                 implemented: true,
@@ -1374,7 +1390,8 @@ impl ComputerUseLinux {
                 message: error.to_string(),
                 received,
             }),
-        }
+        };
+        Json(with_notes(output, scope.edits().note()))
     }
 
     #[tool(
@@ -1397,11 +1414,13 @@ impl ComputerUseLinux {
         self.scroll_in_scope(params, scope).await
     }
 
-    async fn scroll_in_scope(
-        &self,
-        mut params: ScrollParams,
-        scope: CallScope,
-    ) -> Json<ActionOutput> {
+    async fn scroll_in_scope(&self, params: ScrollParams, scope: CallScope) -> Json<ActionOutput> {
+        let edits = scope.edits().clone();
+        let Json(output) = self.scroll_inner(params, scope).await;
+        Json(with_notes(output, edits.note()))
+    }
+
+    async fn scroll_inner(&self, mut params: ScrollParams, scope: CallScope) -> Json<ActionOutput> {
         let received = Some(serde_json::json!(params.clone()));
         let units = match scroll_units(params.pages) {
             Ok(units) => units,
@@ -1582,6 +1601,7 @@ impl ComputerUseLinux {
                 &ElementSelector::default(),
                 ElementResolvePurpose::Click,
             ) {
+                scope.edits().name_element(&node.object_ref);
                 if let Err(message) = self.check_node_target(&node, target_pid).await {
                     return Json(ActionOutput {
                         ok: false,
@@ -1790,6 +1810,16 @@ impl ComputerUseLinux {
     }
 
     async fn press_key_in_scope(
+        &self,
+        params: PressKeyParams,
+        scope: CallScope,
+    ) -> Json<ActionOutput> {
+        let edits = scope.edits().clone();
+        let Json(output) = self.press_key_inner(params, scope).await;
+        Json(with_notes(output, edits.note()))
+    }
+
+    async fn press_key_inner(
         &self,
         params: PressKeyParams,
         scope: CallScope,
@@ -3422,6 +3452,7 @@ impl ComputerUseLinux {
             }
         };
         let deadline = scope.deadline();
+        let edits = scope.edits().clone();
         let permit = scope.permit(admission, Target::Unnamed);
         let server = self.clone();
         let cleanup = Arc::new(Mutex::new(TypingCleanup::default()));
@@ -3443,7 +3474,8 @@ impl ComputerUseLinux {
             },
         )
         .await;
-        typing_output(result)
+        let Json(output) = typing_output(result);
+        Json(with_notes(output, edits.note()))
     }
 
     async fn type_text_inner(
@@ -3993,6 +4025,7 @@ impl ComputerUseLinux {
             return Ok(None);
         }
 
+        scope.edits().name_window(target.pid);
         let focus = scope.run(focus_window_target(target)).await?.map_err(|error| {
             let error = format!("{error:#}");
             if let Some(hint) = window_permission_hint(&error) {
@@ -4002,6 +4035,7 @@ impl ComputerUseLinux {
             }
         })?;
 
+        scope.edits().name_window(focus.requested_window.pid);
         if focus_satisfies_target(&focus, target) {
             Ok(Some(focus))
         } else {
@@ -4341,19 +4375,20 @@ impl ComputerUseLinux {
         &self,
         node: &AccessibilityNode,
         target_pid: Option<u32>,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<u32, String> {
         self.check_object_ref_target(&node.object_ref, target_pid)
             .await
     }
 
     /// Element actions need a verified current owner: a failed requested
     /// scope, an element outside it, or an owner that cannot be resolved all
-    /// refuse rather than act on whatever now holds the reference.
+    /// refuse rather than act on whatever now holds the reference. Returns the
+    /// owner's pid.
     async fn check_object_ref_target(
         &self,
         object_ref: &str,
         target_pid: Option<u32>,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<u32, String> {
         let (scope, node) = {
             let cached = self.last_snapshot.lock().map_err(|_| {
                 "Could not read the latest accessibility scope. Call get_app_state and retry."
@@ -4392,7 +4427,7 @@ impl ComputerUseLinux {
                 });
             }
         }
-        Ok(())
+        Ok(owner_pid)
     }
 
     /// The cached node an element-targeted click or scroll would act on, when
@@ -4586,18 +4621,20 @@ impl ComputerUseLinux {
             }
         };
 
-        if let Err(message) = self.check_object_ref_target(&object_ref, None).await {
-            return Json(ActionOutput {
-                ok: false,
-                implemented: true,
-                action: "perform_action".to_string(),
-                message,
-                received,
-            });
-        }
+        let owner_pid = match self.check_object_ref_target(&object_ref, None).await {
+            Ok(pid) => pid,
+            Err(message) => return Json(action_result("perform_action", Err(message), received)),
+        };
         let target = self.input_target(None, Some((object_ref.clone(), None)));
         let permit = scope.permit(scope.admit_action(), target);
-        match invoke_accessibility_action(&object_ref, requested_action, permit).await {
+        let Json(output) = match invoke_accessibility_action(
+            &object_ref,
+            Some(owner_pid),
+            requested_action,
+            permit,
+        )
+        .await
+        {
             Ok(invocation) => Json(ActionOutput {
                 ok: invocation.ok,
                 implemented: true,
@@ -4632,7 +4669,8 @@ impl ComputerUseLinux {
                 message: error.to_string(),
                 received,
             }),
-        }
+        };
+        Json(with_notes(output, scope.edits().note()))
     }
 }
 
@@ -11292,6 +11330,39 @@ mod snapshot_handle_tests {
         let mut with_value = by_identifier;
         with_value["value"] = serde_json::json!("typed");
         passed("set_value", &set_value(with_value).await.message);
+    }
+
+    /// The window named here does not exist, so no input is sent.
+    #[tokio::test]
+    async fn an_unanswered_edit_is_told_with_other_input() {
+        let backend = ComputerUseLinux::default();
+        let scope = || backend.input_calls.begin(&CancellationToken::new());
+        let pid = 4_000_000_000_u32;
+        let told = |message: &str| message.contains("earlier accessibility edit");
+
+        for unanswered in [false, true] {
+            let _edit = unanswered.then(|| scope().edits().hold(FIRST_REF, Some(pid)));
+            let window = |mut arguments: serde_json::Value| {
+                arguments["pid"] = pid.into();
+                arguments
+            };
+            let point = window(serde_json::json!({"x": 1, "y": 1}));
+            let point = serde_json::from_value(point).unwrap();
+            let wheel = window(serde_json::json!({"direction": "down"}));
+            let wheel = serde_json::from_value(wheel).unwrap();
+            let key = serde_json::from_value(window(serde_json::json!({"key": "a"}))).unwrap();
+            let text = serde_json::from_value(window(serde_json::json!({"text": "a"}))).unwrap();
+            for Json(output) in [
+                backend.click_in_scope(point, scope()).await,
+                backend.scroll_in_scope(wheel, scope()).await,
+                backend.press_key_in_scope(key, scope()).await,
+                backend.type_text_in_scope(text, scope()).await,
+            ] {
+                let message = output.message;
+                assert!(message.contains("could not be focused"), "{message}");
+                assert_eq!(told(&message), unanswered, "{message}");
+            }
+        }
     }
 
     /// The earlier request finishes first while the later one is pending: its

@@ -14,6 +14,7 @@
 //! Every input route uses the gate. Window changes and screen capture do not.
 //! `tests/input_sinks.rs` lists the functions that name a known sink.
 
+use crate::unanswered_edits::{CallEdits, UnansweredEdits};
 use futures_util::future::BoxFuture;
 use std::{
     fmt,
@@ -36,6 +37,9 @@ pub(crate) const SET_VALUE_MAX_BYTES: usize = 64 * 1024;
 /// How long one call may take, from its start: waiting for other input counts.
 pub(crate) const INPUT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const INPUT_CANCELLED: &str = "Input cancelled before dispatch. No input was sent.";
+/// Follows every report of a change that was sent and got no answer.
+pub(crate) const CHANGE_MAY_STILL_APPLY: &str =
+    "The change may have been applied, or may still be applied later; inspect before retrying.";
 
 /// The input calls of one server. Stopping it cancels every call it has
 /// started and every call it starts later.
@@ -43,6 +47,7 @@ pub(crate) const INPUT_CANCELLED: &str = "Input cancelled before dispatch. No in
 pub(crate) struct InputCalls {
     stop: CancellationToken,
     active: watch::Sender<usize>,
+    unanswered: UnansweredEdits,
 }
 
 /// Counts a call as active until its last scope clone drops.
@@ -67,6 +72,7 @@ impl InputCalls {
             stop: self.stop.clone(),
             deadline: Instant::now() + INPUT_CALL_TIMEOUT,
             account: Arc::default(),
+            edits: CallEdits::new(self.unanswered.clone()),
             _active: Arc::new(ActiveCall(self.active.clone())),
         }
     }
@@ -97,6 +103,7 @@ pub(crate) struct CallScope {
     stop: CancellationToken,
     deadline: Instant,
     account: Arc<Mutex<TextAccount>>,
+    edits: CallEdits,
     _active: Arc<ActiveCall>,
 }
 
@@ -205,7 +212,7 @@ impl fmt::Display for Stopped {
             ),
             Sent::Unanswered => write!(
                 f,
-                "The call {what} before the application answered. The change may have been applied, or may still be applied later; inspect before retrying."
+                "The call {what} before the application answered. {CHANGE_MAY_STILL_APPLY}"
             ),
         }
     }
@@ -238,6 +245,11 @@ impl CallScope {
 
     pub(crate) fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    /// The accessibility edits that this call must take into account.
+    pub(crate) fn edits(&self) -> &CallEdits {
+        &self.edits
     }
 
     fn check_as(&self, sent: Sent) -> Result<(), Stopped> {
@@ -460,7 +472,8 @@ impl Dispatch {
     }
 
     /// Wait for the application's answer to a change, unless the call stops
-    /// first. The application may still apply the change after that.
+    /// first. The application may still apply the change after that, so send it
+    /// through [`CallEdits::send`], which goes on listening.
     pub(crate) async fn answer<T>(&self, answer: impl Future<Output = T>) -> Result<T, Stopped> {
         let scope = &self.permit.scope;
         let reason = tokio::select! {

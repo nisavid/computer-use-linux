@@ -95,7 +95,7 @@ const SINKS: &[Sink] = &[
     (
         "press_key_chord(",
         &[
-            ("src/server.rs::press_key_in_scope", Gated),
+            ("src/server.rs::press_key_inner", Gated),
             ("src/server.rs::run_kde_clipboard_paste_text", Gated),
         ],
     ),
@@ -132,13 +132,13 @@ const SINKS: &[Sink] = &[
     (
         "click(",
         &[
-            ("src/server.rs::click_in_scope", Gated),
+            ("src/server.rs::click_inner", Gated),
             ("src/server.rs::try_abs_click", Gated),
             ("src/cli.rs::run_from_env", Gated),
             ("src/server.rs::resolve_click_target", NotInput),
         ],
     ),
-    ("scroll(", &[("src/server.rs::scroll_in_scope", Gated)]),
+    ("scroll(", &[("src/server.rs::scroll_inner", Gated)]),
     ("click_at(", &[("src/remote_desktop.rs::click", Gated)]),
     ("scroll_at(", &[("src/remote_desktop.rs::scroll", Gated)]),
     (
@@ -216,12 +216,12 @@ const SINKS: &[Sink] = &[
     ),
     (
         "perform_named_action(",
-        &[("src/server.rs::click_in_scope", Gated)],
+        &[("src/server.rs::click_inner", Gated)],
     ),
     (
         "invoke_accessibility_action(",
         &[
-            ("src/server.rs::click_in_scope", Gated),
+            ("src/server.rs::click_inner", Gated),
             ("src/server.rs::perform_element_action", Gated),
         ],
     ),
@@ -265,9 +265,9 @@ const SINKS: &[Sink] = &[
         "\"xdotool\"",
         &[
             ("src/server.rs::type_text_inner", Gated),
-            ("src/server.rs::click_in_scope", Gated),
-            ("src/server.rs::scroll_in_scope", Gated),
-            ("src/server.rs::press_key_in_scope", Gated),
+            ("src/server.rs::click_inner", Gated),
+            ("src/server.rs::scroll_inner", Gated),
+            ("src/server.rs::press_key_inner", Gated),
             ("src/server.rs::run_xdotool", NotInput),
             ("src/server.rs::xdotool_available", NotInput),
             (
@@ -339,9 +339,9 @@ const SINKS: &[Sink] = &[
         "run_ydotool",
         &[
             ("src/server.rs::type_text_inner", Gated),
-            ("src/server.rs::press_key_in_scope", Gated),
-            ("src/server.rs::click_in_scope", Gated),
-            ("src/server.rs::scroll_in_scope", Gated),
+            ("src/server.rs::press_key_inner", Gated),
+            ("src/server.rs::click_inner", Gated),
+            ("src/server.rs::scroll_inner", Gated),
             ("src/server.rs::drag_in_scope", Gated),
         ],
     ),
@@ -350,9 +350,9 @@ const SINKS: &[Sink] = &[
         &[
             ("src/server.rs::type_text_inner", Gated),
             ("src/server.rs::run_xdotool_type_text", Gated),
-            ("src/server.rs::press_key_in_scope", Gated),
-            ("src/server.rs::click_in_scope", Gated),
-            ("src/server.rs::scroll_in_scope", Gated),
+            ("src/server.rs::press_key_inner", Gated),
+            ("src/server.rs::click_inner", Gated),
+            ("src/server.rs::scroll_inner", Gated),
             ("src/server.rs::run_xdotool_or_fallback", Gated),
         ],
     ),

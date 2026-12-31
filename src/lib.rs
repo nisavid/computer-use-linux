@@ -24,6 +24,7 @@ mod remote_desktop;
 mod screenshot_impl;
 mod server;
 mod terminal;
+mod unanswered_edits;
 mod windowing;
 mod windows;
 mod x11_display;
@@ -31,8 +32,8 @@ mod ydotool;
 
 pub mod atspi_tree {
     pub(crate) use crate::atspi_tree_impl::{
-        focused_element_summary_in_app, list_accessible_apps, object_ref_owner_pid, perform_action,
-        perform_named_action, probe_focused_element, set_element_value,
+        check_edit, focused_element_summary_in_app, list_accessible_apps, object_ref_owner_pid,
+        perform_action, perform_named_action, probe_focused_element, set_element_value,
         snapshot_accessibility_tree, snapshot_limits, AccessibleAppSummary, FocusProbe,
         FocusedElementSummary, ValueSetInvocation,
     };
