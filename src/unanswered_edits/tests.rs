@@ -3,7 +3,7 @@ use crate::{
     atspi::tests::TestBus,
     atspi_transport::{connect_address_with_method_timeout, test_bus},
     atspi_tree_impl::{perform_action_on_connection, set_element_value_on_connection},
-    input_gate::{testing, CallScope, InputCalls, Target},
+    input_gate::{testing, CallScope, InputCalls, Target, NULL_IN_VALUE},
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::watch;
@@ -152,8 +152,18 @@ async fn act(bus: &TestBus, scope: &CallScope, object_ref: &str) -> Result<bool,
 }
 
 async fn set_text(bus: &TestBus, scope: &CallScope, object_ref: &str) -> Result<(), String> {
+    set_value(bus, scope, object_ref, "text").await
+}
+
+/// Admit the value first, like the tool does.
+async fn set_value(
+    bus: &TestBus,
+    scope: &CallScope,
+    object_ref: &str,
+    value: &str,
+) -> Result<(), String> {
+    let permit = scope.permit(scope.admit_value(value)?, Target::Unnamed);
     let conn = connect_to(&bus.address).await.unwrap();
-    let permit = scope.permit(scope.admit_value("text").unwrap(), Target::Unnamed);
     set_element_value_on_connection(&conn, (object_ref, Some(PID)), permit)
         .await
         .map(drop)
@@ -311,6 +321,44 @@ async fn an_answered_edit_leaves_nothing_behind() {
         let note = note_of_edit(&bus, &server, &app.object_ref()).await;
         assert_eq!(note, None);
     }
+}
+
+/// dbus-daemon drops the connection that sends one, so the application would
+/// never get the edit.
+#[tokio::test]
+async fn a_value_with_a_null_character_is_refused_and_not_recorded() {
+    let bus = TestBus::start();
+    let app = StandIn::start(&bus, true).await;
+    let app_ref = app.object_ref();
+    let server = InputCalls::default();
+    let refused = set_value(&bus, &begin(&server), &app_ref, "a\0b").await;
+    assert_eq!(refused, Err(NULL_IN_VALUE.to_string()));
+    assert_eq!(app.calls(), 0);
+    let scope = begin(&server);
+    set_text(&bus, &scope, &app_ref).await.unwrap();
+    assert_eq!(scope.edits().note(), None);
+}
+
+#[tokio::test]
+async fn a_value_with_a_null_character_leaves_an_earlier_record_as_it_was() {
+    let bus = TestBus::start();
+    let app = StandIn::start(&bus, false).await;
+    let app_ref = app.object_ref();
+    let server = InputCalls::default();
+    leave_unanswered(&bus, &server, &app).await;
+
+    let calls = app.calls();
+    let scope = begin(&server);
+    let refused = set_value(&bus, &scope, &app_ref, "a\0b").await;
+    assert_eq!(refused, Err(NULL_IN_VALUE.to_string()));
+    assert_eq!(scope.edits().note(), None);
+    assert_eq!(app.calls(), calls, "the application was asked");
+    let note = note_of_edit(&bus, &server, &app_ref).await;
+    assert_eq!(note.as_deref(), Some(UNCONFIRMED));
+
+    // Only the earlier edit was recorded, so its answer ends the record.
+    app.state.finished.send_replace(true);
+    settled(&bus, &server, &app_ref).await;
 }
 
 #[tokio::test]

@@ -1314,7 +1314,7 @@ impl ComputerUseLinux {
         params: SetValueParams,
         scope: CallScope,
     ) -> Json<ActionOutput> {
-        // An oversized value is not echoed back.
+        // A refused value is not echoed back.
         let admission = match scope.admit_value(&params.value) {
             Ok(admission) => admission,
             Err(message) => return Json(action_result("set_value", Err(message), None)),
@@ -7757,23 +7757,26 @@ Box::pin(server.type_text_in_scope(
             output.message
         );
 
-        let value = "x".repeat(crate::input_gate::SET_VALUE_MAX_BYTES + 1);
-        let Json(output) = timeout(
-            Duration::from_secs(1),
-            server.set_value_in_scope(
-                serde_json::from_value(serde_json::json!({"element_index":0,"value":value}))
-                    .unwrap(),
-                testing::scope(),
-            ),
-        )
-        .await
-        .unwrap();
-        assert!(!output.ok);
-        assert!(
-            output.received.is_none(),
-            "an oversized value is not echoed"
-        );
-        assert!(output.message.contains("65536-byte limit"));
+        let oversized = "x".repeat(crate::input_gate::SET_VALUE_MAX_BYTES + 1);
+        for (value, why) in [
+            (oversized.as_str(), "65536-byte limit"),
+            ("a\0b", "null character"),
+        ] {
+            let Json(output) = timeout(
+                Duration::from_secs(1),
+                server.set_value_in_scope(
+                    serde_json::from_value(serde_json::json!({"element_index":0,"value":value}))
+                        .unwrap(),
+                    testing::scope(),
+                ),
+            )
+            .await
+            .expect("the refusal waited for the queue");
+            assert!(!output.ok);
+            assert!(output.received.is_none(), "a refused value is not echoed");
+            assert!(output.message.contains(why), "{}", output.message);
+            assert!(output.message.ends_with("No input was sent."));
+        }
     }
 
     #[tokio::test]

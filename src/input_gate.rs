@@ -34,6 +34,8 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 pub(crate) const TYPE_TEXT_MAX_CHARS: usize = 1000;
 pub(crate) const TYPE_TEXT_MAX_BYTES: usize = 4000;
 pub(crate) const SET_VALUE_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const NULL_IN_VALUE: &str =
+    "value contains a null character (U+0000), which D-Bus text cannot carry. No input was sent.";
 /// How long one call may take, from its start: waiting for other input counts.
 pub(crate) const INPUT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const INPUT_CANCELLED: &str = "Input cancelled before dispatch. No input was sent.";
@@ -302,13 +304,18 @@ impl CallScope {
         })
     }
 
-    /// Apply the `set_value` limit. The value replaces the old one in one
-    /// accessibility call, so its bound is on size alone.
+    /// Apply the `set_value` limits. The value replaces the old one in one
+    /// accessibility call, so only its size is bounded. zbus would send a null
+    /// character unchecked. dbus-daemon then drops the connection, which looks
+    /// as if the application had got the edit and not answered.
     pub(crate) fn admit_value(&self, value: &str) -> Result<Admission, String> {
         if value.len() > SET_VALUE_MAX_BYTES {
             return Err(format!(
                 "value exceeds the {SET_VALUE_MAX_BYTES}-byte limit. No input was sent."
             ));
+        }
+        if value.contains('\0') {
+            return Err(NULL_IN_VALUE.to_string());
         }
         Ok(Admission {
             text: Some(value.to_string()),
