@@ -539,9 +539,9 @@ pub(crate) mod testing {
         expire_in(scope, Duration::ZERO);
     }
 
-    /// Let the deadline of a call pass after its commit.
-    pub(crate) fn expire_dispatch(dispatch: &mut Dispatch) {
-        expire(&mut dispatch.permit.scope);
+    /// Let the deadline of a call pass this long after its commit.
+    pub(crate) fn expire_dispatch_in(dispatch: &mut Dispatch, time: Duration) {
+        expire_in(&mut dispatch.permit.scope, time);
     }
 
     pub(crate) fn expire_in(scope: &mut CallScope, time: Duration) {

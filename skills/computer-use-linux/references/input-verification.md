@@ -55,11 +55,11 @@ about one application, explicitly target that application in every
    that has started through the desktop portal, including a KDE paste, usually
    still sends its remaining keys. A cancelled
    accessibility change may still be applied later by an application that was
-   not answering. If a reply says that an earlier accessibility edit is still
-   unconfirmed, look for a dialog that it opened. While an application has not
-   answered one accessibility change and answers nothing else either, later ones
-   to it are refused; keyboard and pointer input is not. An ambiguous result does
-   not authorize replay.
+   not answering, unless the reply says that no input was sent. If a reply says
+   that an earlier accessibility edit is still unconfirmed, look for a dialog
+   that it opened. While an application has not answered one accessibility change
+   and answers nothing else either, later ones to it are refused; keyboard and
+   pointer input is not. An ambiguous result does not authorize replay.
 
 Readiness reports describe available capabilities. Layout qualification is
 request-specific. Literal text uses a semantic KDE clipboard paste, portal

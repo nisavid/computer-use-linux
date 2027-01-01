@@ -13,9 +13,11 @@
 //! another connection than that edit, so the bus must also deliver the two in the
 //! order they were sent.
 //!
-//! The call itself starts its edit, so a call that has ended starts none. A task
-//! of its own then waits for the answer, and goes on listening after the call has
-//! ended.
+//! The call itself writes its edit. If it ends before the whole message is
+//! written, the rest is dropped and the connection, which is the edit's own, is
+//! closed. The bus delivers only whole messages, so the application never gets
+//! that edit. Once the message is written, a task of its own waits for the answer,
+//! and goes on listening after the call has ended.
 //!
 //! Keyboard and pointer input is never refused, because it may be what recovers
 //! the application. Its reply gets a warning if the call named a window or an
@@ -29,15 +31,11 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::{
     collections::HashMap,
     future::{poll_fn, Future},
-    pin::Pin,
     sync::{Arc, Mutex, Weak},
     task::Poll,
     time::Duration,
 };
-use tokio::{
-    task::coop::unconstrained,
-    time::{timeout_at, Instant},
-};
+use tokio::time::{timeout_at, Instant};
 use zbus::{fdo, names::BusName, OwnedGuid};
 
 const REFUSAL: &str = "An earlier accessibility edit to this application has not been answered and may still be applied, so it could overwrite this one. Accessibility edits to the application are refused until it answers or leaves the accessibility bus; keyboard and pointer input is not.";
@@ -197,8 +195,9 @@ impl CallEdits {
     }
 
     /// Send `change` to the application that owns `object_ref`, and wait for its
-    /// answer until the call stops. A call that has already stopped sends
-    /// nothing. `failure` says what failed.
+    /// answer until the call stops. If the call stops before the change is
+    /// written whole, the application gets nothing, and `conn` is closed.
+    /// `failure` says what failed.
     pub(crate) async fn send<T: Send + 'static>(
         &self,
         dispatch: &Dispatch,
@@ -218,20 +217,28 @@ impl CallEdits {
         unanswered.0.lock().unwrap().add(&edit);
         let conn = conn.clone();
         let mut change = Box::pin(change);
-        // The first poll writes the message, unless the socket is full. So it
-        // belongs to the call, right after the check: a task could first run
-        // after the call has ended. Tokio's cooperative budget must not put the
-        // write off either.
-        dispatch.check_step()?;
-        let first = poll_fn(|context| {
-            Poll::Ready(Pin::new(&mut unconstrained(change.as_mut())).poll(context))
-        })
-        .await;
+        // Nothing else makes a method call on this connection meanwhile, so one
+        // more written call is the change.
+        let before = conn.calls_written();
+        let written = poll_fn(|context| match change.as_mut().poll(context) {
+            Poll::Ready(result) => Poll::Ready(Some(result)),
+            Poll::Pending if conn.calls_written() > before => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        });
+        // This checks whether the call has ended before each poll.
+        let result = match dispatch.scope().run(written).await {
+            Ok(result) => result,
+            Err(stopped) => {
+                drop(change);
+                conn.discard();
+                return Err(stopped.into());
+            }
+        };
         // Dropping the handle leaves the task running.
         let task = tokio::spawn(async move {
-            let result = match first {
-                Poll::Ready(result) => result,
-                Poll::Pending => change.await,
+            let result = match result {
+                Some(result) => result,
+                None => change.await,
             };
             let answered = is_answer(&result, &conn);
             if !answered {

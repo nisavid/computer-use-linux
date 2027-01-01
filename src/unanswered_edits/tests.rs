@@ -525,13 +525,13 @@ async fn a_connection_lost_after_the_change_was_sent_leaves_it_unanswered() {
 #[tokio::test]
 async fn a_call_that_stopped_before_the_change_sends_nothing() {
     let bus = test_bus::TestBus::new();
-    let (conn, _peer) = bus.connect(None).await;
     let element = (":1.9/stand/in", None);
     let cancelled = testing::permit().commit().await.unwrap();
     drop(cancelled.scope().cancel_on_drop());
     let mut expired = testing::permit().commit().await.unwrap();
-    testing::expire_dispatch(&mut expired);
+    testing::expire_dispatch_in(&mut expired, Duration::ZERO);
     for (dispatch, why) in [(cancelled, "cancelled"), (expired, "60-second deadline")] {
+        let (conn, _peer) = bus.connect(None).await;
         let server = InputCalls::default();
         let scope = begin(&server);
         let polls = Arc::new(AtomicUsize::new(0));
@@ -554,6 +554,63 @@ async fn a_call_that_stopped_before_the_change_sends_nothing() {
         }
         assert_eq!(polls.load(Ordering::SeqCst), 0, "{why}: the edit was sent");
         assert!(!begin(&server).edits().needs_read(element.0));
+    }
+}
+
+/// Send a change over a socket that takes only `room` bytes of it, until the call
+/// ends. The socket then takes the rest, but the application must get nothing.
+async fn is_cut_off(room: usize, dispatch: Dispatch, end: impl FnOnce(), why: &str) {
+    let bus = test_bus::TestBus::new();
+    let (conn, mut peer, socket) = bus.connect_limited().await;
+    let server = InputCalls::default();
+    let scope = begin(&server);
+    let element = (":1.9/stand/in", None);
+    let caller = conn.clone();
+    let change = async move { test_bus::call(&caller, "Wait").await };
+    let failure = "failed to set it".to_string();
+    socket.send_replace(room);
+    let send = scope
+        .edits()
+        .send(&dispatch, &conn, element, failure, change);
+    let end = async {
+        let mut left = socket.subscribe();
+        left.wait_for(|left| *left == 0).await.unwrap();
+        end();
+    };
+    let (result, ()) = tokio::join!(send, end);
+    socket.send_replace(usize::MAX);
+
+    let got = tokio::time::timeout(Duration::from_millis(500), peer.waiting.recv()).await;
+    assert!(
+        got.is_err(),
+        "the application got the change ({room} bytes)"
+    );
+    assert_eq!(*socket.borrow(), usize::MAX, "more was written");
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("the connection stayed open");
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains(why), "{message}");
+    assert!(message.contains("No input was sent."), "{message}");
+    assert!(!message.contains(CHANGE_MAY_STILL_APPLY), "{message}");
+    assert!(!begin(&server).edits().needs_read(element.0));
+}
+
+#[tokio::test]
+async fn a_change_cut_off_by_a_cancellation_is_never_delivered() {
+    for room in [0, 40] {
+        let dispatch = testing::permit().commit().await.unwrap();
+        let cancel = dispatch.scope().cancel_on_drop();
+        is_cut_off(room, dispatch, || drop(cancel), "cancelled").await;
+    }
+}
+
+#[tokio::test]
+async fn a_change_cut_off_by_the_deadline_is_never_delivered() {
+    for room in [0, 40] {
+        let mut dispatch = testing::permit().commit().await.unwrap();
+        testing::expire_dispatch_in(&mut dispatch, Duration::from_secs(1));
+        is_cut_off(room, dispatch, || {}, "60-second deadline").await;
     }
 }
 

@@ -180,12 +180,17 @@ The fork carries these runtime behavior changes:
   and screen capture do not use the gate, and neither does input that a program
   started by `run_shell` sends. `tests/input_sinks.rs` lists the functions that
   name a known sink.
-- `src/unanswered_edits.rs`: the call itself starts its AT-SPI change, on a
-  connection of the change's own, so a call that has ended starts none. A task
-  then goes on listening for the answer after the call has ended. An application can leave a change unanswered because it hangs, or
-  because the change opened a dialog and the answer comes when that closes. So
-  before the next change (`perform_action`, `set_value`, or a plain click that
-  would use the element's action) the server sends the element's object one
+- `src/unanswered_edits.rs`: the call itself writes its AT-SPI change, on a
+  connection of the change's own. If the call ends before the whole message is
+  written, the rest is dropped, nothing more is written on that connection, and
+  it is closed. The bus delivers only whole messages, so the application never
+  gets the change, and the reply says that no input was sent. The write half in
+  `src/atspi_transport.rs` tells when the message is whole. Once it is, a task
+  goes on listening for the answer after the call has ended. An application can
+  leave a change unanswered because it hangs, or because the change opened a
+  dialog and the answer comes when that closes. So before the next change
+  (`perform_action`, `set_value`, or a plain click that would use the element's
+  action) the server sends the element's object one
   `Accessible.GetRole`, before a window is raised. It is not `Peer.Ping`, which
   a D-Bus library can answer without the application. If an answer or an error
   comes within one second, the change is sent, and the reply says that an

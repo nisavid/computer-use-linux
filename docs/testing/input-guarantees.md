@@ -151,6 +151,9 @@ action refuses.
 `cargo test` checks the same rules on a private bus, in
 `src/unanswered_edits/tests.rs`, along with what the script does not cover:
 
+- a call that is cancelled or reaches its deadline while the socket has taken
+  none of its change, or only the start: the application must get nothing, also
+  when the socket takes more again;
 - a connection that is lost after the change was sent;
 - a bus that stops waiting for the answer while the application is still there
   and recovers later;
