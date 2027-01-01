@@ -148,8 +148,8 @@ sentence. The fork's AT-SPI bus connection can time out before the owner
 lookup's own deadline, so `owner-timeout` accepts either bound as long as the
 action refuses.
 
-`cargo test` checks the same rules on a private bus, in
-`src/unanswered_edits/tests.rs`, along with what the script does not cover:
+`cargo test` checks the same rules in `src/unanswered_edits/tests.rs`, on a
+private bus or on a fake one, along with what the script does not cover:
 
 - a call that is cancelled or reaches its deadline while the socket has taken
   none of its change, or only the start: the application must get nothing, also

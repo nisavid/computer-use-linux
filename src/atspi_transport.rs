@@ -24,6 +24,7 @@ use std::{
 use crate::atspi::BusProxy;
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 use zbus::{
     address::transport::{TcpTransportFamily, Transport, UnixSocket},
     connection::{
@@ -48,7 +49,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) struct BoundedConnection {
     connection: Connection,
     read_failure: tokio::sync::watch::Receiver<bool>,
-    calls_written: Arc<AtomicUsize>,
+    writes: Writes,
 }
 
 impl std::ops::Deref for BoundedConnection {
@@ -62,6 +63,7 @@ impl BoundedConnection {
     pub(crate) fn is_broken(&self) -> bool {
         *self.read_failure.borrow()
             || self.read_failure.has_changed().is_err()
+            || self.writes.cut.is_cancelled()
             || self.connection.is_closed()
     }
 
@@ -69,13 +71,14 @@ impl BoundedConnection {
         let mut failure = self.read_failure.clone();
         tokio::select! {
             _ = failure.wait_for(|failed| *failed) => {},
+            () = self.writes.cut.cancelled() => {},
             _ = self.connection.closed() => {},
         }
     }
 
     /// How many method calls were written to the socket whole.
     pub(crate) fn calls_written(&self) -> usize {
-        self.calls_written.load(Ordering::Relaxed)
+        self.writes.calls.load(Ordering::Relaxed)
     }
 
     /// Close the connection after a send on it was dropped. The bus then
@@ -121,20 +124,20 @@ pub(crate) async fn connect_address_with_method_timeout(
     tokio::time::timeout(CONNECT_TIMEOUT, async {
         let (socket, address) = open_socket(address).await?;
         let (failure, read_failure) = tokio::sync::watch::channel(false);
-        let calls_written = Arc::default();
+        let writes = Writes::default();
         let connection = capped_builder(
             socket,
             address.guid().map(|guid| guid.as_str().to_owned()),
             method_timeout,
             failure,
-            &calls_written,
+            &writes,
         )
         .build()
         .await?;
         Ok(BoundedConnection {
             connection,
             read_failure,
-            calls_written,
+            writes,
         })
     })
     .await
@@ -146,7 +149,7 @@ fn capped_builder(
     expected_guid: Option<String>,
     method_timeout: Option<Duration>,
     failure: tokio::sync::watch::Sender<bool>,
-    calls_written: &Arc<AtomicUsize>,
+    writes: &Writes,
 ) -> Builder<'static> {
     let (read, write) = socket.take();
     let read: Box<dyn ReadHalf> = Box::new(CappedRead {
@@ -162,8 +165,7 @@ fn capped_builder(
     });
     let write: Box<dyn WriteHalf> = Box::new(WholeWrite {
         inner: write,
-        cut: false,
-        calls: calls_written.clone(),
+        writes: writes.clone(),
     });
     let builder = Builder::socket(Split::new(read, write))
         .max_queued(std::num::NonZeroUsize::new(8).unwrap());
@@ -173,29 +175,36 @@ fn capped_builder(
     }
 }
 
+/// What a connection's write half tells about its messages.
+#[derive(Clone, Debug, Default)]
+struct Writes {
+    /// How many method calls were written whole.
+    calls: Arc<AtomicUsize>,
+    /// Cancelled once a message was started and given up, or failed.
+    cut: CancellationToken,
+}
+
 /// Counts the method calls that were written whole, and writes nothing after a
 /// message that was cut off. zbus keeps nothing of a message whose send is
 /// dropped, so the peer would take the next message for the rest of that one.
 #[derive(Debug)]
 struct WholeWrite {
     inner: Box<dyn WriteHalf>,
-    /// A message was started and not finished.
-    cut: bool,
-    calls: Arc<AtomicUsize>,
+    writes: Writes,
 }
 
 #[async_trait]
 impl WriteHalf for WholeWrite {
     async fn send_message(&mut self, message: &Message) -> zbus::Result<()> {
-        if self.cut {
+        if self.writes.cut.is_cancelled() {
             return Err(io::Error::from(io::ErrorKind::NotConnected).into());
         }
-        self.cut = true;
+        let unfinished = self.writes.cut.clone().drop_guard();
         // The flush at its end does not wait: no socket here keeps bytes back.
         self.inner.send_message(message).await?;
-        self.cut = false;
+        unfinished.disarm();
         if message.message_type() == zbus::message::Type::MethodCall {
-            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.writes.calls.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -756,13 +765,13 @@ async fn test_connection_pair_with_method_timeout(
         // Builder waits for object-server subscription before returning.
         .serve_at("/org/test/Ready", Ready);
     let (failure, read_failure) = tokio::sync::watch::channel(false);
-    let calls_written = Arc::default();
+    let writes = Writes::default();
     let client = capped_builder(
         socket(client),
         Some(GUID.to_owned()),
         method_timeout,
         failure,
-        &calls_written,
+        &writes,
     )
     .auth_mechanism(AuthMechanism::Anonymous)
     .p2p()
@@ -774,7 +783,7 @@ async fn test_connection_pair_with_method_timeout(
             BoundedConnection {
                 connection,
                 read_failure,
-                calls_written,
+                writes,
             },
         ))
     })
@@ -837,7 +846,7 @@ pub(crate) mod test_bus {
 
     /// The bus side of one client connection.
     pub(crate) struct Peer {
-        _server: Connection,
+        pub(crate) server: Connection,
         raw: UnixStream,
         /// Receives once for each call that arrived and gets no answer.
         pub(crate) waiting: mpsc::UnboundedReceiver<()>,
@@ -897,7 +906,7 @@ pub(crate) mod test_bus {
                 .await
                 .unwrap();
             Peer {
-                _server: server,
+                server,
                 raw,
                 waiting,
             }
@@ -957,13 +966,13 @@ pub(crate) mod test_bus {
             let stream = tokio::net::UnixStream::from_std(stream).unwrap();
             let (read, write) = unix_socket(stream).take();
             let (failure, read_failure) = watch::channel(false);
-            let calls_written = Arc::default();
-            let client = capped_builder(wrap(read, write), None, None, failure, &calls_written);
+            let writes = Writes::default();
+            let client = capped_builder(wrap(read, write), None, None, failure, &writes);
             let (connection, peer) = tokio::join!(client.build(), self.accept());
             let client = BoundedConnection {
                 connection: connection.unwrap(),
                 read_failure,
-                calls_written,
+                writes,
             };
             (client, peer)
         }
@@ -1080,7 +1089,7 @@ mod tests {
             Some(GUID.to_owned()),
             Some(METHOD_TIMEOUT),
             tokio::sync::watch::channel(false).0,
-            &Arc::default(),
+            &Writes::default(),
         )
         .p2p()
         .unique_name(":1.43");
@@ -1141,7 +1150,7 @@ mod tests {
                     None,
                     Some(CONNECT_TIMEOUT),
                     failure,
-                    &Arc::default(),
+                    &Writes::default(),
                 )
             } else {
                 Builder::unix_stream(client.into_std().unwrap()).method_timeout(CONNECT_TIMEOUT)
@@ -1198,9 +1207,6 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
-    // The tests below go through zbus's reader on a bus connection, where zbus
-    // can drop a message it failed on and read on.
-
     /// zbus would write it, and the peer would read it as the rest of the other.
     #[tokio::test]
     async fn nothing_is_written_after_a_message_that_was_cut_off() {
@@ -1211,6 +1217,10 @@ mod tests {
         let cut = tokio::time::timeout(Duration::from_millis(200), call(&client, "Ping"));
         assert!(cut.await.is_err());
         assert_eq!(*room.borrow(), 0);
+        assert!(client.is_broken());
+        tokio::time::timeout(Duration::from_secs(5), client.broken())
+            .await
+            .expect("nothing says that the connection is broken");
 
         room.send_replace(usize::MAX);
         let next = tokio::time::timeout(Duration::from_secs(5), call(&client, "Ping"));
@@ -1219,6 +1229,9 @@ mod tests {
         assert_eq!(*room.borrow(), usize::MAX);
         assert_eq!(client.calls_written(), written);
     }
+
+    // The tests below go through zbus's reader on a bus connection, where zbus
+    // can drop a message it failed on and read on.
 
     async fn fails_a_waiting_change(bad: Vec<u8>) {
         let bus = TestBus::new();

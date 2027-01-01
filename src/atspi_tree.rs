@@ -1942,6 +1942,44 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// Lists two applications. Its last answer leaves the client's socket room
+    /// for only the start of the next message.
+    struct CuttingRegistry(tokio::sync::watch::Sender<usize>);
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl CuttingRegistry {
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            2
+        }
+
+        fn get_child_at_index(&self, index: i32) -> (String, zbus::OwnedObjectPath) {
+            if index == 1 {
+                self.0.send_replace(40);
+            }
+            let path = zbus::OwnedObjectPath::try_from(format!("/app{index}")).unwrap();
+            (":1.7".to_string(), path)
+        }
+    }
+
+    /// Without the error, the second application would be listed without a name.
+    #[tokio::test]
+    async fn discovery_fails_after_a_read_that_was_cut_off() {
+        let bus = crate::atspi_transport::test_bus::TestBus::new();
+        let (conn, peer, room) = bus.connect_limited().await;
+        let registry = CuttingRegistry(room.clone());
+        let objects = peer.server.object_server();
+        objects
+            .at("/org/a11y/atspi/accessible/root", registry)
+            .await
+            .unwrap();
+        let result =
+            list_accessible_apps_with_connection(50, DISCOVERY_TIMEOUT, async { Ok(conn) }).await;
+        assert_eq!(*room.borrow(), 0, "no read was cut off");
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("connection closed"), "{message}");
+    }
+
     struct MutationInterfaces;
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
