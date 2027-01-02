@@ -57,7 +57,7 @@ The first row that fits decides.
 | It can't start or go on | Backlog, with a note if it was started |
 | Anything else: it can be started | Todo |
 
-**Where to set it.** Set the status in Linear on the issue whose GitHub attachment is exactly this issue's URL. Without access to Linear, leave the status as it is and report the change that is due.
+**Where to set it.** Set the status in Linear on the issue that is synced with exactly this issue's URL (`syncedWith` in Linear's tools). A plain link to the issue doesn't count. Without access to Linear, leave the status as it is and report the change that is due.
 
 **Assessing an issue takes it out of Triage.** When you label an issue as ready, set Todo in the same step, or Backlog if something blocks it. An issue waiting for information goes to Backlog too.
 
