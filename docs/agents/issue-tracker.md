@@ -24,7 +24,7 @@ workflow contract.
 ## Conventions
 
 - **Read an issue**:
-  `gh issue view <number> --repo nisavid/computer-use-linux --comments`
+  `gh issue view <number> --repo nisavid/computer-use-linux --json title,body,state,stateReason,labels,assignees,comments`
 - **List issues**:
   `gh issue list --repo nisavid/computer-use-linux --state open`
 - **Apply or remove labels**:
