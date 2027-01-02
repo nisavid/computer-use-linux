@@ -12,6 +12,8 @@
 //! handles them out of order could still apply that edit later. The read uses
 //! another connection than that edit, so the bus must also deliver the two in the
 //! order they were sent.
+//! An application that registers again on a new accessibility bus counts as
+//! another one.
 //!
 //! The call itself writes its edit. If it ends before the whole message is
 //! written, the rest is dropped and the connection, which is the edit's own, is
@@ -125,6 +127,8 @@ impl CallEdits {
         object_ref: &str,
     ) -> Result<()> {
         // The accessibility bus may have been replaced since.
+        // `conn` was opened under the input lock, and the address lookup never goes
+        // back to an older bus, so no record here is from a newer one.
         let same_bus = |(_, bus): &(String, OwnedGuid)| bus == conn.server_guid();
         self.unanswered.0.lock().unwrap().given_up.retain(same_bus);
         if !self.needs_read(object_ref) {
