@@ -245,7 +245,7 @@ kind = "other"
 path = "src/atspi_transport.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Incoming AT-SPI D-Bus frame allocation budget."
+notes = "Incoming AT-SPI D-Bus frame allocation budget, and a write half that counts the method calls written whole and writes nothing after a cut-off message. `src/unanswered_edits.rs` relies on it to say that no input was sent."
 
 [[local_surfaces]]
 kind = "other"
@@ -275,6 +275,13 @@ path = "src/input_gate.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
 notes = "Per-call input scope (cancellation, deadline, size limits and text account) and the one-shot permit that every input sink takes: text, keys, pointer input, element actions, and set_value. Its commit also re-checks the target. Window changes and screen capture do not use it. tests/input_sinks.rs lists the functions that name a known sink or helper."
+
+[[local_surfaces]]
+kind = "other"
+path = "src/unanswered_edits.rs"
+domain = "runtime"
+portability_hint = "fork-specific"
+notes = "Accessibility edits that their application has not answered. Each edit goes on listening after its call has ended. Before another edit, the application gets one read: if it answers, the edit is sent and the reply says that an earlier one is still unconfirmed, unless that one has been answered by then; if it does not answer the read, the edit is refused. This assumes that an application handles its messages in order. Keyboard and pointer input is not refused, but its reply carries a warning when the call names a window or element already known to belong to that application. src/unanswered_edits/tests.rs covers it."
 
 [[local_surfaces]]
 kind = "other"
@@ -323,7 +330,7 @@ kind = "script"
 path = "scripts/accessibility_scope_test.py"
 domain = "validation"
 portability_hint = "fork-specific"
-notes = "Isolated public-MCP regression for strict accessibility scope, element owner verification, superseded get_app_state refusal, and snapshot_id refusal."
+notes = "Isolated public-MCP regression for strict accessibility scope, element owner verification, superseded get_app_state refusal, snapshot_id refusal, and further edits to an application that has not answered one."
 
 [[local_surfaces]]
 kind = "doc"

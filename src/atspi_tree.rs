@@ -1,6 +1,6 @@
 use crate::atspi::{self, AccessibleProxy, ObjectRefOwned, Proxies, StateSet};
 use crate::diagnostics::hydrate_session_bus_env;
-use crate::input_gate::Permit;
+use crate::input_gate::{CallScope, Permit};
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::atspi_transport::BoundedConnection as Connection;
@@ -662,37 +662,44 @@ async fn focused_element_probe_on_connection(
 
 pub(crate) async fn perform_action(
     object_ref_id: &str,
+    owner_pid: Option<u32>,
     requested_action: Option<&str>,
     permit: Permit,
 ) -> Result<ActionInvocation> {
-    perform_action_inner(object_ref_id, requested_action, false, permit).await
+    let element = (object_ref_id, owner_pid);
+    perform_action_inner(element, requested_action, false, permit).await
 }
 
 pub(crate) async fn perform_named_action(
     object_ref_id: &str,
+    owner_pid: Option<u32>,
     name: &str,
     permit: Permit,
 ) -> Result<ActionInvocation> {
-    perform_action_inner(object_ref_id, Some(name), true, permit).await
+    perform_action_inner((object_ref_id, owner_pid), Some(name), true, permit).await
 }
 
 async fn perform_action_inner(
-    object_ref_id: &str,
+    element: (&str, Option<u32>),
     requested_action: Option<&str>,
     name_only: bool,
     permit: Permit,
 ) -> Result<ActionInvocation> {
     let conn = connect_for_mutation().await?;
-    perform_action_on_connection(&conn, object_ref_id, requested_action, name_only, permit).await
+    perform_action_on_connection(&conn, element, requested_action, name_only, permit).await
 }
 
-async fn perform_action_on_connection(
+pub(crate) async fn perform_action_on_connection(
     conn: &Connection,
-    object_ref_id: &str,
+    element: (&str, Option<u32>),
     requested_action: Option<&str>,
     name_only: bool,
     permit: Permit,
 ) -> Result<ActionInvocation> {
+    let (object_ref_id, _) = element;
+    let scope = permit.scope();
+    let edits = scope.edits();
+    edits.check(&scope, conn, object_ref_id).await?;
     let object_ref = object_ref_from_id(object_ref_id)?;
     let (action, action_index, action_name) = timeout(DISCOVERY_TIMEOUT, async {
         let proxy = open_accessible(conn, &object_ref)
@@ -720,10 +727,11 @@ async fn perform_action_on_connection(
     let dispatch = permit.commit().await?;
     // Once sent, a mutation may finish after an observation deadline. Only the
     // call's own deadline and cancellation end the wait for its answer.
-    let ok = dispatch
-        .answer(action.do_action(action_index))
-        .await?
-        .with_context(|| format!("failed to invoke AT-SPI action {action_index}"))?;
+    let failure = format!("failed to invoke AT-SPI action {action_index}");
+    let change = async move { action.do_action(action_index).await };
+    let ok = edits
+        .send(&dispatch, conn, element, failure, change)
+        .await?;
 
     Ok(ActionInvocation {
         action_index,
@@ -735,17 +743,22 @@ async fn perform_action_on_connection(
 /// Set the permit's text as the element's value.
 pub(crate) async fn set_element_value(
     object_ref_id: &str,
+    owner_pid: Option<u32>,
     permit: Permit,
 ) -> Result<ValueSetInvocation> {
     let conn = connect_for_mutation().await?;
-    set_element_value_on_connection(&conn, object_ref_id, permit).await
+    set_element_value_on_connection(&conn, (object_ref_id, owner_pid), permit).await
 }
 
-async fn set_element_value_on_connection(
+pub(crate) async fn set_element_value_on_connection(
     conn: &Connection,
-    object_ref_id: &str,
+    element: (&str, Option<u32>),
     permit: Permit,
 ) -> Result<ValueSetInvocation> {
+    let (object_ref_id, _) = element;
+    let scope = permit.scope();
+    let edits = scope.edits();
+    edits.check(&scope, conn, object_ref_id).await?;
     let object_ref = object_ref_from_id(object_ref_id)?;
     let proxies = timeout(DISCOVERY_TIMEOUT, async {
         let proxy = open_accessible(conn, &object_ref)
@@ -760,12 +773,11 @@ async fn set_element_value_on_connection(
     if let Ok(numeric_value) = numeric_value {
         if let Ok(value_proxy) = proxies.value().await {
             let dispatch = permit.commit().await?;
-            dispatch
-                .answer(value_proxy.set_current_value(numeric_value))
-                .await?
-                .with_context(|| {
-                    format!("failed to set AT-SPI numeric value to {numeric_value}")
-                })?;
+            let failure = format!("failed to set AT-SPI numeric value to {numeric_value}");
+            let change = async move { value_proxy.set_current_value(numeric_value).await };
+            edits
+                .send(&dispatch, conn, element, failure, change)
+                .await?;
             return Ok(ValueSetInvocation::Numeric {
                 value: numeric_value,
             });
@@ -774,10 +786,12 @@ async fn set_element_value_on_connection(
 
     if let Ok(editable_text) = proxies.editable_text().await {
         let dispatch = permit.commit().await?;
-        let ok = dispatch
-            .answer(editable_text.set_text_contents(dispatch.text()))
-            .await?
-            .context("failed to set AT-SPI editable text contents")?;
+        let failure = "failed to set AT-SPI editable text contents".to_string();
+        let text = dispatch.text().to_string();
+        let change = async move { editable_text.set_text_contents(&text).await };
+        let ok = edits
+            .send(&dispatch, conn, element, failure, change)
+            .await?;
         if ok {
             return Ok(ValueSetInvocation::EditableText);
         }
@@ -802,6 +816,17 @@ async fn connect() -> Result<Connection> {
         .context("failed to connect to AT-SPI bus")
 }
 
+/// Check that the element's application may get an edit, before a click raises
+/// its window. [`CallEdits::check`](crate::unanswered_edits::CallEdits::check)
+/// says when it may not.
+pub(crate) async fn check_edit(scope: &CallScope, object_ref_id: &str) -> Result<()> {
+    if !scope.edits().needs_read(object_ref_id) {
+        return Ok(());
+    }
+    let conn = scope.run(connect_for_mutation()).await??;
+    scope.edits().check(scope, &conn, object_ref_id).await
+}
+
 async fn connect_for_mutation() -> Result<Connection> {
     hydrate_session_bus_env();
     crate::atspi_transport::connect_for_mutation()
@@ -815,10 +840,10 @@ async fn connect_for_mutation() -> Result<Connection> {
 /// name on the shared accessibility bus. It never discovers P2P peers or
 /// constructs a path-only proxy, so applications without P2P support remain
 /// addressable and unrelated confined peers cannot abort connection setup.
-async fn open_accessible<'r>(
+async fn open_accessible(
     conn: &Connection,
-    object_ref: &'r ObjectRefOwned,
-) -> Result<AccessibleProxy<'r>, zbus::Error> {
+    object_ref: &ObjectRefOwned,
+) -> Result<AccessibleProxy<'static>, zbus::Error> {
     object_ref.as_accessible_proxy(conn).await
 }
 
@@ -1917,6 +1942,44 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// Lists two applications. Its last answer leaves the client's socket room
+    /// for only the start of the next message.
+    struct CuttingRegistry(tokio::sync::watch::Sender<usize>);
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl CuttingRegistry {
+        #[zbus(property)]
+        fn child_count(&self) -> i32 {
+            2
+        }
+
+        fn get_child_at_index(&self, index: i32) -> (String, zbus::OwnedObjectPath) {
+            if index == 1 {
+                self.0.send_replace(40);
+            }
+            let path = zbus::OwnedObjectPath::try_from(format!("/app{index}")).unwrap();
+            (":1.7".to_string(), path)
+        }
+    }
+
+    /// Without the error, the second application would be listed without a name.
+    #[tokio::test]
+    async fn discovery_fails_after_a_read_that_was_cut_off() {
+        let bus = crate::atspi_transport::test_bus::TestBus::new();
+        let (conn, peer, room) = bus.connect_limited().await;
+        let registry = CuttingRegistry(room.clone());
+        let objects = peer.server.object_server();
+        objects
+            .at("/org/a11y/atspi/accessible/root", registry)
+            .await
+            .unwrap();
+        let result =
+            list_accessible_apps_with_connection(50, DISCOVERY_TIMEOUT, async { Ok(conn) }).await;
+        assert_eq!(*room.borrow(), 0, "no read was cut off");
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("connection closed"), "{message}");
+    }
+
     struct MutationInterfaces;
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
@@ -1970,7 +2033,7 @@ mod tests {
         let object_ref = format!("{}/actions", service.unique_name().unwrap());
         let started = tokio::time::Instant::now();
         let action =
-            perform_action_on_connection(&conn, &object_ref, Some("click"), true, permit())
+            perform_action_on_connection(&conn, (&object_ref, None), Some("click"), true, permit())
                 .await
                 .unwrap();
         assert!(action.ok);
@@ -1983,9 +2046,10 @@ mod tests {
                 crate::input_gate::Target::Unnamed,
             )
         };
-        let result = set_element_value_on_connection(&conn, &object_ref, value_permit("42"))
-            .await
-            .unwrap();
+        let result =
+            set_element_value_on_connection(&conn, (&object_ref, None), value_permit("42"))
+                .await
+                .unwrap();
         assert!(matches!(
             result,
             ValueSetInvocation::Numeric { value: 42.0 }
@@ -1995,15 +2059,16 @@ mod tests {
         // Cancelled during discovery: neither mutation is sent.
         let refused = value_permit("7");
         drop(scope.cancel_on_drop());
-        let error = set_element_value_on_connection(&conn, &object_ref, refused)
+        let error = set_element_value_on_connection(&conn, (&object_ref, None), refused)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), crate::input_gate::INPUT_CANCELLED);
         assert_eq!(*value.lock().unwrap(), 42.0);
         let refused = scope.permit(scope.admit_action(), crate::input_gate::Target::Unnamed);
-        let error = perform_action_on_connection(&conn, &object_ref, Some("click"), true, refused)
-            .await
-            .unwrap_err();
+        let error =
+            perform_action_on_connection(&conn, (&object_ref, None), Some("click"), true, refused)
+                .await
+                .unwrap_err();
         assert_eq!(error.to_string(), crate::input_gate::INPUT_CANCELLED);
     }
 
@@ -2036,7 +2101,8 @@ mod tests {
         let object_ref = format!("{}/hung", service.unique_name().unwrap());
         let scope = crate::input_gate::testing::scope();
         let permit = scope.permit(scope.admit_action(), crate::input_gate::Target::Unnamed);
-        let act = perform_action_on_connection(&conn, &object_ref, Some("click"), true, permit);
+        let act =
+            perform_action_on_connection(&conn, (&object_ref, None), Some("click"), true, permit);
         let cancel = async {
             tokio::time::sleep(Duration::from_millis(700)).await;
             drop(scope.cancel_on_drop());

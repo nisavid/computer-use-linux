@@ -134,11 +134,36 @@ an index or selector naming a replaced snapshot must be refused by every
 element tool before any input or window raise, including an earlier result
 that finished first once a later-started `get_app_state` commits, while the
 current id, no id, and an `element_identifier` still act. In
-`unanswered-change`, an application never answers an action, a click, or a
+`unanswered-change`, an application does not answer an action, a click, or a
 `set_value`: cancelling that call must let the queued one run, and nothing may
-be repeated. The fork's AT-SPI bus
-connection can time out before the owner lookup's own deadline, so
-`owner-timeout` accepts either bound as long as the action refuses.
+be repeated. While that application still answers reads, further
+changes to it must be applied once, and each reply must say that an earlier edit
+is still unconfirmed. Once it answers nothing, every further change must be refused
+after a single read, with no window raised, while changes to the other
+application, keys, and scrolls go through. Only the key and the scroll that name
+the first application's window or element carry the warning. Changes must be
+accepted without either sentence once it has answered, and after it is killed and
+started again. In between, a click on its old element must fail without either
+sentence. The fork's AT-SPI bus connection can time out before the owner
+lookup's own deadline, so `owner-timeout` accepts either bound as long as the
+action refuses.
+
+`cargo test` checks the same rules in `src/unanswered_edits/tests.rs`, on a
+private bus or on a fake one, along with what the script does not cover:
+
+- a call that is cancelled or reaches its deadline while the socket has taken
+  none of its change, or only the start: the application must get nothing, also
+  when the socket takes more again;
+- a connection that is lost after the change was sent;
+- a bus that stops waiting for the answer while the application is still there
+  and recovers later;
+- an answer that comes while the next change waits for its read: when it comes
+  well before the read's answer, that change's reply must not call the earlier
+  one unconfirmed;
+- an application that answers the read with an error, also with the one that the
+  bus sends for an application that is gone;
+- a bus that does not say, or not in time, whether the application is gone;
+- another accessibility bus with the same bus names.
 
 ## KWin focus answer
 

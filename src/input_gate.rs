@@ -14,6 +14,7 @@
 //! Every input route uses the gate. Window changes and screen capture do not.
 //! `tests/input_sinks.rs` lists the functions that name a known sink.
 
+use crate::unanswered_edits::{CallEdits, UnansweredEdits};
 use futures_util::future::BoxFuture;
 use std::{
     fmt,
@@ -33,9 +34,14 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 pub(crate) const TYPE_TEXT_MAX_CHARS: usize = 1000;
 pub(crate) const TYPE_TEXT_MAX_BYTES: usize = 4000;
 pub(crate) const SET_VALUE_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const NULL_IN_VALUE: &str =
+    "value contains a null character (U+0000), which D-Bus text cannot carry. No input was sent.";
 /// How long one call may take, from its start: waiting for other input counts.
 pub(crate) const INPUT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const INPUT_CANCELLED: &str = "Input cancelled before dispatch. No input was sent.";
+/// Follows every report of a change that was sent and got no answer.
+pub(crate) const CHANGE_MAY_STILL_APPLY: &str =
+    "The change may have been applied, or may still be applied later; inspect before retrying.";
 
 /// The input calls of one server. Stopping it cancels every call it has
 /// started and every call it starts later.
@@ -43,6 +49,7 @@ pub(crate) const INPUT_CANCELLED: &str = "Input cancelled before dispatch. No in
 pub(crate) struct InputCalls {
     stop: CancellationToken,
     active: watch::Sender<usize>,
+    unanswered: UnansweredEdits,
 }
 
 /// Counts a call as active until its last scope clone drops.
@@ -67,6 +74,7 @@ impl InputCalls {
             stop: self.stop.clone(),
             deadline: Instant::now() + INPUT_CALL_TIMEOUT,
             account: Arc::default(),
+            edits: CallEdits::new(self.unanswered.clone()),
             _active: Arc::new(ActiveCall(self.active.clone())),
         }
     }
@@ -97,6 +105,7 @@ pub(crate) struct CallScope {
     stop: CancellationToken,
     deadline: Instant,
     account: Arc<Mutex<TextAccount>>,
+    edits: CallEdits,
     _active: Arc<ActiveCall>,
 }
 
@@ -205,7 +214,7 @@ impl fmt::Display for Stopped {
             ),
             Sent::Unanswered => write!(
                 f,
-                "The call {what} before the application answered. The change may have been applied, or may still be applied later; inspect before retrying."
+                "The call {what} before the application answered. {CHANGE_MAY_STILL_APPLY}"
             ),
         }
     }
@@ -238,6 +247,11 @@ impl CallScope {
 
     pub(crate) fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    /// The accessibility edits that this call must take into account.
+    pub(crate) fn edits(&self) -> &CallEdits {
+        &self.edits
     }
 
     fn check_as(&self, sent: Sent) -> Result<(), Stopped> {
@@ -290,13 +304,18 @@ impl CallScope {
         })
     }
 
-    /// Apply the `set_value` limit. The value replaces the old one in one
-    /// accessibility call, so its bound is on size alone.
+    /// Apply the `set_value` limits. The value replaces the old one in one
+    /// accessibility call, so only its size is bounded. zbus would send a null
+    /// character unchecked. dbus-daemon then drops the connection, which looks
+    /// as if the application had got the edit and not answered.
     pub(crate) fn admit_value(&self, value: &str) -> Result<Admission, String> {
         if value.len() > SET_VALUE_MAX_BYTES {
             return Err(format!(
                 "value exceeds the {SET_VALUE_MAX_BYTES}-byte limit. No input was sent."
             ));
+        }
+        if value.contains('\0') {
+            return Err(NULL_IN_VALUE.to_string());
         }
         Ok(Admission {
             text: Some(value.to_string()),
@@ -460,7 +479,8 @@ impl Dispatch {
     }
 
     /// Wait for the application's answer to a change, unless the call stops
-    /// first. The application may still apply the change after that.
+    /// first. The application may still apply the change after that, so send it
+    /// through [`CallEdits::send`], which goes on listening.
     pub(crate) async fn answer<T>(&self, answer: impl Future<Output = T>) -> Result<T, Stopped> {
         let scope = &self.permit.scope;
         let reason = tokio::select! {
@@ -524,6 +544,11 @@ pub(crate) mod testing {
 
     pub(crate) fn expire(scope: &mut CallScope) {
         expire_in(scope, Duration::ZERO);
+    }
+
+    /// Let the deadline of a call pass this long after its commit.
+    pub(crate) fn expire_dispatch_in(dispatch: &mut Dispatch, time: Duration) {
+        expire_in(&mut dispatch.permit.scope, time);
     }
 
     pub(crate) fn expire_in(scope: &mut CallScope, time: Duration) {

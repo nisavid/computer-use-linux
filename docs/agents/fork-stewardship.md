@@ -174,11 +174,62 @@ The fork carries these runtime behavior changes:
   bounded. Another backend takes over only from one that proved it sent
   nothing. An AT-SPI change that was sent is awaited until its call is
   cancelled or reaches its deadline. The message then says that the change may
-  still be applied later, and nothing is retried. A call that stops while it
+  still be applied later, and nothing is retried. It says the same if the
+  accessibility connection is lost after the change was sent. A call that stops while it
   focuses its target window starts no further focus change. The window tools
   and screen capture do not use the gate, and neither does input that a program
   started by `run_shell` sends. `tests/input_sinks.rs` lists the functions that
   name a known sink.
+- `src/unanswered_edits.rs`: the call itself writes its AT-SPI change, on a
+  connection of the change's own. If the call ends before the whole message is
+  written, the rest is dropped, nothing more is written on that connection, and
+  it is closed. The bus delivers only whole messages, so the application never
+  gets the change, and the reply says that no input was sent. The write half in
+  `src/atspi_transport.rs` tells when the message is whole. Once it is, a task
+  goes on listening for the answer after the call has ended. An application can
+  leave a change unanswered because it hangs, or because the change opened a
+  dialog and the answer comes when that closes. So before the next change
+  (`perform_action`, `set_value`, or a plain click that would use the element's
+  action) the server sends the element's object one
+  `Accessible.GetRole`, before a window is raised. It is not `Peer.Ping`, which
+  a D-Bus library can answer without the application. If an answer or an error
+  comes within one second, the change is sent, and the reply says that an
+  earlier one is still unconfirmed, unless that one has been answered by then.
+  If the read gets no answer within that second, the change is refused, because
+  the earlier one could overwrite it.
+  This rests on an assumption: an application handles its messages in order, so
+  it cannot answer the read before it has started the earlier change. The read
+  uses another connection than that change, so the bus must also deliver the two
+  in the order they were sent. Keyboard and pointer input is never refused, and
+  causes no read. Its reply carries one warning if the call named an element
+  with that bus name or a window with that process id. The process id is the one
+  that the owner check of the unanswered change had already looked up, so
+  nothing is looked up for the warning. An error from the application counts as
+  its answer to a change. `NoReply` from the bus does not: the bus sends it when
+  the application leaves, but at-spi2's configuration for dbus-daemon also sends
+  it after five minutes, and a later answer is not delivered. After that, or
+  once the server's own connection is lost, no answer can come. The server then
+  keeps only the bus name and the bus's GUID, because another process could get
+  the same process id. From then on, input that names only a window of that
+  application gets no warning, although the change may still be applied; input
+  that names an element does. A record ends with the first successful read, or
+  when the bus says that the application's unique name is gone. zbus does not
+  keep the sender of a standard error, so after an error the server asks the bus
+  with `NameHasOwner`: an application that sends `ServiceUnknown` itself keeps
+  its record. If the name is gone, the edit goes on and fails as it would
+  without a record. If the bus does not say so in time, the record stays. Any
+  other error lets that one edit go but keeps the record: GLib's D-Bus thread
+  reports a missing object by itself (read from its source, not tested), and
+  because the read goes to the object of the edit, that edit gets the same
+  error. Of the three changes, only a plain click ends the record of an
+  application that has already left: `perform_action` and `set_value` fail at
+  the owner check, before the read. Until such a click, a scroll on an element of
+  an application that has left can still carry the warning, which is harmless. A
+  record from another accessibility bus is dropped before the next edit; until
+  then it can still cause a wrong warning for an element with the same bus name.
+  Records are kept in memory for each server process.
+  `src/unanswered_edits/tests.rs` and the `unanswered-change` case in
+  `scripts/accessibility_scope_test.py` cover it. Upstream does not have it.
 - Closing stdin, SIGTERM, and SIGINT cancel every input call. The server then
   waits up to 15 seconds for cleanup, which tries to release keys and buttons before it
   restores the clipboard; a server test adds up the steps' bounds. After closed
@@ -337,8 +388,9 @@ The fork carries these runtime behavior changes:
 - `src/atspi_tree.rs`: discovery deadlines, provider metadata budgets, and the
   strict root selection described above; the CLI `state <app>` command errors
   when no root matches its application filter.
-  `src/atspi_transport.rs` caps incoming D-Bus frames before allocation; the
-  transport is wired through `src/lib.rs`.
+  `src/atspi_transport.rs` caps incoming D-Bus frames before allocation, and
+  its write half tells whether a method call was written whole (see
+  `src/unanswered_edits.rs` above); the transport is wired through `src/lib.rs`.
 
 Upstream package and binary identities remain unchanged. The fork's carried
 agent-maintenance and drift-monitoring infrastructure includes:
