@@ -83,8 +83,8 @@ impl BoundedConnection {
 
     /// Close the connection after a send on it was dropped. The bus then
     /// discards the part of the message that it got. The close runs on its own,
-    /// so the caller does not wait for it. Any other send that is under way on
-    /// this connection fails.
+    /// because it waits until no other send is under way. A send that is waiting
+    /// for the bus gets one more try, and fails if it still has to wait.
     pub(crate) fn discard(&self) {
         tokio::spawn(self.connection.clone().close());
     }
