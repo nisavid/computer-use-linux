@@ -119,7 +119,8 @@ When a skill says to fetch a ticket, read it from
 - **Fallback**: If sub-issues or dependencies are unavailable, use a task list
   in the map and a `Blocked by:` line in each child.
 - **Frontier**: Select the first open child that has no open blocker and no
-  assignee.
+  assignee. Read its comments first, and skip it while they say that it is on
+  hold or still waiting for something.
 - **Claim**: Assign the ticket to `@me` before beginning work.
 
 Every agent-, skill-, and operator-issued issue command and issue-related API
