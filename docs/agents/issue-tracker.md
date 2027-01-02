@@ -36,7 +36,7 @@ Write every title, body, and comment with your file tool, each to a new file at 
 
 - **Create an issue:** `gh issue create --repo nisavid/computer-use-linux --title "$(cat <title-file>)" --body-file <body-file>`
 - **Comment on an issue:** `gh issue comment <number> --repo nisavid/computer-use-linux --body-file <file>`
-- **Close an issue:** post the explanation with `gh issue comment <number> --repo nisavid/computer-use-linux --body-file <file>`, then run `gh issue close <number> --repo nisavid/computer-use-linux`, or `gh issue close <number> --repo nisavid/computer-use-linux --reason "not planned"` to close as not planned. On an already-closed issue, `gh issue close --comment` drops the comment and still exits 0.
+- **Close an issue:** post the explanation with `gh issue comment <number> --repo nisavid/computer-use-linux --body-file <file>`, then run `gh issue close <number> --repo nisavid/computer-use-linux`, or `gh issue close <number> --repo nisavid/computer-use-linux --reason "not planned"` to close as not planned. On an already-closed issue, `gh issue close` changes nothing and still exits 0, so it drops both `--comment` and `--reason`.
 - **Resolve a Wayfinder ticket:** `gh issue comment <number> --repo nisavid/computer-use-linux --body-file <answer-file>`, then run `gh issue close <number> --repo nisavid/computer-use-linux`, then append a context pointer (gist and link) to the map's Decisions-so-far.
 
 ## Linear statuses
