@@ -9,6 +9,10 @@
 //! an invalid message from the bus and stay open. This connection still gives up
 //! on a bad message, by design. That costs the one accessibility call that
 //! opened it, which fails or returns a truncated result.
+//!
+//! The write half counts the method calls that it wrote whole, and writes
+//! nothing more after a message that was cut off. `unanswered_edits` relies on
+//! that when it says that no input was sent.
 
 use std::{
     io,

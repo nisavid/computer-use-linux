@@ -388,8 +388,9 @@ The fork carries these runtime behavior changes:
 - `src/atspi_tree.rs`: discovery deadlines, provider metadata budgets, and the
   strict root selection described above; the CLI `state <app>` command errors
   when no root matches its application filter.
-  `src/atspi_transport.rs` caps incoming D-Bus frames before allocation; the
-  transport is wired through `src/lib.rs`.
+  `src/atspi_transport.rs` caps incoming D-Bus frames before allocation, and
+  its write half tells whether a method call was written whole (see
+  `src/unanswered_edits.rs` above); the transport is wired through `src/lib.rs`.
 
 Upstream package and binary identities remain unchanged. The fork's carried
 agent-maintenance and drift-monitoring infrastructure includes:

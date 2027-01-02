@@ -245,7 +245,7 @@ kind = "other"
 path = "src/atspi_transport.rs"
 domain = "runtime"
 portability_hint = "fork-specific"
-notes = "Incoming AT-SPI D-Bus frame allocation budget."
+notes = "Incoming AT-SPI D-Bus frame allocation budget, and a write half that counts the method calls written whole and writes nothing after a cut-off message. `src/unanswered_edits.rs` relies on it to say that no input was sent."
 
 [[local_surfaces]]
 kind = "other"
