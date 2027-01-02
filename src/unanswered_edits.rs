@@ -29,7 +29,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use std::{
-    collections::HashMap,
+    collections::HashSet,
     future::{poll_fn, Future},
     sync::{Arc, Mutex, Weak},
     task::Poll,
@@ -64,7 +64,7 @@ struct Records {
     /// one. Process ids are not kept, because another process could get the
     /// same one after the application has left. A record ends with the first
     /// successful read, or when the bus says that the application has left.
-    given_up: HashMap<String, OwnedGuid>,
+    given_up: HashSet<(String, OwnedGuid)>,
 }
 
 impl Records {
@@ -74,7 +74,8 @@ impl Records {
     }
 
     fn owes(&self, app: &str) -> bool {
-        self.given_up.contains_key(app) || self.waiting(|edit| edit.app == app)
+        // By name alone: a record from another bus can only add a read or a warning.
+        self.given_up.iter().any(|(name, _)| name == app) || self.waiting(|edit| edit.app == app)
     }
 
     fn add(&mut self, edit: &Arc<Edit>) {
@@ -124,7 +125,7 @@ impl CallEdits {
         object_ref: &str,
     ) -> Result<()> {
         // The accessibility bus may have been replaced since.
-        let same_bus = |_: &String, bus: &mut OwnedGuid| bus == conn.server_guid();
+        let same_bus = |(_, bus): &(String, OwnedGuid)| bus == conn.server_guid();
         self.unanswered.0.lock().unwrap().given_up.retain(same_bus);
         if !self.needs_read(object_ref) {
             return Ok(());
@@ -159,7 +160,8 @@ impl CallEdits {
         }
         // Any other error lets this edit go, but does not end the record.
         if left || result.is_ok() {
-            records.given_up.remove(app);
+            let record = (app.to_string(), conn.server_guid().clone());
+            records.given_up.remove(&record);
         }
         Ok(())
     }
@@ -244,7 +246,7 @@ impl CallEdits {
             if !answered {
                 let mut records = unanswered.0.lock().unwrap();
                 let bus = conn.server_guid().clone();
-                records.given_up.insert(edit.app.clone(), bus);
+                records.given_up.insert((edit.app.clone(), bus));
             }
             drop(edit);
             (result, answered)

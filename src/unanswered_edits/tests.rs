@@ -395,6 +395,14 @@ async fn given_up(name: &str) -> (TestBus, StandIn, InputCalls) {
 
 /// The same with one more rule in the policy of the bus.
 async fn given_up_with_rule(name: &str, rule: &str) -> (TestBus, StandIn, InputCalls) {
+    let bus = bus_that_gives_up(name, rule);
+    let app = StandIn::start(&bus, false).await;
+    let server = InputCalls::default();
+    give_up(&bus, &server, &app).await;
+    (bus, app, server)
+}
+
+fn bus_that_gives_up(name: &str, rule: &str) -> TestBus {
     let folder = std::env::temp_dir();
     let config = folder.join(format!("cul-{name}-{}.conf", std::process::id()));
     let listen = folder.display();
@@ -409,12 +417,14 @@ async fn given_up_with_rule(name: &str, rule: &str) -> (TestBus, StandIn, InputC
     .unwrap();
     let bus = TestBus::start_with(&format!("--config-file={}", config.display()));
     std::fs::remove_file(&config).unwrap();
-    let app = StandIn::start(&bus, false).await;
-    let server = InputCalls::default();
-    let edit = act(&bus, &begin(&server), &app.object_ref()).await;
+    bus
+}
+
+/// Send an action that the application leaves unanswered until the bus gives up.
+async fn give_up(bus: &TestBus, server: &InputCalls, app: &StandIn) {
+    let edit = act(bus, &begin(server), &app.object_ref()).await;
     let message = edit.unwrap_err();
     assert!(message.contains(CHANGE_MAY_STILL_APPLY), "{message}");
-    (bus, app, server)
 }
 
 #[tokio::test]
@@ -537,6 +547,65 @@ async fn a_record_from_another_bus_is_ignored() {
     assert_eq!(after.object_ref(), before.object_ref());
     let note = note_of_edit(&second, &server, &after.object_ref()).await;
     assert_eq!(note, None);
+}
+
+/// An edit from the replaced bus fails only after one on the new bus has.
+#[tokio::test]
+async fn a_late_failure_on_a_replaced_bus_keeps_the_record_of_the_new_one() {
+    let server = InputCalls::default();
+    let first = TestBus::start();
+    let before = StandIn::start(&first, false).await;
+    leave_unanswered(&first, &server, &before).await;
+    let second = bus_that_gives_up("late", "");
+    let after = StandIn::start(&second, false).await;
+    assert_eq!(after.object_ref(), before.object_ref());
+    give_up(&second, &server, &after).await;
+
+    before.connection.close().await.unwrap();
+    let edits = begin(&server).edits().clone();
+    let failed = async {
+        while edits.unanswered.0.lock().unwrap().waiting(|_| true) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), failed)
+        .await
+        .expect("the edit on the replaced bus still waits");
+
+    // The next edit is sent only after a read.
+    let note = note_of_edit(&second, &server, &after.object_ref()).await;
+    assert_eq!(note.as_deref(), Some(UNCONFIRMED));
+}
+
+#[tokio::test]
+async fn a_successful_read_ends_only_the_record_of_its_own_bus() {
+    let bus = TestBus::start();
+    let app = StandIn::start(&bus, true).await;
+    let app_ref = app.object_ref();
+    let server = InputCalls::default();
+    let edits = begin(&server).edits().clone();
+    let record = |bus: OwnedGuid| {
+        let record = (app_of(&app_ref).to_string(), bus);
+        let mut records = edits.unanswered.0.lock().unwrap();
+        records.given_up.extend([record]);
+    };
+    let conn = connect_to(&bus.address).await.unwrap();
+    record(conn.server_guid().clone());
+    app.state.responsive.send_replace(false);
+
+    // An edit from another bus fails during the read.
+    let replaced = zbus::Guid::from_static_str("0123456789abcdef0123456789abcdef").unwrap();
+    let replaced = OwnedGuid::from(replaced);
+    let fail = async {
+        app.gets_a_call_after(0).await;
+        record(replaced.clone());
+        app.state.responsive.send_replace(true);
+    };
+    let (note, ()) = tokio::join!(note_of_edit(&bus, &server, &app_ref), fail);
+    assert_eq!(note.as_deref(), Some(UNCONFIRMED));
+    let given_up = std::mem::take(&mut edits.unanswered.0.lock().unwrap().given_up);
+    let left: Vec<_> = given_up.into_iter().collect();
+    assert_eq!(left, [(app_of(&app_ref).to_string(), replaced)]);
 }
 
 #[tokio::test]
